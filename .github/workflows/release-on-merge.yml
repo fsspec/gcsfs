@@ -1,0 +1,87 @@
+name: Release on Merge
+
+# Monthly release orchestrator (Publishing Phase):
+#   1. Triggers when a Pull Request modifying changelog.rst is closed and merged into main.
+#   2. If it is a release PR (has 'autorelease' label), it extracts the version.
+#   3. Creates and pushes the Git tag for that version.
+#   4. Calls the reusable build-and-release.yml workflow to build and create GitHub Release.
+#   5. Publishes to PyPI.
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - main
+    paths:
+      - "docs/source/changelog.rst"
+
+jobs:
+  tag:
+    # Run only if the PR was merged, and it has the 'autorelease' label,
+    # and the title matches our release convention.
+    if: |
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'autorelease') &&
+      startsWith(github.event.pull_request.title, 'chore: release ')
+
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.tagger.outputs.version }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Create and Push Tag
+        id: tagger
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # Extract version from "chore: release YYYY.M.PATCH"
+          VERSION=$(echo "$PR_TITLE" | sed 's/chore: release //')
+          if [[ ! "$VERSION" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?$ ]]; then
+            echo "Error: Extracted version '$VERSION' is invalid."
+            exit 1
+          fi
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+
+          echo "Creating and pushing tag for version: $VERSION"
+          git tag -a "$VERSION" -m "Release $VERSION"
+          git push origin "$VERSION"
+          echo "Successfully pushed tag $VERSION"
+
+  release:
+    needs: tag
+    permissions:
+      contents: write
+      checks: read
+      statuses: read
+    uses: ./.github/workflows/build-and-release.yml
+    with:
+      ref: ${{ needs.tag.outputs.version }}
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  publish:
+    name: Upload release to PyPI
+    needs: [tag, release]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    environment: pypi
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
