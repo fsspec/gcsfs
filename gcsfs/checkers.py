@@ -2,12 +2,9 @@ import base64
 from base64 import b64encode
 from hashlib import md5
 
-from .retry import ChecksumError
+import google_crc32c
 
-try:
-    import crcmod
-except ImportError:
-    crcmod = None
+from .retry import ChecksumError
 
 
 class ConsistencyChecker:
@@ -35,7 +32,11 @@ class MD5Checker(ConsistencyChecker):
         self.md.update(data)
 
     def validate_json_response(self, gcs_object):
-        mdback = gcs_object["md5Hash"]
+        mdback = gcs_object.get("md5Hash")
+        if not mdback:
+            raise NotImplementedError(
+                "No md5 checksum available to do consistency check."
+            )
         if b64encode(self.md.digest()) != mdback.encode():
             raise ChecksumError("MD5 checksum failed")
 
@@ -78,16 +79,26 @@ class SizeChecker(ConsistencyChecker):
 
 class Crc32cChecker(ConsistencyChecker):
     def __init__(self):
-        self.crc32c = crcmod.Crc(0x11EDC6F41, initCrc=0, xorOut=0xFFFFFFFF)
+        self.crc32c = google_crc32c.Checksum()
 
     def update(self, data: bytes):
-        self.crc32c.update(data)
+        # Callers pass flat byte buffers (as_byte_buffer / BytesIO), so the
+        # pure-Python google-crc32c fallback never receives typed or 2D views.
+        try:
+            self.crc32c.update(data)
+        except (TypeError, BufferError):
+            # google-crc32c <= 1.9.0 and strided views require a copy.
+            self.crc32c.update(memoryview(data).tobytes())
 
     def validate_json_response(self, gcs_object):
         # docs for gcs_object: https://cloud.google.com/storage/docs/json_api/v1/objects
+        expected = gcs_object.get("crc32c")
+        if not expected:
+            raise NotImplementedError(
+                "No crc32c checksum available to do consistency check."
+            )
         digest = self.crc32c.digest()
         digest_b64 = base64.b64encode(digest).decode()
-        expected = gcs_object["crc32c"]
 
         if digest_b64 != expected:
             raise ChecksumError(f'Expected "{expected}". Got "{digest_b64}"')
@@ -96,7 +107,7 @@ class Crc32cChecker(ConsistencyChecker):
         if headers is not None:
             hasher = headers.get("X-Goog-Hash", "")
             crc = [h.split("=", 1)[1] for h in hasher.split(",") if "crc32c" in h]
-            if not crc:
+            if not crc or not crc[0]:
                 raise NotImplementedError("No crc32c checksum was provided by google!")
             if crc[0] != b64encode(self.crc32c.digest()).decode():
                 raise ChecksumError()
@@ -111,12 +122,6 @@ def get_consistency_checker(consistency: str | None) -> ConsistencyChecker:
     elif consistency == "md5":
         return MD5Checker()
     elif consistency == "crc32c":
-        if crcmod is None:
-            raise ImportError(
-                "The python package `crcmod` is required for `consistency='crc32c'`. "
-                "This can be installed with `pip install gcsfs[crc]`"
-            )
-        else:
-            return Crc32cChecker()
+        return Crc32cChecker()
     else:
         return ConsistencyChecker()

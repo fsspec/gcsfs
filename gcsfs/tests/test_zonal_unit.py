@@ -2260,21 +2260,6 @@ def _make_fake_mrd_pool(persisted_size: int | None, details: dict):
     return _FakeMRDPool()
 
 
-def _enable_crc32c_checker(monkeypatch):
-    from types import SimpleNamespace
-
-    import google_crc32c
-
-    import gcsfs.checkers
-
-    if gcsfs.checkers.crcmod is None:
-        monkeypatch.setattr(
-            gcsfs.checkers,
-            "crcmod",
-            SimpleNamespace(Crc=lambda *a, **kw: google_crc32c.Checksum()),
-        )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
 @pytest.mark.parametrize(
@@ -2302,7 +2287,6 @@ def _enable_crc32c_checker(monkeypatch):
 )
 async def test_get_file_concurrent_downloads_persisted_size(
     tmp_path,
-    monkeypatch,
     consistency,
     persisted_size,
     details_size,
@@ -2315,7 +2299,6 @@ async def test_get_file_concurrent_downloads_persisted_size(
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
     # Arrange
-    _enable_crc32c_checker(monkeypatch)
     data = b"x" * (6 * 1024 * 1024)
     lpath = tmp_path / "out.bin"
     details = {"size": details_size, "generation": "123"}
@@ -2360,9 +2343,7 @@ async def test_get_file_concurrent_downloads_persisted_size(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
-async def test_get_file_concurrent_crc32c_mismatch_raises(
-    tmp_path, monkeypatch, bucket_layout
-):
+async def test_get_file_concurrent_crc32c_mismatch_raises(tmp_path, bucket_layout):
     """Test _get_file_concurrent raises ChecksumError when crc32c does not match."""
     from types import SimpleNamespace
 
@@ -2370,7 +2351,6 @@ async def test_get_file_concurrent_crc32c_mismatch_raises(
     from gcsfs.retry import ChecksumError
 
     # Arrange
-    _enable_crc32c_checker(monkeypatch)
     data = b"x" * (6 * 1024 * 1024)
     lpath = tmp_path / "corrupt.bin"
     details = {
