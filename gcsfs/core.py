@@ -441,7 +441,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         e.g., access control.
     token: None, dict or string
         (see description of authentication methods, above)
-    consistency: 'none', 'size', 'md5'
+    consistency: 'none', 'size', 'md5', 'crc32c'
         Check method when writing files. Can be overridden in open().
     cache_timeout: float, seconds
         Cache expiration time in seconds for object metadata cache.
