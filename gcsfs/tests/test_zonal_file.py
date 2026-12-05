@@ -591,6 +591,7 @@ def test_zonal_file_open_write_mode(extended_gcsfs, zonal_write_mocks, file_path
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=None,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
     else:
         assert extended_gcsfs.exists(file_path)
@@ -620,6 +621,7 @@ def test_zonal_file_open_write_mode_with_custom_flush_interval_bytes(
             custom_flush_interval_bytes,
             if_generation_match=None,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
     else:
         assert extended_gcsfs.exists(file_path)
@@ -641,6 +643,7 @@ def test_zonal_file_open_create_mode(extended_gcsfs, zonal_write_mocks, file_pat
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=0,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
     else:
         assert extended_gcsfs.exists(file_path)
@@ -907,6 +910,7 @@ def test_zonal_file_open_write_mode_with_if_generation_match(
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=7,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
     else:
         # file_path does not exist, so generation 7 cannot match.
@@ -982,6 +986,7 @@ def test_zonal_file_open_append_mode(extended_gcsfs, zonal_write_mocks, file_pat
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=None,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
     else:
         assert extended_gcsfs.cat(file_path) == b"data"
@@ -1016,6 +1021,7 @@ def test_zonal_file_open_append_mode_nonexistent_file(
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=None,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
         # _info is called to get the generation, but it fails
         extended_gcsfs._info.assert_awaited_once()
@@ -1052,38 +1058,86 @@ def test_open_write_modes_use_zonal_file_on_rcu_with_rcu_rapid_write(
 
 
 @pytest.mark.parametrize(
-    "kwargs, warns",
+    "write_path",
+    ["open_wb", "pipe_file", "put_file", "simple_upload", "initiate_upload"],
+)
+@pytest.mark.parametrize(
+    "kwargs, expected",
     [
-        ({"metadata": {"k": "v"}}, True),
-        ({"fixed_key_metadata": {"cache_control": "no-cache"}}, True),
-        ({"content_type": "text/plain"}, True),
-        ({"content_type": "application/octet-stream"}, False),
-        ({"kms_key_name": ""}, False),
-        ({}, False),
+        (
+            {
+                "content_type": "text/csv",
+                "metadata": {"owner": "team-a"},
+                "fixed_key_metadata": {"cache_control": "no-cache"},
+            },
+            ("text/csv", {"owner": "team-a"}, {"cache_control": "no-cache"}),
+        ),
+        (
+            {"content_type": "application/octet-stream"},
+            ("application/octet-stream", None, None),
+        ),
     ],
-    ids=[
-        "metadata",
-        "fixed_key_metadata",
-        "content_type",
-        "default_content_type",
-        "empty_kms_key_name",
-        "no_params",
-    ],
+    ids=["metadata", "default_content_type"],
 )
 @pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
-def test_zonal_file_write_mode_warns_on_ignored_upload_params(
-    extended_gcsfs, zonal_write_mocks, file_path, caplog, kwargs, warns
+def test_zonal_writes_forward_object_metadata(
+    extended_gcsfs, zonal_write_mocks, file_path, tmp_path, write_path, kwargs, expected
 ):
-    """Write modes warn when an upload parameter the appendable writer ignores is set."""
-    with caplog.at_level(logging.WARNING, logger="gcsfs.zonal_file"):
+    """Each gRPC write path forwards content_type, metadata and
+    fixed_key_metadata to init_aaow, including the default content type, which
+    Rapid writes otherwise leave unset."""
+    if zonal_write_mocks is None:
+        pytest.skip("Checks the mocked init_aaow.")
+    from gcsfs.extended_gcsfs import initiate_upload, simple_upload
+
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    if write_path == "open_wb":
         with extended_gcsfs.open(file_path, "wb", finalize_on_close=True, **kwargs):
             pass
-    warned = any(
-        "These parameters will be ignored" in r.message and r.levelname == "WARNING"
-        for r in caplog.records
-    )
-    assert warned is warns
-    assert not any("kms_key_name" in r.message for r in caplog.records)
+    elif write_path == "pipe_file":
+        extended_gcsfs.pipe_file(file_path, b"data", **kwargs)
+    elif write_path == "put_file":
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"data")
+        extended_gcsfs.put_file(str(lpath), file_path, **kwargs)
+    elif write_path == "simple_upload":
+        upload_kwargs = dict(kwargs)
+        upload_kwargs["metadatain"] = upload_kwargs.pop("metadata", None)
+        fsspec.asyn.sync(
+            extended_gcsfs.loop,
+            simple_upload,
+            extended_gcsfs,
+            bucket,
+            key,
+            b"data",
+            **upload_kwargs,
+        )
+    else:
+        fsspec.asyn.sync(
+            extended_gcsfs.loop, initiate_upload, extended_gcsfs, bucket, key, **kwargs
+        )
+    call = zonal_write_mocks["init_aaow"].await_args
+    assert call.args[1:3] == (bucket, key)
+    sent = ("content_type", "metadata", "fixed_key_metadata")
+    # ZonalFile sends empty dicts where the other paths send None.
+    assert tuple(call.kwargs.get(name) or None for name in sent) == expected
+
+
+@pytest.mark.parametrize(
+    "filename, expected",
+    [("notes.csv", "text/csv"), ("payload", "application/octet-stream")],
+)
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_put_file_guesses_content_type(
+    extended_gcsfs, zonal_write_mocks, file_path, tmp_path, filename, expected
+):
+    """put_file guesses the content type from lpath like HTTP uploads do."""
+    if zonal_write_mocks is None:
+        pytest.skip("Checks the mocked init_aaow.")
+    lpath = tmp_path / filename
+    lpath.write_bytes(b"data")
+    extended_gcsfs.put_file(str(lpath), file_path)
+    assert zonal_write_mocks["init_aaow"].await_args.kwargs["content_type"] == expected
 
 
 @pytest.mark.parametrize("mode", ["wb", "ab", "xb"])
@@ -1145,6 +1199,7 @@ def test_zonal_file_write_modes_forward_kms_key_name_when_preconditions_availabl
         if_generation_match=expected_match,
         storage_class=None,
         kms_key_name=kms_key,
+        content_type="application/octet-stream",
     )
 
 
@@ -1197,6 +1252,7 @@ def test_zonal_file_append_nonexistent_creates_with_kms_key_name(
         if_generation_match=0,
         storage_class=None,
         kms_key_name=kms_key,
+        content_type="application/octet-stream",
     )
 
 
@@ -1250,6 +1306,7 @@ def test_zonal_file_append_kms_key_name_retries_concurrent_create_matching_key(
             if_generation_match=0,
             storage_class=None,
             kms_key_name=kms_key,
+            content_type="application/octet-stream",
         ),
         mock.call(
             extended_gcsfs.grpc_client,
@@ -1259,6 +1316,7 @@ def test_zonal_file_append_kms_key_name_retries_concurrent_create_matching_key(
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=None,
             storage_class=None,
+            content_type="application/octet-stream",
         ),
     ]
 
@@ -1417,6 +1475,7 @@ def test_zonal_file_append_existing_matching_kms_key_resumes_without_kms_kwarg(
         _DEFAULT_FLUSH_INTERVAL_BYTES,
         if_generation_match=None,
         storage_class=None,
+        content_type="application/octet-stream",
     )
 
 
@@ -1555,6 +1614,7 @@ def test_zonal_file_kms_key_name_normalizes_zero_generation(
         if_generation_match=None,
         storage_class=None,
         kms_key_name=kms_key,
+        content_type="application/octet-stream",
     )
     assert type(zonal_write_mocks["init_aaow"].await_args.args[3]) is int
 
