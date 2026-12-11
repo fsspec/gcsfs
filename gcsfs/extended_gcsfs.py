@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import heapq
 import logging
@@ -300,6 +301,16 @@ async def _get_mrd_size(mrd_or_pool):
         if m.persisted_size is not None:
             return m.persisted_size
     return getattr(mrd_or_pool, "persisted_size", None)
+
+
+def _extract_mrd_crc32c(mrd):
+    """Return base64 CRC32C from ``mrd.object_metadata.checksums.crc32c``, or None."""
+    metadata = getattr(mrd, "object_metadata", None)
+    if metadata is None or "crc32c" not in metadata.checksums:
+        return None
+    return base64.b64encode(metadata.checksums.crc32c.to_bytes(4, "big")).decode(
+        "ascii"
+    )
 
 
 async def _close_pool(pool):
@@ -3253,22 +3264,27 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
     _CONSISTENCY_HASH_KEYS = {"md5": "md5Hash", "crc32c": "crc32c"}
 
-    def _reconcile_grpc_consistency(self, rpath, details, size, consistency):
+    def _reconcile_grpc_consistency(
+        self, rpath, details, size, consistency, *, persisted_crc32c=None
+    ):
         """Reconcile a requested gRPC download consistency against metadata.
 
         Raises ``NotImplementedError`` when a requested hash (``"md5"`` or
-        ``"crc32c"``) is absent from ``details``. When ``size is None``
+        ``"crc32c"``) is absent from ``details`` (unless ``persisted_crc32c``
+        supplies a stream hash for ``"crc32c"``). When ``size is None``
         (unfinalized stream with unknown size), logs a warning for any
         non-``"none"`` check and returns ``"none"``. When ``timeFinalized`` is
         set in ``details`` and ``details["size"]`` disagrees with ``size``
         while checks are enabled, raises ``ChecksumError`` before downloading.
         Otherwise, when ``details["size"]`` disagrees with ``size``, removes
-        stale hashes from ``details``, warns, and downgrades hash checks to
+        stale hashes from ``details``, adopts ``persisted_crc32c`` under
+        ``"crc32c"`` when available, or warns and downgrades hash checks to
         ``"size"``. Updates ``details["size"]`` when ``size is not None`` and
         returns the effective consistency mode.
         """
         hash_key = self._CONSISTENCY_HASH_KEYS.get(consistency)
-        if hash_key and not details.get(hash_key):
+        stream_crc32c = persisted_crc32c if consistency == "crc32c" else None
+        if hash_key and not details.get(hash_key) and not stream_crc32c:
             # Fail before writing lpath rather than skip the check.
             raise NotImplementedError(
                 f"No {consistency} checksum available to do consistency "
@@ -3296,13 +3312,15 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             # Metadata hashes don't describe the bytes the MRD will serve.
             details.pop("crc32c", None)
             details.pop("md5Hash", None)
-            if hash_key:
+            if hash_key and not stream_crc32c:
                 logger.warning(
                     f"Object metadata for {rpath} does not match the size "
                     f"being downloaded; checking 'size' instead of "
                     f"{consistency!r}."
                 )
                 consistency = "size"
+        if stream_crc32c and not details.get("crc32c"):
+            details["crc32c"] = stream_crc32c
         details["size"] = size
         return consistency
 
@@ -3382,6 +3400,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         callback.relative_update(bytes_written)
                 else:
                     details = dict(getattr(mrd_pool, "details", None) or {})
+                    persisted_crc32c = (
+                        _extract_mrd_crc32c(mrd)
+                        if consistency == "crc32c" and mrd.persisted_size is not None
+                        else None
+                    )
                     if size is None:
                         logger.warning(
                             f"AsyncMultiRangeDownloader (MRD) for {rpath} has no 'persisted_size'. "
@@ -3405,7 +3428,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         details = dict(info or {})
 
                     consistency = self._reconcile_grpc_consistency(
-                        rpath, details, size, consistency
+                        rpath,
+                        details,
+                        size,
+                        consistency,
+                        persisted_crc32c=persisted_crc32c,
                     )
                     checker = get_consistency_checker(consistency)
 
@@ -3499,7 +3526,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
         try:
             details = dict(getattr(mrd_pool, "details", None) or {})
-            size = await _get_mrd_size(mrd_pool)
+            async with mrd_pool.get_mrd() as mrd:
+                size = (
+                    mrd.persisted_size
+                    if mrd.persisted_size is not None
+                    else getattr(mrd_pool, "persisted_size", None)
+                )
+                persisted_crc32c = (
+                    _extract_mrd_crc32c(mrd)
+                    if consistency == "crc32c" and mrd.persisted_size is not None
+                    else None
+                )
             if size is None:
                 if getattr(mrd_pool, "finalized", None) is False:
                     return await self._get_file_request(
@@ -3517,7 +3554,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 )
                 size = details.get("size", 0)
             consistency = self._reconcile_grpc_consistency(
-                rpath, details, size, consistency
+                rpath,
+                details,
+                size,
+                consistency,
+                persisted_crc32c=persisted_crc32c,
             )
 
             return await super()._get_file_concurrent(
