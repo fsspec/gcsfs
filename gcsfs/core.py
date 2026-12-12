@@ -20,6 +20,7 @@ import uuid
 import warnings
 import weakref
 from datetime import datetime, timedelta
+from email import message_from_string
 from glob import has_magic
 from urllib.parse import parse_qs
 from urllib.parse import quote as quote_urllib
@@ -1873,12 +1874,26 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 data=body + "\n--===============7330845974216740156==--",
             )
 
-            boundary = headers["Content-Type"].split("=", 1)[1]
-            txt = content.decode()
-            responses = txt.split(boundary)[1:-1]
+            content_type = headers.get("Content-Type", "")
+            batch = message_from_string(
+                f"Content-Type: {content_type}\n\n{content.decode()}"
+            )
+            responses = batch.get_payload() if batch.is_multipart() else []
+            # Results correspond to paths by position. If a part is missing we
+            # cannot safely attribute any success or update its cache entry.
+            if (
+                batch.defects
+                or len(responses) != len(paths)
+                or any(part.is_multipart() for part in responses)
+            ):
+                out.extend(
+                    OSError(f"{p}: invalid batch delete response") for p in paths
+                )
+                break
             deleted = []
             confirmed_absent = []
-            for path, response in zip(paths, responses):
+            for path, part in zip(paths, responses):
+                response = part.get_payload()
                 m = re.search("HTTP/[0-9.]+ ([0-9]+)", response)
                 code = int(m.groups()[0]) if m else None
                 if code in [200, 204]:
