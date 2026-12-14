@@ -14,7 +14,8 @@ from __future__ import annotations
 import base64
 import logging
 import os
-import sys
+import urllib.error
+import urllib.request
 import uuid
 
 import fsspec.asyn
@@ -137,37 +138,45 @@ def test_hns_storage_control_telemetry_e2e(gcs_hns, monkeypatch):
 @requires_real_gcs
 @requires_rapid
 def test_rapid_data_plane_telemetry_e2e(extended_gcsfs, monkeypatch):
-    """Verify real MRD read and AAOW write opens forward and omit feature metadata."""
-    from google.cloud.storage.asyncio.async_appendable_object_writer import (
-        AsyncAppendableObjectWriter,
-    )
-    from google.cloud.storage.asyncio.async_multi_range_downloader import (
-        AsyncMultiRangeDownloader,
-    )
+    """Verify real MRD read and AAOW write RPCs attach and omit feature metadata."""
+    import grpc
+    from google.cloud.storage.asyncio import async_grpc_client
 
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
     monkeypatch.delenv("DO_NOT_TRACK", raising=False)
     monkeypatch.delenv("GCSFS_NO_TELEMETRY", raising=False)
 
-    mrd_headers: list[str] = []
-    aaow_headers: list[str] = []
+    records: list[tuple[str, str]] = []
 
-    orig_create_mrd = AsyncMultiRangeDownloader.create_mrd
-    orig_writer_open = AsyncAppendableObjectWriter.open
+    class _StreamRecordingInterceptor(grpc.aio.StreamStreamClientInterceptor):
+        async def intercept_stream_stream(
+            self, continuation, client_call_details, request_iterator
+        ):
+            method = client_call_details.method
+            method_name = method.decode() if isinstance(method, bytes) else method
+            records.append(
+                (
+                    method_name,
+                    _feature_value(client_call_details.metadata, GRPC_METADATA_KEY),
+                )
+            )
+            return await continuation(client_call_details, request_iterator)
 
-    async def recording_create_mrd(*args, **kwargs):
-        mrd_headers.append(_feature_value(kwargs.get("metadata"), GRPC_METADATA_KEY))
-        return await orig_create_mrd(*args, **kwargs)
+    transport_cls = async_grpc_client.storage_v2.StorageAsyncClient.get_transport_class(
+        "grpc_asyncio"
+    )
+    orig_create_channel = transport_cls.create_channel
 
-    async def recording_writer_open(self, *args, **kwargs):
-        aaow_headers.append(_feature_value(kwargs.get("metadata"), GRPC_METADATA_KEY))
-        return await orig_writer_open(self, *args, **kwargs)
+    def recording_create_channel(*args, **kwargs):
+        interceptors = list(kwargs.get("interceptors") or [])
+        interceptors.append(_StreamRecordingInterceptor())
+        kwargs["interceptors"] = interceptors
+        return orig_create_channel(*args, **kwargs)
 
     monkeypatch.setattr(
-        AsyncMultiRangeDownloader, "create_mrd", staticmethod(recording_create_mrd)
+        transport_cls, "create_channel", staticmethod(recording_create_channel)
     )
-    monkeypatch.setattr(AsyncAppendableObjectWriter, "open", recording_writer_open)
 
     layout = fsspec.asyn.sync(
         extended_gcsfs.loop, extended_gcsfs._get_bucket_layout, TEST_ZONAL_BUCKET
@@ -186,34 +195,57 @@ def test_rapid_data_plane_telemetry_e2e(extended_gcsfs, monkeypatch):
     try:
         fs_on.pipe_file(path_on, payload, finalize_on_close=True)
         assert fs_on.cat_file(path_on) == payload
-        assert aaow_headers, "expected AAOW open over gRPC"
-        assert mrd_headers, "expected MRD open over gRPC"
+        write_calls = [hdr for method, hdr in records if "BidiWriteObject" in method]
+        read_calls = [hdr for method, hdr in records if "BidiReadObject" in method]
+        assert write_calls, f"expected BidiWriteObject RPC, got {records}"
+        assert read_calls, f"expected BidiReadObject RPC, got {records}"
         assert (
-            _decode_feature(aaow_headers[-1]).method
+            _decode_feature(write_calls[-1]).method
             == GcsfsMethod.GCSFS_METHOD_PIPE_FILE
         )
         assert (
-            _decode_feature(mrd_headers[-1]).method == GcsfsMethod.GCSFS_METHOD_CAT_FILE
+            _decode_feature(read_calls[-1]).method == GcsfsMethod.GCSFS_METHOD_CAT_FILE
         )
 
-        aaow_headers.clear()
-        mrd_headers.clear()
+        records.clear()
         monkeypatch.setenv("DO_NOT_TRACK", "1")
         fs_off = ExtendedGcsFileSystem(
             **extended_gcsfs.storage_options, skip_instance_cache=True, **extra
         )
         fs_off.pipe_file(path_off, payload, finalize_on_close=True)
         assert fs_off.cat_file(path_off) == payload
-        assert aaow_headers, "expected AAOW open under DO_NOT_TRACK"
-        assert mrd_headers, "expected MRD open under DO_NOT_TRACK"
-        assert all(hdr == "" for hdr in aaow_headers), aaow_headers
-        assert all(hdr == "" for hdr in mrd_headers), mrd_headers
+        write_optout = [hdr for method, hdr in records if "BidiWriteObject" in method]
+        read_optout = [hdr for method, hdr in records if "BidiReadObject" in method]
+        assert (
+            write_optout
+        ), f"expected BidiWriteObject RPC under DO_NOT_TRACK, got {records}"
+        assert (
+            read_optout
+        ), f"expected BidiReadObject RPC under DO_NOT_TRACK, got {records}"
+        assert all(hdr == "" for hdr in write_optout), write_optout
+        assert all(hdr == "" for hdr in read_optout), read_optout
     finally:
         monkeypatch.delenv("DO_NOT_TRACK", raising=False)
         _cleanup_prefix(fs_on, prefix)
         _close_fs(fs_on)
         if fs_off is not None:
             _close_fs(fs_off)
+
+
+def _is_gce_host_independent() -> bool:
+    """Detect GCE independently of production detector DMI/product-name helpers."""
+    req = urllib.request.Request(
+        "http://169.254.169.254/computeMetadata/v1/",
+        headers={"Metadata-Flavor": "Google"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=1.0) as resp:
+            return resp.headers.get("Metadata-Flavor") == "Google"
+    except urllib.error.HTTPError as exc:
+        return exc.headers.get("Metadata-Flavor") == "Google"
+    except Exception:
+        return False
 
 
 def test_environment_detector_unmocked_smoke(monkeypatch):
@@ -237,24 +269,42 @@ def test_environment_detector_unmocked_smoke(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
 
-    if sys.platform.startswith("linux"):
-        product = detector_mod._read_linux_product_name()
-    elif sys.platform == "win32":
-        product = detector_mod._read_windows_product_name()
-    else:
-        product = None
-    is_gce_vm = (product or "").strip() in detector_mod._GCP_PRODUCT_NAMES
+    is_gce_vm = _is_gce_host_independent()
     in_k8s = bool(os.environ.get("KUBERNETES_SERVICE_HOST")) or os.path.exists(
-        detector_mod._K8S_SERVICE_ACCOUNT_PATH
+        "/var/run/secrets/kubernetes.io/serviceaccount/token"
     )
 
     if is_gce_vm and not in_k8s:
+        query_results: list[str | None] = []
+        fallback_calls: list[bool] = []
+        orig_query = EnvironmentDetector._query_metadata_server
+        orig_fallback = EnvironmentDetector._local_fallback_verdict
+
+        async def spy_query(self):
+            verdict = await orig_query(self)
+            query_results.append(verdict)
+            return verdict
+
+        def spy_fallback(self):
+            fallback_calls.append(True)
+            return orig_fallback(self)
+
+        monkeypatch.setattr(EnvironmentDetector, "_query_metadata_server", spy_query)
+        monkeypatch.setattr(
+            EnvironmentDetector, "_local_fallback_verdict", spy_fallback
+        )
+
         detector = EnvironmentDetector()
         detector.detect()
         future = detector._probe_future
         if future is not None:
             future.result(timeout=25)
         result = detector.detect()
+        assert query_results == [detector_mod.ENV_GCE], (
+            f"expected real metadata server probe to return ENV_GCE, "
+            f"got query_results={query_results}, fallback_calls={fallback_calls}"
+        )
+        assert fallback_calls == []
         assert result == detector_mod.ENV_GCE
         assert GcsfsEnvironment[f"GCSFS_ENVIRONMENT_{result.upper()}"] == (
             GcsfsEnvironment.GCSFS_ENVIRONMENT_GCE
