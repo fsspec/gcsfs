@@ -11,8 +11,8 @@ Unreleased
   before downloading when consistency checking is enabled (``consistency`` other
   than ``"none"``) and a finalized object's metadata size disagrees with the
   stream ``persisted_size``.
-* ``MRDPool`` now rejects any cached finalized MRD whose ``persisted_size``
-  differs from the finalized metadata size, not only smaller sizes.
+* ``MRDPool`` now rejects and closes finalized MRDs whose ``persisted_size``
+  differs from the finalized metadata size instead of caching or reusing them.
 
 2026.12.0
 ---------

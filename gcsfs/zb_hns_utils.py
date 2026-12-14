@@ -1041,6 +1041,13 @@ class MRDPool:
         )
         return mrd
 
+    def _finalized_size(self):
+        """Return the integer finalized object size from ``details``, or ``None``."""
+        if not self.finalized:
+            return None
+        size = (self.details or {}).get("size")
+        return size if isinstance(size, int) else None
+
     def _is_stale(self, mrd):
         """True if an idle cached MRD has an out-of-date persisted size.
 
@@ -1080,9 +1087,9 @@ class MRDPool:
                 if self.finalized:
                     # Reuse an idle cached MRD only when its persisted_size
                     # matches the finalized size.
-                    size = (self.details or {}).get("size")
-                    if isinstance(size, int):
-                        self.persisted_size = size
+                    finalized_size = self._finalized_size()
+                    if finalized_size is not None:
+                        self.persisted_size = finalized_size
                     mrd = self._take_idle_mrd() or await self._create_mrd()
                 else:
                     # Always create a new MRD for unfinalized objects to get the up-to-date persisted_size
@@ -1216,7 +1223,9 @@ class MRDPool:
         Cleanly shut down all MRDs.
 
         Iterates through all instantiated downloaders and releases them back to
-        the cache if available, otherwise closes them.
+        the cache if available, otherwise closes them. Finalized MRDs whose
+        ``persisted_size`` disagrees with the finalized metadata size are
+        closed instead of returned to the cache.
 
         In-flight MRDs are not touched here; the last get_mrd() holder closes them on return once _closed is set.
         """
@@ -1234,7 +1243,18 @@ class MRDPool:
 
             try:
                 if self._cache is not None:
-                    await self._cache.release(self._key, free_mrds)
+                    finalized_size = self._finalized_size()
+                    if finalized_size is not None:
+                        cacheable_mrds = []
+                        for mrd in free_mrds:
+                            mrd_size = mrd.persisted_size
+                            if isinstance(mrd_size, int) and mrd_size != finalized_size:
+                                stale_mrds.append(mrd)
+                            else:
+                                cacheable_mrds.append(mrd)
+                    else:
+                        cacheable_mrds = free_mrds
+                    await self._cache.release(self._key, cacheable_mrds)
                 else:
                     await _close_mrds(free_mrds, raise_exception=True)
             finally:
@@ -1261,7 +1281,8 @@ class MRDPoolCache:
     Lifecycle:
     1. `get()` returns an `MRDPool`.
     2. When the pool is closed, it returns its MRDs to this cache via `release()`.
-    3. When a key's refcount hits zero, it becomes eligible for LRU eviction.
+    3. When a key's refcount hits zero, it is dropped if it has no idle MRDs;
+       otherwise it becomes eligible for LRU eviction.
     """
 
     def __init__(self, gcsfs, max_idle_pools: int = 16, max_queue_size: int = 8):
@@ -1302,8 +1323,10 @@ class MRDPoolCache:
 
     def _decref(self, key):
         """Release one reference on `key`. When the last reference goes,
-        mark the key evictable and run LRU eviction. Returns MRDs whose
-        keys were evicted and must be closed by the caller.
+        drop keys with empty queues immediately so an empty key never evicts a
+        healthy idle pool; otherwise mark the key evictable and run LRU
+        eviction. Returns MRDs whose keys were evicted and must be closed by
+        the caller.
         """
         refcount = self._refcounts.get(key, 0) - 1
         if refcount > 0:
@@ -1312,6 +1335,11 @@ class MRDPoolCache:
 
         self._refcounts.pop(key, None)
         if self._closed:
+            return []
+
+        if not self._mrd_queues.get(key):
+            self._mrd_queues.pop(key, None)
+            self._evictable_keys.pop(key, None)
             return []
 
         self._evictable_keys[key] = None

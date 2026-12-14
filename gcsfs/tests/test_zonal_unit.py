@@ -2050,6 +2050,13 @@ async def test_get_file_request_stale_metadata_falls_back_to_size_check(
 
 
 @pytest.mark.parametrize(
+    "stream_size",
+    [
+        pytest.param(5, id="smaller"),
+        pytest.param(20, id="larger"),
+    ],
+)
+@pytest.mark.parametrize(
     "consistency,expected_exc",
     [
         pytest.param("size", ChecksumError, id="size_raises_checksum_error"),
@@ -2060,7 +2067,7 @@ async def test_get_file_request_stale_metadata_falls_back_to_size_check(
     ],
 )
 def test_reconcile_grpc_consistency_finalized_size_mismatch_raises(
-    consistency, expected_exc
+    stream_size, consistency, expected_exc
 ):
     """Test finalized size mismatch raises with consistency checks enabled."""
     fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
@@ -2071,11 +2078,27 @@ def test_reconcile_grpc_consistency_finalized_size_mismatch_raises(
     }
 
     with pytest.raises(expected_exc):
-        fs._reconcile_grpc_consistency("b/obj", details, 20, consistency)
+        fs._reconcile_grpc_consistency("b/obj", details, stream_size, consistency)
 
 
-def test_reconcile_grpc_consistency_finalized_size_mismatch_none_updates_size():
-    """Test finalized size mismatch updates size and drops stale hash for none."""
+@pytest.mark.parametrize(
+    "stream_size",
+    [
+        pytest.param(5, id="smaller"),
+        pytest.param(20, id="larger"),
+    ],
+)
+@pytest.mark.parametrize(
+    "requested_consistency",
+    [
+        pytest.param("none", id="consistency_str_none"),
+        pytest.param(None, id="consistency_none"),
+    ],
+)
+def test_reconcile_grpc_consistency_finalized_size_mismatch_none_updates_size(
+    stream_size, requested_consistency
+):
+    """Test finalized size mismatch updates size and drops stale hash for none/None."""
     fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
     details = {
         "size": 10,
@@ -2083,10 +2106,12 @@ def test_reconcile_grpc_consistency_finalized_size_mismatch_none_updates_size():
         "timeFinalized": "2026-11-04T00:00:00Z",
     }
 
-    consistency = fs._reconcile_grpc_consistency("b/obj", details, 20, "none")
+    consistency = fs._reconcile_grpc_consistency(
+        "b/obj", details, stream_size, requested_consistency
+    )
 
-    assert consistency == "none"
-    assert details["size"] == 20
+    assert consistency == requested_consistency
+    assert details["size"] == stream_size
     assert "crc32c" not in details
 
 
