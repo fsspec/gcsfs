@@ -5703,6 +5703,39 @@ def test_coalesce_generation_variants():
             _coalesce_generation(invalid, None)
 
 
+def test_get_file_coalesces_http_generation(tmp_path):
+    fs = CoreGCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
+    target = tmp_path / "checkpoint"
+    with mock.patch.object(fs, "_session", mock.MagicMock()) as session:
+        reply = session.get.return_value.__aenter__.return_value
+        reply.status = 200
+        reply.headers = {"content-length": "3"}
+        reply.content.read = mock.AsyncMock(side_effect=[b"old", b""])
+        fs.get_file("bucket/model#111", str(target), concurrency=1, generation=111)
+
+        assert target.read_bytes() == b"old"
+        request = session.get.call_args.kwargs
+        assert parse_qs(urlparse(request["url"]).query)["generation"] == ["111"]
+        assert "generation" not in request["params"]
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_get_file_generation_conflict(tmp_path, concurrency):
+    fs = CoreGCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
+    target = tmp_path / "checkpoint"
+    target.write_bytes(b"previous")
+    with mock.patch.object(fs, "_get_file_request") as download:
+        with pytest.raises(ValueError, match="Cannot coalesce generations"):
+            fs.get_file(
+                "bucket/model#111",
+                str(target),
+                concurrency=concurrency,
+                generation="222",
+            )
+        download.assert_not_called()
+    assert target.read_bytes() == b"previous"
+
+
 def test_url_with_zero_and_invalid_generation():
     fs = GCSFileSystem(token="anon", skip_instance_cache=True)
     assert fs.url("bucket/obj", generation=0).endswith("&generation=0")
