@@ -178,6 +178,11 @@ def test_e2e_cloudbuild_fields_only_reference_known_substitutions():
     fields = []
     for step in config["steps"]:
         step_id = step.get("id", "<unnamed>")
+        # Check all step fields Cloud Build substitutes (script does not undergo
+        # template substitution and receives substitutions via env instead).
+        for field in ("name", "entrypoint", "dir"):
+            if step.get(field) is not None:
+                fields.append((f"step {step_id!r} {field}", str(step[field])))
         for arg in step.get("args") or []:
             fields.append((f"step {step_id!r} arg", str(arg)))
         for env in step.get("env") or []:
@@ -194,8 +199,11 @@ def test_e2e_cloudbuild_fields_only_reference_known_substitutions():
                     name in allowed
                 ), f"{label} has unknown Cloud Build substitution {name!r}"
 
-    # dynamic_substitutions expands unknown refs in values to empty strings.
-    value_ref_re = re.compile(r"\$\$|\$\{#?([A-Za-z_][A-Za-z0-9_]*)|^\$([A-Z0-9_]+)")
+    # dynamic_substitutions expands braced ${...} refs anywhere and unbraced
+    # $VAR at the start of a value, turning unknown names into empty strings.
+    value_ref_re = re.compile(
+        r"\$\$|\$\{#?([A-Za-z_][A-Za-z0-9_]*)|^\$([A-Z_][A-Z0-9_]*)"
+    )
     for key, value in (config.get("substitutions") or {}).items():
         for match in value_ref_re.finditer(str(value)):
             name = match.group(1) or match.group(2)
