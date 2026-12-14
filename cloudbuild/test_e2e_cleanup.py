@@ -111,6 +111,7 @@ def _run_cleanup(cleanup_env, **overrides):
         env=env,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     log_path = Path(env["STUB_LOG"])
     calls = log_path.read_text().splitlines() if log_path.exists() else []
