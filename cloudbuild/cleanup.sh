@@ -82,10 +82,11 @@ delete_bucket() {
         return 0
     fi
     # Never created (e.g. create-buckets failed partway): nothing leaked.
-    if [[ "${err}" == *"${bucket} not found: 404"* ]]; then
+    if [[ "${err}" == *"${bucket} not found: 404"* \
+        || "${err}" == *"HTTPError 404: The specified bucket does not exist"* ]]; then
         return 0
     fi
-    # gcloud's non-404 errors don't name the bucket, so prefix it here.
+    # Most gcloud errors don't name the bucket, so prefix it here.
     echo "ERROR: failed to delete ${bucket}: ${err}" >&2
     return 1
 }
