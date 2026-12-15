@@ -205,8 +205,8 @@ def test_gpu_shared_cluster_render():
     ("sets", "expected_error"),
     [
         (
-            ("accelerator=tpu", "workload.gpu=true"),
-            "accelerator must be 'cpu' or 'gpu' (got \"tpu\")",
+            ("accelerator=bogus", "workload.gpu=true"),
+            "accelerator must be 'cpu', 'gpu' or 'tpu' (got \"bogus\")",
         ),
         (
             (
@@ -244,6 +244,16 @@ def test_gpu_shared_cluster_render():
             ("workload.gpu=true", "workload.seedTargetAccelerator=gpu"),
             "workload.seedTargetAccelerator requires accelerator=cpu",
         ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.seedTargetAccelerator=gpu",
+            ),
+            "workload.seedTargetAccelerator requires accelerator=cpu",
+        ),
     ],
     ids=[
         "invalid-accelerator-even-with-gpu-alias",
@@ -252,6 +262,7 @@ def test_gpu_shared_cluster_render():
         "zero-ranks-multinode-kueue",
         "seed-target-on-gpu",
         "seed-target-on-gpu-alias",
+        "seed-target-on-tpu",
     ],
 )
 def test_invalid_chart_values_fail(sets, expected_error):
@@ -273,3 +284,176 @@ def test_invalid_chart_values_fail(sets, expected_error):
 def test_active_deadline_seconds_render(sets, expected):
     job_spec = _jobset(_render(*sets))["spec"]["replicatedJobs"][0]["template"]["spec"]
     assert job_spec.get("activeDeadlineSeconds") == expected
+
+
+def test_tpu_requests_chips_selectors_and_toleration():
+    resources = _render(
+        "accelerator=tpu",
+        "tpu.topology=2x2x2",
+        "workload.nodes=2",
+        "workload.ranksPerNode=8",
+    )
+    pod_spec = _pod_template(resources)["spec"]
+    container = _container(resources)
+    env = _container_env(resources)
+
+    assert container["resources"]["requests"] == {"google.com/tpu": 4}
+    assert container["resources"]["limits"] == {"google.com/tpu": 4}
+    assert "nvidia.com/gpu" not in container["resources"]["requests"]
+    assert "nvidia.com/gpu" not in container["resources"]["limits"]
+    assert "claims" not in container["resources"]
+    assert "resourceClaims" not in pod_spec
+    assert pod_spec["nodeSelector"]["cloud.google.com/gke-tpu-accelerator"] == "tpu7x"
+    assert pod_spec["nodeSelector"]["cloud.google.com/gke-tpu-topology"] == "2x2x2"
+    assert pod_spec["tolerations"] == [
+        {"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}
+    ]
+    assert not any(k.startswith("TORCH_NCCL_") for k in env)
+
+
+def test_tpu_env():
+    resources = _render(
+        "accelerator=tpu",
+        "tpu.topology=2x2x2",
+        "workload.nodes=2",
+        "workload.ranksPerNode=8",
+    )
+    env = _container_env(resources)
+
+    assert env["TPU_NAME"] == "t"
+    assert env["TPU_TOPOLOGY"] == "2x2x2"
+    assert env["TPU_ACCELERATOR_TYPE"] == "tpu7x-16"
+    assert env["TPU_TOPOLOGY_HINT"] == "2,2,2,2"
+    assert env["RAY_TPU_RESOURCE_PER_CHIP"] == "2"
+    assert env["RAY_TPU_ACCELERATOR_TYPE"] == "TPU-V7X"
+    assert env["ACCELERATOR"] == "tpu"
+    assert env["USE_GPU"] == "false"
+
+    one_rank_per_chip_env = _container_env(
+        _render(
+            "accelerator=tpu",
+            "tpu.topology=2x2x2",
+            "workload.nodes=2",
+            "workload.ranksPerNode=4",
+        )
+    )
+    assert one_rank_per_chip_env["TPU_TOPOLOGY_HINT"] == "2,2,2"
+    assert one_rank_per_chip_env["RAY_TPU_RESOURCE_PER_CHIP"] == "1"
+
+
+def test_tpu_priority_sets_label_and_priority_class():
+    default_resources = _render(
+        "accelerator=tpu",
+        "tpu.topology=2x2x2",
+        "workload.nodes=2",
+        "workload.ranksPerNode=8",
+    )
+    default_jobset = _jobset(default_resources)
+    default_pod_spec = _pod_template(default_resources)["spec"]
+    assert "kueue.x-k8s.io/priority-class" not in (
+        default_jobset["metadata"].get("labels") or {}
+    )
+    assert "priorityClassName" not in default_pod_spec
+
+    prio_resources = _render(
+        "accelerator=tpu",
+        "tpu.topology=2x2x2",
+        "workload.nodes=2",
+        "workload.ranksPerNode=8",
+        "tpu.priority=low",
+    )
+    prio_jobset = _jobset(prio_resources)
+    prio_pod_spec = _pod_template(prio_resources)["spec"]
+    assert prio_jobset["metadata"]["labels"]["kueue.x-k8s.io/priority-class"] == "low"
+    assert prio_pod_spec["priorityClassName"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("sets", "release", "expected_error"),
+    [
+        (
+            ("accelerator=tpu", "workload.nodes=2", "workload.ranksPerNode=8"),
+            "t",
+            "tpu.topology is required",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=6",
+            ),
+            "t",
+            "must equal tpu.chipsPerNode or 2x it",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x4",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+            ),
+            "t",
+            "does not match workload.nodes",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+            ),
+            "a" * 21,
+            "must be <= 20 characters",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "gpu.rdmaClaimTemplate=x",
+            ),
+            "t",
+            "only supported when accelerator=gpu",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.gpu=true",
+            ),
+            "t",
+            "workload.gpu is only supported when accelerator is cpu or gpu",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "tpu.priority=high",
+            ),
+            "t",
+            "tpu.priority must be empty or one of medium, low, very-low",
+        ),
+    ],
+)
+def test_tpu_validation(sets, release, expected_error):
+    result = _render_raw(*sets, release=release)
+
+    assert result.returncode != 0
+    assert expected_error in result.stderr
+
+
+def test_cpu_and_gpu_renders_unchanged():
+    for sets in (
+        (),
+        ("accelerator=gpu", "workload.ranksPerNode=8"),
+    ):
+        resources = _render(*sets)
+        env = _container_env(resources)
+        assert not any(k.startswith("TPU_") for k in env)
+        assert not any(k.startswith("RAY_TPU_") for k in env)

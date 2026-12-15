@@ -3,11 +3,21 @@
 {{- $root := . -}}
 {{- $acc := include "ray.accelerator" . -}}
 {{- $useGpu := eq $acc "gpu" -}}
+{{- $useTpu := eq $acc "tpu" -}}
 {{- $useDra := and $useGpu (not (empty .Values.gpu.rdmaClaimTemplate)) -}}
+{{- $tpuPriority := and $useTpu (not (empty .Values.tpu.priority)) -}}
 {{- $jobsetLabels := deepCopy (.Values.jobsetLabels | default dict) -}}
 {{- $deadline := int (.Values.activeDeadlineSeconds | default 0) -}}
 {{- if .Values.kueueQueue -}}
 {{- $_ := set $jobsetLabels "kueue.x-k8s.io/queue-name" (toString .Values.kueueQueue) -}}
+{{- end -}}
+{{- if $tpuPriority -}}
+{{- $_ := set $jobsetLabels "kueue.x-k8s.io/priority-class" (toString .Values.tpu.priority) -}}
+{{- end -}}
+{{- $nodeSelector := deepCopy (.Values.nodeSelector | default dict) -}}
+{{- if $useTpu -}}
+{{- $_ := set $nodeSelector "cloud.google.com/gke-tpu-accelerator" (toString .Values.tpu.accelerator) -}}
+{{- $_ := set $nodeSelector "cloud.google.com/gke-tpu-topology" (toString .Values.tpu.topology) -}}
 {{- end -}}
 {{ $timestamp := now | date "2006-01-02-15-04-05" }}
 {{ $jobuuid := uuidv4 }}
@@ -63,6 +73,10 @@ spec:
           spec:
             serviceAccountName: {{ $root.Values.serviceAccount }}
             subdomain: "{{ .Release.Name }}"
+            {{- if $tpuPriority }}
+            # Match the Kueue priority label; otherwise the cluster default applies.
+            priorityClassName: {{ $root.Values.tpu.priority | quote }}
+            {{- end }}
             {{- if $useDra }}
             # Pod networking keeps Workload Identity. RDMA NICs come from DRA;
             # NCCL and its gIB net plugin come from the node and image.
@@ -71,9 +85,9 @@ spec:
               resourceClaimTemplateName: {{ $root.Values.gpu.rdmaClaimTemplate | quote }}
             {{- end }}
             restartPolicy: Never
-            {{- if $root.Values.nodeSelector }}
+            {{- if $nodeSelector }}
             nodeSelector:
-              {{- toYaml $root.Values.nodeSelector | nindent 14 }}
+              {{- toYaml $nodeSelector | nindent 14 }}
             {{- end }}
             {{- if or $root.Values.workload.singlePodPerNode $root.Values.workload.exclusiveNode }}
             affinity:
@@ -101,6 +115,11 @@ spec:
               operator: "Exists"
             - key: "components.gke.io/gke-managed-components"
               operator: "Exists"
+            {{- else if $useTpu }}
+            tolerations:
+            - key: "google.com/tpu"
+              operator: "Exists"
+              effect: "NoSchedule"
             {{- end }}
             volumes:
             - name: workload-configuration
@@ -145,6 +164,12 @@ spec:
                 claims:
                 - name: rdma
                 {{- end }}
+              {{- else if $useTpu }}
+              resources:
+                requests:
+                  google.com/tpu: {{ $root.Values.tpu.chipsPerNode }}
+                limits:
+                  google.com/tpu: {{ $root.Values.tpu.chipsPerNode }}
               {{- end }}
               env:
               - name: ACCELERATOR
@@ -238,6 +263,19 @@ spec:
                 value: "1"
               - name: TORCH_NCCL_DEBUG_INFO_TEMP_FILE
                 value: "/tmp/ray/flight-recorder-"
+              {{- else if $useTpu }}
+              - name: TPU_NAME
+                value: {{ .Release.Name | quote }}
+              - name: TPU_TOPOLOGY
+                value: {{ $root.Values.tpu.topology | toString | quote }}
+              - name: TPU_ACCELERATOR_TYPE
+                value: {{ printf "%s-%d" (toString $root.Values.tpu.accelerator) (mul (mul (int $nodes) (int $root.Values.tpu.chipsPerNode)) 2) | quote }}
+              - name: TPU_TOPOLOGY_HINT
+                value: {{ include "ray.tpuTopologyHint" . | quote }}
+              - name: RAY_TPU_RESOURCE_PER_CHIP
+                value: {{ div (int $ranksPerNode) (int $root.Values.tpu.chipsPerNode) | toString | quote }}
+              - name: RAY_TPU_ACCELERATOR_TYPE
+                value: {{ $root.Values.tpu.rayAcceleratorType | toString | quote }}
               {{- end }}
               - name: TOKENIZE_BATCH_SIZE
                 value: "{{ $root.Values.workload.tokenizeBatchSize }}"

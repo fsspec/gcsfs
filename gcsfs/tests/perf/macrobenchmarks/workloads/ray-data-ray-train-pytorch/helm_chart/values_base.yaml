@@ -1,7 +1,7 @@
 # Default values use the CPU translation. Set accelerator=gpu (or the legacy
 # alias workload.gpu=true) to request one NVIDIA GPU for each Ray Train worker.
 
-# Accelerator type: cpu (default) or gpu.
+# Accelerator type: cpu (default), gpu, or tpu.
 accelerator: cpu
 # Kueue LocalQueue name for shared-cluster scheduling (empty disables Kueue).
 kueueQueue: ""
@@ -17,6 +17,15 @@ gpu:
   gpusPerNode: 8
   # DRA ResourceClaimTemplate name for RDMA NICs (empty disables DRA).
   rdmaClaimTemplate: ""
+
+tpu:
+  accelerator: "tpu7x"
+  chipsPerNode: 4
+  # Chip topology such as "2x2x2"; required when accelerator=tpu.
+  topology: ""
+  # Kueue priority class ("", "medium", "low", or "very-low").
+  priority: ""
+  rayAcceleratorType: "TPU-V7X"
 
 nodeSelector:
   cloud.google.com/gke-nodepool: c4-standard-192
