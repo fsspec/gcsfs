@@ -20,23 +20,33 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 
 | Workload | Stack | Compute |
 | :-- | :-- | :-- |
-| `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU only. See below. |
+| `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU by default. GPU with `accelerator=gpu`. |
 | `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `workload.gpu=true`. |
 | `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` / `TpuGraphTrainer` (up to 6D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP` + `EP`. TPU has no `CP`, and TPU Qwen3.5 has no `TP` or `PP`) with a Grain dataloader streaming Parquet (or WebDataset `.tar` shards for GPU Qwen3.5) over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmarks for **Llama 3.1 70B**, **Qwen3.5-397B-A17B** (multimodal VL on GPU, text-only on TPU), and **DeepSeek-V3 671B** (GPU only). |
 | `adk-agent` (Cloud Build `_WORKLOAD`, with `_SCENARIO`) | ADK `FsspecArtifactService` over `gcsfs`, driven by `adk_bench.py` | CPU only, one pod. See below. |
 
 **Lightning workload**
 
-- The chart requests no GPUs, so training runs on CPU. The script uses a GPU
-  only when `torch.cuda.is_available()` is true.
-- Llama-3.1-8B is loaded and frozen. A small `Linear(8, 8)` layer provides
-  the loss.
-- With `ddp` (the default), the optimizer holds only the frozen model, so no
-  weights change.
-- Each step sleeps for `SIMULATED_STEP_COMPUTE_SECONDS` in place of real
-  compute.
-- The legacy name `hf-pytorch-lightning-cpu` is still accepted for
-  `_WORKLOAD`, and it is still the `workload_name` recorded in BigQuery.
+- **CPU mode (`accelerator=cpu`, default):** the chart requests no GPUs.
+  Llama-3.1-8B is loaded and frozen, a small `Linear(8, 8)` layer provides the
+  loss, with `ddp` (the default) the optimizer holds only the frozen model so no
+  weights change, and each step sleeps for `SIMULATED_STEP_COMPUTE_SECONDS` in
+  place of real compute.
+- **GPU mode (`accelerator=gpu`):** real Llama-3.1-8B forward/backward training
+  over NCCL. The chart requests `workload.ranksPerNode` GPUs (`nvidia.com/gpu`)
+  per pod and adds GPU, impending-node-termination, and GKE-managed-components
+  tolerations.
+- **Declared accelerator check:** `ACCELERATOR` is passed to every pod. On GPU
+  pods, `launcher.sh` fails fast if neither `nvidia-smi` nor `/dev/nvidia0` is
+  present, and `train_pytorch_lightning.py` checks `ACCELERATOR` against
+  `torch.cuda.is_available()` and exits on any mismatch.
+- **Image `torch` preservation:** when `accelerator=gpu` (or when seeding on CPU
+  with `workload.seedTargetAccelerator` set), `launcher.sh` pins the container
+  image's `torch`, `torchvision`, `torchaudio`, `triton`, and `nvidia-*`
+  packages via `PIP_CONSTRAINT` instead of installing PyTorch's CPU wheel.
+- The legacy name `hf-pytorch-lightning-cpu` is still accepted for `_WORKLOAD`.
+  BigQuery records `workload_name` as `hf-pytorch-lightning-cpu` for CPU runs
+  and `hf-pytorch-lightning-gpu` for GPU runs.
 
 **Ray workload**
 
@@ -48,8 +58,8 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 **TorchTitan workload**
 
 - Deployed directly via Helm onto a GPU (`accelerator=gpu`, default) or TPU
-  (`accelerator=tpu`, TorchTPU) GKE cluster. Rejected by the CPU-only Cloud
-  Build `init_variables.sh` pipeline.
+  (`accelerator=tpu`, TorchTPU) GKE cluster. Rejected by the Cloud Build
+  `init_variables.sh` pipeline.
 - Both accelerators share one Helm chart, one `launcher.sh` (static `torchrun`
   rendezvous so global rank 0 stays on node 0), and shared helpers in
   `torchtitan_common.py`, emitting the exact metric lines parsed by
@@ -122,7 +132,8 @@ Cloud Build runs these steps:
 2. In parallel:
    - clean up resources leaked by earlier builds,
    - create the per-run buckets and copy the dataset into one of them, and
-   - create a GKE cluster.
+   - create a GKE cluster (or connect to an existing shared cluster when
+     `_CLUSTER` is set).
 3. Optionally make a seed checkpoint (see below). For the Rapid Cache Ultra
    bucket types, the steps before and after it also put the dataset and the
    seed in the state the type measures (see the Cloud Build README).
@@ -245,13 +256,37 @@ Cloud Build deletes the cluster at the end of each build (unless
 `_SKIP_CLEANUP=true`), and the cache is deleted with it.
 
 To turn the cache off, set the Helm value `workload.hostCachePath=""`. Cloud
-Build does not expose this setting. The TorchTitan chart defaults it to `""`
-because shared GPU and TPU clusters may not allow `hostPath` mounts.
+Build does not expose this setting as a substitution, and automatically sets
+`workload.hostCachePath=""` in shared-cluster mode (`_CLUSTER` set) because
+shared clusters may not allow `hostPath` mounts. The TorchTitan chart also
+defaults it to `""` for the same reason.
 
 ## GPU and TPU
 
-Cloud Build's default `create_cluster.sh` provisions CPU nodes (`c4-standard-192`)
-and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
+Default Cloud Build runs (`_CLUSTER` empty) provision ephemeral CPU nodes
+(`c4-standard-192`). Setting `_CLUSTER=<project>/<location>/<cluster>` and
+`_ACCELERATOR=gpu` runs `hf-datasets-pytorch-lightning` on GPUs on an existing
+shared cluster (see the Cloud Build README).
+
+- **Lightning (`hf-datasets-pytorch-lightning`)**: CPU by default
+  (`accelerator=cpu`); set `accelerator=gpu` for real GPU training.
+  - Chart GPU and shared-cluster values: `accelerator` (`cpu` or `gpu`),
+    `gpu.gpusPerNode` (default `8`), `gpu.rdmaClaimTemplate` (default `""`;
+    when set on GPU, attaches a DRA `ResourceClaimTemplate` named `rdma` while
+    preserving pod networking and Workload Identity), `kueueQueue` (default
+    `""`; sets `kueue.x-k8s.io/queue-name` on the JobSet and
+    `kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname` on GPU
+    pods), `declaredDurationMinutes` (default `""`; sets the pod label
+    `declared-duration-minutes`), and `jobsetLabels` (default `{}`; extra
+    labels on `JobSet.metadata.labels`).
+  - With `accelerator=gpu` and `kueueQueue` set, multi-node runs
+    (`workload.nodes > 1`) must use full nodes (`workload.ranksPerNode` at
+    least `gpu.gpusPerNode`, default `8`); Helm rejects partial-node multi-node
+    configurations.
+  - `launcher.sh` preserves the container image's CUDA `torch` stack on GPU
+    (and when `workload.seedTargetAccelerator` is set on a CPU seed run), and
+    `train_pytorch_lightning.py` fails fast if `ACCELERATOR` disagrees with
+    `torch.cuda.is_available()`.
 
 - **Ray (`ray-data-ray-train-pytorch`)**: supports `workload.gpu=true` when deployed
   with Helm onto a GPU node pool. It then requests `ranksPerNode` GPUs per pod and
