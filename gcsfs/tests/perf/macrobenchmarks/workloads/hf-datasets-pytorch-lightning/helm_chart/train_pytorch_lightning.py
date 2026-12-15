@@ -289,10 +289,33 @@ global_batch_size = (
 )
 logging.info("global_batch_size: %d", global_batch_size)
 
+
+def require_declared_accelerator(declared: str, cuda_available: bool) -> None:
+    """Fail fast when ACCELERATOR disagrees with torch.cuda.is_available()."""
+    normalized = declared.lower()
+    if normalized not in ("cpu", "gpu"):
+        raise SystemExit(
+            f"Unsupported ACCELERATOR={declared!r} (expected 'cpu' or 'gpu')."
+        )
+    if cuda_available != (normalized == "gpu"):
+        raise SystemExit(
+            f"ACCELERATOR={declared} but torch.cuda.is_available()={cuda_available}"
+        )
+
+
+def seed_compatible_state_dict(state_dict: dict, seed_target: str) -> dict:
+    """Drop CPU stand-in Linear keys when writing a seed checkpoint for another accelerator."""
+    if not seed_target:
+        return state_dict
+    return {k: v for k, v in state_dict.items() if not k.startswith("trainable.")}
+
+
 # ---- Device: real GPU training vs CPU IO simulation ------------------------
 # See module docstring. Read as a bare module-level global everywhere below,
 # same as model_id, checkpoints_to_keep, etc.
 use_gpu = torch.cuda.is_available()
+require_declared_accelerator(os.getenv("ACCELERATOR", "cpu"), use_gpu)
+seed_target_accelerator = os.getenv("SEED_TARGET_ACCELERATOR", "")
 logging.info("use_gpu: %s", use_gpu)
 process_group_backend = "nccl" if use_gpu else "gloo"
 
@@ -558,12 +581,17 @@ class LlamaLitModel(pl.LightningModule):
                         p, memory_format=torch.preserve_format
                     )
 
+    def on_save_checkpoint(self, checkpoint):
+        if "state_dict" in checkpoint:
+            checkpoint["state_dict"] = seed_compatible_state_dict(
+                checkpoint["state_dict"], seed_target_accelerator
+            )
+
     def configure_optimizers(self):
-        params = (
-            self.parameters()
-            if (self._fsdp or self._model_parallel)
-            else self.model.parameters()
-        )
+        use_all_params = (
+            self._fsdp or self._model_parallel
+        ) and not seed_target_accelerator
+        params = self.parameters() if use_all_params else self.model.parameters()
         optimizer = torch.optim.AdamW(
             params,
             lr=float(os.getenv("LEARNING_RATE", "2e-5")),

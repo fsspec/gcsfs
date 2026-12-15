@@ -10,6 +10,19 @@ set -euo pipefail
 
 export PYTHONUNBUFFERED=1
 
+WORKLOAD_CONFIG_DIR="${WORKLOAD_CONFIG_DIR:-/workload/configs}"
+ACCELERATOR="${ACCELERATOR:-cpu}"
+SEED_TARGET_ACCELERATOR="${SEED_TARGET_ACCELERATOR:-}"
+
+# Fail fast on GPU pods if no NVIDIA device is visible, before any downloads or
+# pip installs.
+if [[ "$ACCELERATOR" == "gpu" ]]; then
+  if ! nvidia-smi >/dev/null 2>&1 && [[ ! -e /dev/nvidia0 ]]; then
+    echo "ERROR: ACCELERATOR=gpu but no NVIDIA device found (neither nvidia-smi nor /dev/nvidia0)." >&2
+    exit 1
+  fi
+fi
+
 # The default workload image is nvcr.io/nvidia/pytorch:26.10-py3 (see
 # values_base.yaml), which already ships curl/ca-certificates, so this guard is
 # a no-op there. It exists for minimal Debian-based fallback images (e.g.
@@ -233,8 +246,25 @@ fi
 #     no-ops (~5s total for resolver pass).
 #   - On the bare python:3.11-slim fallback: actually installs everything
 #     (~3 min). The version pins in requirements.txt are the canonical ones.
-pip3 install "${PIP_ARGS[@]}" --index-url https://download.pytorch.org/whl/cpu torch
-pip3 install "${PIP_ARGS[@]}" -r /workload/configs/requirements.txt
+keep_image_torch=false
+if [[ "$ACCELERATOR" == "gpu" || -n "$SEED_TARGET_ACCELERATOR" ]]; then
+  keep_image_torch=true
+fi
+
+if [[ "$keep_image_torch" == "true" ]]; then
+  # Keep the container image's torch + CUDA/NCCL stack intact (e.g. NGC
+  # PyTorch) so requirements.txt and REQUIREMENTS cannot downgrade or replace it
+  # with an incompatible wheel.
+  IMAGE_PINS_FILE="/tmp/image-pins.txt"
+  pip3 list --format=freeze \
+    | awk '/^(torch|torchvision|torchaudio|triton|nvidia-[A-Za-z0-9_.-]+)(==| @ )/' \
+    > "$IMAGE_PINS_FILE"
+  export PIP_CONSTRAINT="$IMAGE_PINS_FILE"
+  pip3 install "${PIP_ARGS[@]}" -r "$WORKLOAD_CONFIG_DIR/requirements.txt"
+else
+  pip3 install "${PIP_ARGS[@]}" --index-url https://download.pytorch.org/whl/cpu torch
+  pip3 install "${PIP_ARGS[@]}" -r "$WORKLOAD_CONFIG_DIR/requirements.txt"
+fi
 
 if [[ -n "${REQUIREMENTS:-}" ]]; then
   # Optional escape hatch: REQUIREMENTS lets a run install/override arbitrary
@@ -265,6 +295,9 @@ echo "Launching Torch distributed as node rank $NODE_RANK out of $NNODES nodes"
 # primary interface. With hostNetwork: false this is always eth0 inside the
 # pod regardless of the c4 host's underlying NIC name (ens4/etc.).
 export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-eth0}
+if [[ "$ACCELERATOR" == "gpu" ]]; then
+  export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
+fi
 export TOKENIZERS_PARALLELISM=false
 
 # Parallel training strategy: ddp (default), fsdp_sharded, fsdp_full,
@@ -288,7 +321,7 @@ export PYTHONFAULTHANDLER=1
 # 4 ranks * 16 workers = 64 procs vs 192 vCPUs.)
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
-export PYTHONPATH=${PYTHONPATH:-}:/workload/configs
+export PYTHONPATH="${PYTHONPATH:-}:$WORKLOAD_CONFIG_DIR"
 
 torchrun \
   --nproc_per_node="${GPUS_PER_NODE:-4}" \
