@@ -30,6 +30,10 @@ gpu
   {{- if gt (len .Release.Name) 20 -}}
     {{- fail (printf "TPU JobSet release name must be <= 20 characters (got %d: %q)" (len .Release.Name) .Release.Name) -}}
   {{- end -}}
+  {{- $tpuAcc := .Values.tpu.accelerator | default "" | toString -}}
+  {{- if not $tpuAcc -}}
+    {{- fail "tpu.accelerator is required when accelerator=tpu" -}}
+  {{- end -}}
   {{- $topology := .Values.tpu.topology | default "" | toString -}}
   {{- if not $topology -}}
     {{- fail "tpu.topology is required when accelerator=tpu" -}}
@@ -40,7 +44,7 @@ gpu
     {{- fail (printf "TPU workload.ranksPerNode must equal tpu.chipsPerNode or 2x it (one rank per chip or per TensorCore), got ranksPerNode=%d chipsPerNode=%d" $ranks $chips) -}}
   {{- end -}}
   {{- $topoParts := splitList "x" $topology -}}
-  {{- if lt (len $topoParts) 2 -}}
+  {{- if or (lt (len $topoParts) 2) (gt (len $topoParts) 3) -}}
     {{- fail (printf "tpu.topology must be WxH or WxHxD chip dimensions (got %q)" $topology) -}}
   {{- end -}}
   {{- $topoChips := 1 -}}
@@ -60,7 +64,7 @@ gpu
     {{- fail (printf "tpu.priority must be empty or one of medium, low, very-low (got %q)" $prio) -}}
   {{- end -}}
   {{- $nodeSelector := .Values.nodeSelector | default dict -}}
-  {{- $tpuSelector := dict "cloud.google.com/gke-tpu-accelerator" (toString .Values.tpu.accelerator) "cloud.google.com/gke-tpu-topology" $topology -}}
+  {{- $tpuSelector := dict "cloud.google.com/gke-tpu-accelerator" $tpuAcc "cloud.google.com/gke-tpu-topology" $topology -}}
   {{- range $key, $value := $tpuSelector -}}
     {{- if and (hasKey $nodeSelector $key) (ne (toString (index $nodeSelector $key)) $value) -}}
       {{- fail (printf "nodeSelector %s=%q conflicts with the chart's %q. Set it through the tpu.* values instead" $key (toString (index $nodeSelector $key)) $value) -}}

@@ -97,17 +97,17 @@ install_workload_requirements() {
     # incompatible wheel. Emit `pkg==version` via `--format=columns` so
     # direct-URL / editable entries (`pkg @ file:///...`) never break PIP_CONSTRAINT.
     local image_pins_file="${TMPDIR%/}/image-pins.txt"
-    local pin_awk='$1 ~ /^(torch|torch[-_]tpu|libtpu|torchvision|torchaudio|triton|nvidia-[A-Za-z0-9_.-]+)$/ && $2 != "" { print $1 "==" $2 }'
     if [[ "$accelerator" == "tpu" || "$seed_target" == "tpu" ]]; then
       export PIP_CONFIG_FILE="${PIP_CONFIG_FILE:-/dev/null}"
-      TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip3 list --format=columns \
-        | awk "$pin_awk" \
-        > "$image_pins_file"
-    else
-      pip3 list --format=columns \
-        | awk "$pin_awk" \
-        > "$image_pins_file"
     fi
+    {
+      if [[ "$accelerator" == "tpu" || "$seed_target" == "tpu" ]]; then
+        TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip3 list --format=columns
+      else
+        pip3 list --format=columns
+      fi
+    } | awk '$1 ~ /^(torch|torch[-_]tpu|libtpu|torchvision|torchaudio|triton|nvidia-[A-Za-z0-9_.-]+)$/ && $2 != "" { print $1 "==" $2 }' \
+      > "$image_pins_file"
     export PIP_CONSTRAINT="$image_pins_file"
   else
     pip3 install "${pip_args[@]}" -r "$config_dir/requirements-cpu.txt"
@@ -483,7 +483,6 @@ PY
 
 RAY_PORT="${RAY_PORT:-6379}"
 if [[ "${ACCELERATOR:-cpu}" == "tpu" ]]; then
-  export TPU_WORKER_ID="${TPU_WORKER_ID:-${JOB_COMPLETION_INDEX:-0}}"
   collect_tpu_slice_env
   RAY_RESOURCES="$(tpu_ray_start_args "$RANKS_PER_NODE")"
 else

@@ -340,6 +340,18 @@ def test_tpu_env():
     assert one_rank_per_chip_env["TPU_TOPOLOGY_HINT"] == "2,2,2"
     assert one_rank_per_chip_env["RAY_TPU_RESOURCE_PER_CHIP"] == "1"
 
+    two_dim_env = _container_env(
+        _render(
+            "accelerator=tpu",
+            "tpu.topology=2x2",
+            "workload.nodes=1",
+            "workload.ranksPerNode=8",
+        )
+    )
+    assert two_dim_env["TPU_TOPOLOGY"] == "2x2"
+    assert two_dim_env["TPU_TOPOLOGY_HINT"] == "2,2,2"
+    assert two_dim_env["TPU_ACCELERATOR_TYPE"] == "tpu7x-8"
+
 
 def test_tpu_priority_sets_label_and_priority_class():
     default_resources = _render(
@@ -438,6 +450,49 @@ def test_tpu_priority_sets_label_and_priority_class():
             ),
             "t",
             "tpu.priority must be empty or one of medium, low, very-low",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x1x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+            ),
+            "t",
+            "tpu.topology must be WxH or WxHxD chip dimensions",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.accelerator=",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+            ),
+            "t",
+            "tpu.accelerator is required when accelerator=tpu",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                r"nodeSelector.cloud\.google\.com/gke-tpu-accelerator=tpu-v6e-slice",
+            ),
+            "t",
+            'nodeSelector cloud.google.com/gke-tpu-accelerator="tpu-v6e-slice" conflicts with the chart\'s "tpu7x"',
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                r"nodeSelector.cloud\.google\.com/gke-tpu-topology=2x2",
+            ),
+            "t",
+            'nodeSelector cloud.google.com/gke-tpu-topology="2x2" conflicts with the chart\'s "2x2x2"',
         ),
     ],
 )

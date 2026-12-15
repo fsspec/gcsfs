@@ -223,6 +223,9 @@ if [ -n "${_CLUSTER:-}" ]; then
     if [ -z "${_TPU_ACCELERATOR:-}" ]; then
       echo "ERROR: _TPU_ACCELERATOR is required when _ACCELERATOR=tpu."; exit 1
     fi
+    if ! [[ "${_TPU_ACCELERATOR}" =~ ${K8S_NAME_RE} ]]; then
+      echo "ERROR: _TPU_ACCELERATOR must be a valid DNS label (got '${_TPU_ACCELERATOR}')."; exit 1
+    fi
     if ! [[ "${_TPU_TOPOLOGY:-}" =~ ^[1-9][0-9]*(x[1-9][0-9]*){1,2}$ ]]; then
       echo "ERROR: _TPU_TOPOLOGY must match WxH or WxHxD positive integers when _ACCELERATOR=tpu (got '${_TPU_TOPOLOGY:-}')."; exit 1
     fi

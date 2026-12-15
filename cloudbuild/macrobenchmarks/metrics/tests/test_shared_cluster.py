@@ -1491,6 +1491,11 @@ def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
             "_TPU_ACCELERATOR is required",
         ),
         (
+            "bad_tpu_accelerator_format",
+            {"_TPU_ACCELERATOR": "Bad_Accel"},
+            "_TPU_ACCELERATOR must be a valid DNS label",
+        ),
+        (
             "bad_tpu_topology_format",
             {"_TPU_TOPOLOGY": "2x2x2x2"},
             "_TPU_TOPOLOGY must match",
