@@ -323,8 +323,10 @@ Cloud Build README).
     `""`; sets `kueue.x-k8s.io/queue-name` on the JobSet and
     `kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname` on GPU
     pods), `declaredDurationMinutes` (default `""`; sets the pod label
-    `declared-duration-minutes`), and `jobsetLabels` (default `{}`; extra
-    labels on `JobSet.metadata.labels`).
+    `declared-duration-minutes`), `workload.exclusiveNode` (default `false`;
+    set to `true` by the pipeline in shared-cluster mode so macrobenchmark pods
+    of different runs never share a node), and `jobsetLabels` (default `{}`;
+    extra labels on `JobSet.metadata.labels`).
   - With `accelerator=gpu` (or `workload.gpu=true`) and `kueueQueue` set,
     multi-node runs (`workload.nodes > 1`) must use full nodes
     (`workload.ranksPerNode` at least `gpu.gpusPerNode`, default `8`); Helm

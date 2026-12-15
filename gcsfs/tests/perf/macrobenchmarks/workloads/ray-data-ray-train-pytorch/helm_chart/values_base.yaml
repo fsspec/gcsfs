@@ -30,6 +30,10 @@ workload:
   nodes: 2
   ranksPerNode: 4
   singlePodPerNode: true
+  # When true, labels pods with gcsfs-macrobench/exclusive-node="true" and adds
+  # a cross-namespace hostname anti-affinity term against that label so pods of
+  # different runs never share a node on a shared cluster.
+  exclusiveNode: false
   steps: -1
   epochs: 3
   hfToken:

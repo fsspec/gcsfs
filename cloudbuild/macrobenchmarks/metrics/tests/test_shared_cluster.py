@@ -530,6 +530,61 @@ def test_shared_args_render_ray_chart(env):
     assert "HOST_CACHE_PATH" not in env_map
 
 
+def test_shared_and_seed_args_enable_exclusive_node_on_ray_chart(env):
+    cpu_args = _collect_helm_args("shared_workload_helm_args", env)
+    cpu_pod_tmpl = _render_ray_jobset(cpu_args)["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]
+    assert "gcsfs-macrobench/exclusive-node" not in (
+        cpu_pod_tmpl["metadata"].get("labels") or {}
+    )
+    assert (
+        len(
+            cpu_pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ]
+        )
+        == 1
+    )
+
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
+    )
+    common = {
+        "_ACCELERATOR": "gpu",
+        "_MACHINE_TYPE": "a3-ultragpu-8g",
+        "_ZONE": "us-central1-a",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "8",
+        "_SEED_NODES": "4",
+        "_SEED_RANKS_PER_NODE": "4",
+        "_SEED_MACHINE_TYPE": "n2d-standard-64",
+        "_KUEUE_QUEUE": "q",
+        "_GPU_RDMA_CLAIM_TEMPLATE": "rdma-tmpl",
+        "_INFRA_PREFIX": "pfx",
+    }
+    expected_term = {
+        "topologyKey": "kubernetes.io/hostname",
+        "namespaceSelector": {},
+        "labelSelector": {
+            "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"},
+        },
+    }
+    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
+        helm_args = _collect_helm_args(fn_name, env, **common)
+        assert "workload.exclusiveNode=true" in helm_args
+        jobset = _render_ray_jobset(helm_args)
+        pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+        assert (
+            pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+        )
+        terms = pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
+            "requiredDuringSchedulingIgnoredDuringExecution"
+        ]
+        assert expected_term in terms
+        assert len(terms) == 2
+
+
 def test_seed_args_render_ray_chart_on_cpu(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=30\n"
