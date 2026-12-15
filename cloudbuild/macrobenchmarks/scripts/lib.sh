@@ -360,6 +360,61 @@ shared_workload_helm_args() {
   fi
 }
 
+# Validate a comma-separated list of key=value seed-pool taints and set
+# SEED_TOLERATIONS_JSON to the matching Kubernetes toleration list (Equal /
+# NoSchedule). Clears SEED_TOLERATIONS_JSON and returns 0 when empty; prints an
+# ERROR naming the bad item and returns 1 on invalid input.
+seed_tolerations_json() {
+  local LC_ALL=C raw="$1"
+  SEED_TOLERATIONS_JSON=""
+  if [[ -z "${raw}" ]]; then
+    return 0
+  fi
+  local dns_sub_re='^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+  local name_re='^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$'
+  local rest="${raw}," item key val prefix name
+  local json="[" sep=""
+  while [[ -n "${rest}" ]]; do
+    item="${rest%%,*}"
+    rest="${rest#*,}"
+    if [[ -z "${item}" ]]; then
+      echo "ERROR: _SEED_TOLERATIONS contains an empty item (got '${raw}')."
+      return 1
+    fi
+    if [[ "${item}" != *=* ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' must have the form key=value."
+      return 1
+    fi
+    key="${item%%=*}"
+    val="${item#*=}"
+    if [[ "${val}" == *=* ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' must contain exactly one '='."
+      return 1
+    fi
+    if [[ "${key}" == */* ]]; then
+      prefix="${key%%/*}"
+      name="${key#*/}"
+      if [[ "${name}" == */* ]] || (( ${#prefix} < 1 || ${#prefix} > 253 )) || ! [[ "${prefix}" =~ ${dns_sub_re} ]]; then
+        echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid key prefix '${prefix}'."
+        return 1
+      fi
+    else
+      name="${key}"
+    fi
+    if (( ${#name} < 1 || ${#name} > 63 )) || ! [[ "${name}" =~ ${name_re} ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid key name '${name}'."
+      return 1
+    fi
+    if [[ -n "${val}" ]] && { (( ${#val} > 63 )) || ! [[ "${val}" =~ ${name_re} ]]; }; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid value '${val}'."
+      return 1
+    fi
+    json+="${sep}{\"key\":\"${key}\",\"operator\":\"Equal\",\"value\":\"${val}\",\"effect\":\"NoSchedule\"}"
+    sep=","
+  done
+  SEED_TOLERATIONS_JSON="${json}]"
+}
+
 # Build SHARED_HELM_ARGS for the seed-checkpoint JobSet. In shared-cluster mode,
 # seeds run on a CPU node pool (no GPUs, TPUs, or RDMA) and tag the target
 # accelerator so checkpoint format matches the measured run.
@@ -375,6 +430,12 @@ seed_workload_helm_args() {
     if [[ -n "${_ACCELERATOR:-}" && "${_ACCELERATOR}" != "cpu" ]]; then
       SHARED_HELM_ARGS+=(
         --set-string workload.seedTargetAccelerator="${_ACCELERATOR}"
+      )
+    fi
+    if [[ -n "${_SEED_TOLERATIONS:-}" ]]; then
+      seed_tolerations_json "${_SEED_TOLERATIONS}" || return 1
+      SHARED_HELM_ARGS+=(
+        --set-json "extraTolerations=${SEED_TOLERATIONS_JSON}"
       )
     fi
   else

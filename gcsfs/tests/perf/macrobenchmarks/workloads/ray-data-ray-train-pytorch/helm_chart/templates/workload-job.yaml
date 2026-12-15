@@ -107,8 +107,10 @@ spec:
                       gcsfs-macrobench/exclusive-node: "true"
                 {{- end }}
             {{- end }}
-            {{- if $useGpu }}
+            {{- $extraTolerations := $root.Values.extraTolerations | default list }}
+            {{- if or $useGpu $useTpu $extraTolerations }}
             tolerations:
+            {{- if $useGpu }}
             - key: "nvidia.com/gpu"
               operator: "Exists"
             - key: "cloud.google.com/impending-node-termination"
@@ -116,10 +118,13 @@ spec:
             - key: "components.gke.io/gke-managed-components"
               operator: "Exists"
             {{- else if $useTpu }}
-            tolerations:
             - key: "google.com/tpu"
               operator: "Exists"
               effect: "NoSchedule"
+            {{- end }}
+            {{- if $extraTolerations }}
+            {{- toYaml $extraTolerations | nindent 12 }}
+            {{- end }}
             {{- end }}
             volumes:
             - name: workload-configuration

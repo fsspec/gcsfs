@@ -90,6 +90,9 @@ substitutions:
   _SEED_MACHINE_TYPE: ""
   _SEED_NODES: ""
   _SEED_RANKS_PER_NODE: ""
+  # Optional comma-separated key=value taints of the shared seed CPU node pool
+  # (each becomes an Equal / NoSchedule toleration on the seed pods only).
+  _SEED_TOLERATIONS: ""
 
 # Each step's logic lives in scripts/<step>.sh; the step bodies below are just
 # the env wiring (Cloud Build substitutions reach the scripts as environment
@@ -150,6 +153,7 @@ steps:
       - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
+      - "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}"
       - "BUILD_TIMEOUT_SECONDS=86400"
     args: ["cloudbuild/macrobenchmarks/scripts/init_variables.sh"]
     waitFor: ["-"]
@@ -271,6 +275,7 @@ steps:
       - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
+      - "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}"
     args: ["cloudbuild/macrobenchmarks/scripts/seed_checkpoint.sh"]
     waitFor: ["rcu-stage", "check-cluster"]
 

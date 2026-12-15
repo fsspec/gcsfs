@@ -194,6 +194,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `_SEED_MACHINE_TYPE` | `""` | Shared-cluster mode with seeding enabled: GCE instance type of the CPU node pool in `_ZONE` that runs `seed-checkpoint` (e.g. `n2d-standard-64`). |
 | `_SEED_NODES` | `""` | Shared-cluster mode with seeding enabled: node count for `seed-checkpoint`. |
 | `_SEED_RANKS_PER_NODE` | `""` | Shared-cluster mode with seeding enabled: ranks per node for `seed-checkpoint`. `_SEED_NODES × _SEED_RANKS_PER_NODE` must equal `_NODES × _RANKS_PER_NODE`. |
+| `_SEED_TOLERATIONS` | `""` | Shared-cluster mode only: optional comma-separated `key=value` taints of the seed CPU node pool (e.g. `example.com/pool=cpu-pool`). Each pair adds an `Equal` / `NoSchedule` toleration to the seed pods only (never the measured run). |
 
 ### Interaction notes
 
@@ -454,6 +455,11 @@ checkpoint that the GPU or TPU run can restore.
   selector). When `_KUEUE_QUEUE` is set, the backing ClusterQueue must also
   admit CPU pods on `_SEED_MACHINE_TYPE` (for GPU-only queues, pass
   `_CHECKPOINT_LOAD_PATH` or set `_SEED_CHECKPOINT=false`).
+* If the seed CPU node pool carries `NoSchedule` taints (for example, a
+  dedicated CPU pool), set `_SEED_TOLERATIONS` to a comma-separated list of
+  `key=value` pairs (e.g. `example.com/pool=cpu-pool`). Each pair becomes an
+  `Equal` / `NoSchedule` toleration passed via `extraTolerations` to the seed
+  pods only — it is never applied to the measured run.
 * The seed runs with the same `_IMAGE` and the same world size
   (`_SEED_NODES × _SEED_RANKS_PER_NODE` must equal
   `_NODES × _RANKS_PER_NODE`). For `model_parallel_*` strategies,

@@ -71,6 +71,9 @@ gpu
     {{- end -}}
   {{- end -}}
 {{- end -}}
+{{- if and (hasKey .Values "extraTolerations") (not (kindIs "slice" .Values.extraTolerations)) -}}
+  {{- fail (printf "extraTolerations must be a list (got %s)" (kindOf .Values.extraTolerations)) -}}
+{{- end -}}
 {{- $seedTarget := .Values.workload.seedTargetAccelerator | default "" | toString -}}
 {{- if $seedTarget -}}
   {{- if ne $acc "cpu" -}}

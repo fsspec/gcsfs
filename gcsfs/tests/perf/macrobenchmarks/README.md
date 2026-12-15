@@ -321,8 +321,9 @@ README).
     set to `true` by the pipeline in shared-cluster mode so macrobenchmark pods
     of different runs never share a node, meaning a second run's seed waits for
     free nodes and the seed pool must have at least `_SEED_NODES` free nodes),
-    and `jobsetLabels` (default `{}`; extra labels on
-    `JobSet.metadata.labels`).
+    `jobsetLabels` (default `{}`; extra labels on `JobSet.metadata.labels`),
+    and `extraTolerations` (default `[]`; list of Kubernetes toleration objects
+    appended to pod `spec.tolerations`).
   - With `accelerator=gpu` and `kueueQueue` set, multi-node runs
     (`workload.nodes > 1`) must use full nodes (`workload.ranksPerNode` at
     least `gpu.gpusPerNode`, default `8`); Helm rejects partial-node multi-node
@@ -353,8 +354,9 @@ README).
     pods), `declaredDurationMinutes` (default `""`; sets the pod label
     `declared-duration-minutes`), `workload.exclusiveNode` (default `false`;
     set to `true` by the pipeline in shared-cluster mode so macrobenchmark pods
-    of different runs never share a node), and `jobsetLabels` (default `{}`;
-    extra labels on `JobSet.metadata.labels`).
+    of different runs never share a node), `jobsetLabels` (default `{}`; extra
+    labels on `JobSet.metadata.labels`), and `extraTolerations` (default `[]`;
+    list of Kubernetes toleration objects appended to pod `spec.tolerations`).
   - With `accelerator=gpu` (or `workload.gpu=true`) and `kueueQueue` set,
     multi-node runs (`workload.nodes > 1`) must use full nodes
     (`workload.ranksPerNode` at least `gpu.gpusPerNode`, default `8`); Helm
@@ -396,7 +398,11 @@ README).
   - `launcher.sh` preserves the container image's CUDA or TorchTPU `torch`
     stack on GPU/TPU runs and on CPU seed runs with
     `workload.seedTargetAccelerator` set (`gpu` or `tpu`), and the seed
-    checkpoint a CPU run writes restores into the GPU or TPU run. For CPU
+    checkpoint a CPU run writes restores into the GPU or TPU run. In Cloud Build
+    shared-cluster mode, if the seed CPU node pool is tainted, set
+    `_SEED_TOLERATIONS` to a comma-separated list of `key=value` pairs (e.g.
+    `example.com/pool=cpu-pool`) to add `Equal` / `NoSchedule` tolerations via
+    `extraTolerations` on the seed pods only (never the measured run). For CPU
     seeds under `ddp`, each rank holds the full model and optimizer state
     (about 48 GB for Llama 3.1 8B) and each pod also holds the Ray object store
     (`workload.rayObjectStoreMemoryBytes`, default 50 GB); when the host cache

@@ -24,6 +24,7 @@ def _render_raw(
     *sets: str,
     release: str = "t",
     namespace: str | None = None,
+    set_json: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     cmd = [
         _helm_bin(),
@@ -37,6 +38,8 @@ def _render_raw(
         cmd += ["--namespace", namespace]
     for value in sets:
         cmd += ["--set", value]
+    for value in set_json:
+        cmd += ["--set-json", value]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
 
@@ -44,8 +47,9 @@ def _render(
     *sets: str,
     release: str = "t",
     namespace: str | None = None,
+    set_json: tuple[str, ...] = (),
 ) -> list[dict]:
-    result = _render_raw(*sets, release=release, namespace=namespace)
+    result = _render_raw(*sets, release=release, namespace=namespace, set_json=set_json)
     assert result.returncode == 0, result.stderr
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
@@ -221,3 +225,56 @@ def test_invalid_chart_values_fail(sets, expected_error):
 def test_active_deadline_seconds_render(sets, expected):
     job_spec = _jobset(_render(*sets))["spec"]["replicatedJobs"][0]["template"]["spec"]
     assert job_spec.get("activeDeadlineSeconds") == expected
+
+
+def test_lightning_default_tolerations_unchanged():
+    cpu_pod_spec = _pod_template(_render())["spec"]
+    assert "tolerations" not in cpu_pod_spec
+
+    gpu_pod_spec = _pod_template(_render("accelerator=gpu", "workload.ranksPerNode=8"))[
+        "spec"
+    ]
+    assert gpu_pod_spec["tolerations"] == [
+        {"key": "nvidia.com/gpu", "operator": "Exists"},
+        {"key": "cloud.google.com/impending-node-termination", "operator": "Exists"},
+        {"key": "components.gke.io/gke-managed-components", "operator": "Exists"},
+    ]
+
+
+def test_lightning_extra_tolerations_added_in_cpu_and_appended_in_gpu():
+    extra_json = (
+        'extraTolerations=[{"key":"example.com/pool","operator":"Equal",'
+        '"value":"cpu-pool","effect":"NoSchedule"}]'
+    )
+    expected_extra = {
+        "key": "example.com/pool",
+        "operator": "Equal",
+        "value": "cpu-pool",
+        "effect": "NoSchedule",
+    }
+
+    cpu_pod_spec = _pod_template(_render(set_json=(extra_json,)))["spec"]
+    assert cpu_pod_spec["tolerations"] == [expected_extra]
+
+    gpu_pod_spec = _pod_template(
+        _render("accelerator=gpu", "workload.ranksPerNode=8", set_json=(extra_json,))
+    )["spec"]
+    assert gpu_pod_spec["tolerations"] == [
+        {"key": "nvidia.com/gpu", "operator": "Exists"},
+        {"key": "cloud.google.com/impending-node-termination", "operator": "Exists"},
+        {"key": "components.gke.io/gke-managed-components", "operator": "Exists"},
+        expected_extra,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sets", "set_json"),
+    [
+        (("extraTolerations=not-a-list",), ()),
+        ((), ('extraTolerations={"key":"example.com/pool"}',)),
+    ],
+)
+def test_lightning_extra_tolerations_non_list_fails(sets, set_json):
+    result = _render_raw(*sets, set_json=set_json)
+    assert result.returncode != 0
+    assert "extraTolerations must be a list" in result.stderr

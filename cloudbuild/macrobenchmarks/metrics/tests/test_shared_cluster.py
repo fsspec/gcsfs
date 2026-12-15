@@ -2052,3 +2052,156 @@ def test_cleanup_steps_skip_kubectl_and_helm_when_connect_cluster_fails(
     assert _calls(calls, "kubectl config set-context")
     assert _calls(calls, "kubectl get") == []
     assert _calls(calls, "helm uninstall") == []
+
+
+# --- _SEED_TOLERATIONS ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a.example/pool=cpu-np",
+        "a.example/pool=cpu-np,example.com/dedicated=seed-1",
+        "pool=cpu-np",
+        "example.com/dedicated=",
+    ],
+)
+def test_init_shared_accepts_seed_tolerations(shared_init_env, value):
+    proc, _ = _run_step("init-variables", shared_init_env, _SEED_TOLERATIONS=value)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("case_id", "value", "bad_item"),
+    [
+        ("missing_equals", "a.example/pool", "a.example/pool"),
+        ("multiple_equals", "a.example/pool=a=b", "a.example/pool=a=b"),
+        ("empty_key", "=cpu-np", "=cpu-np"),
+        ("leading_comma", ",a.example/pool=cpu-np", ""),
+        ("trailing_comma", "a.example/pool=cpu-np,", ""),
+        ("double_comma", "a.example/pool=cpu-np,,b=c", ""),
+        ("uppercase_prefix", "Bad.Example/pool=cpu-np", "Bad.Example/pool=cpu-np"),
+        ("underscore_prefix", "bad_prefix/pool=cpu-np", "bad_prefix/pool=cpu-np"),
+        ("empty_prefix", "/pool=cpu-np", "/pool=cpu-np"),
+        ("multiple_slashes", "a/b/c=cpu-np", "a/b/c=cpu-np"),
+        (
+            "prefix_too_long",
+            f"{'a' * 254}/pool=cpu-np",
+            f"{'a' * 254}/pool=cpu-np",
+        ),
+        ("empty_name", "a.example/=cpu-np", "a.example/=cpu-np"),
+        ("bad_name_start", "a.example/-pool=cpu-np", "a.example/-pool=cpu-np"),
+        ("bad_name_char", "a.example/pool$1=cpu-np", "a.example/pool$1=cpu-np"),
+        (
+            "name_too_long",
+            f"a.example/{'a' * 64}=cpu-np",
+            f"a.example/{'a' * 64}=cpu-np",
+        ),
+        ("bad_value_start", "a.example/pool=-cpu-np", "a.example/pool=-cpu-np"),
+        ("bad_value_char", "a.example/pool=cpu/np", "a.example/pool=cpu/np"),
+        (
+            "value_too_long",
+            f"a.example/pool={'a' * 64}",
+            f"a.example/pool={'a' * 64}",
+        ),
+        (
+            "second_item_bad",
+            "a.example/pool=cpu-np,bad$key=v",
+            "bad$key=v",
+        ),
+    ],
+)
+def test_init_shared_rejects_bad_seed_tolerations(
+    shared_init_env, case_id, value, bad_item
+):
+    proc, calls = _run_step("init-variables", shared_init_env, _SEED_TOLERATIONS=value)
+    assert proc.returncode == 1, f"{case_id}: expected failure, got 0: {proc.stdout}"
+    assert "ERROR:" in proc.stdout
+    if bad_item:
+        assert bad_item in proc.stdout, f"{case_id}: bad item not named: {proc.stdout}"
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_init_cpu_rejects_seed_tolerations(init_env):
+    proc, calls = _run_step(
+        "init-variables", init_env, _SEED_TOLERATIONS="a.example/pool=cpu-np"
+    )
+    assert proc.returncode == 1, f"expected failure, got 0: {proc.stdout}"
+    assert "ERROR:" in proc.stdout
+    assert "_SEED_TOLERATIONS" in proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+@pytest.mark.parametrize(
+    ("renderer", "accelerator"),
+    [
+        (_render_lightning_jobset, "gpu"),
+        (_render_ray_jobset, "gpu"),
+        (_render_ray_jobset, "tpu"),
+    ],
+)
+def test_seed_args_render_seed_tolerations_on_real_charts(env, renderer, accelerator):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=30\n"
+    )
+    overrides = {
+        "_ACCELERATOR": accelerator,
+        "_MACHINE_TYPE": (
+            "a3-ultragpu-8g" if accelerator == "gpu" else "tpu7x-standard-4t"
+        ),
+        "_ZONE": "us-central1-a",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "8",
+        "_SEED_NODES": "4",
+        "_SEED_RANKS_PER_NODE": "4",
+        "_SEED_MACHINE_TYPE": "c4-standard-96",
+        "_SEED_TOLERATIONS": "a.example/pool=cpu-np,example.com/dedicated=seed-1",
+        "_KUEUE_QUEUE": "",
+        "_GPU_RDMA_CLAIM_TEMPLATE": "",
+        "_INFRA_PREFIX": "pfx",
+    }
+    if accelerator == "tpu":
+        overrides.update(
+            {
+                "_TPU_ACCELERATOR": "tpu7x",
+                "_TPU_TOPOLOGY": "2x2x2",
+                "_TPU_PRIORITY": "low",
+                "_TPU_CHIPS_PER_NODE": "4",
+            }
+        )
+
+    seed_args = _collect_helm_args("seed_workload_helm_args", env, **overrides)
+    jobset = renderer(seed_args)
+    pod_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+        "spec"
+    ]
+    assert pod_spec["tolerations"] == [
+        {
+            "key": "a.example/pool",
+            "operator": "Equal",
+            "value": "cpu-np",
+            "effect": "NoSchedule",
+        },
+        {
+            "key": "example.com/dedicated",
+            "operator": "Equal",
+            "value": "seed-1",
+            "effect": "NoSchedule",
+        },
+    ]
+
+    # Measured run must never receive extraTolerations from _SEED_TOLERATIONS.
+    measured_args = _collect_helm_args("shared_workload_helm_args", env, **overrides)
+    assert not any("extraTolerations" in arg for arg in measured_args)
+
+
+def test_pipeline_wires_seed_tolerations_to_init_and_seed_only():
+    pipeline = _load_pipeline()
+    assert pipeline["substitutions"]["_SEED_TOLERATIONS"] == ""
+    steps = {s["id"]: s for s in pipeline["steps"]}
+    for step_id in ("init-variables", "seed-checkpoint"):
+        assert "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}" in steps[step_id].get("env", [])
+    run_env_keys = {
+        entry.split("=", 1)[0] for entry in steps["run-workload"].get("env", [])
+    }
+    assert "_SEED_TOLERATIONS" not in run_env_keys

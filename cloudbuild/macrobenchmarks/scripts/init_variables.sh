@@ -29,6 +29,9 @@ if [ -z "${_CLUSTER:-}" ]; then
   if [ "${ACCELERATOR}" != "cpu" ]; then
     echo "ERROR: _ACCELERATOR must be cpu when _CLUSTER is unset (got '${ACCELERATOR}')."; exit 1
   fi
+  if [ -n "${_SEED_TOLERATIONS:-}" ]; then
+    echo "ERROR: _SEED_TOLERATIONS is only supported in shared-cluster mode (_CLUSTER must be set)."; exit 1
+  fi
 fi
 # Reject an unknown workload before provisioning anything (lib.sh defaults
 # _WORKLOAD and normalizes legacy hf-pytorch-lightning-cpu to
@@ -215,6 +218,9 @@ if [ -n "${_CLUSTER:-}" ]; then
   fi
   if [ -n "${_GPU_RDMA_CLAIM_TEMPLATE:-}" ] && ! [[ "${_GPU_RDMA_CLAIM_TEMPLATE}" =~ ${K8S_NAME_RE} ]]; then
     echo "ERROR: _GPU_RDMA_CLAIM_TEMPLATE must be a valid DNS label (got '${_GPU_RDMA_CLAIM_TEMPLATE}')."; exit 1
+  fi
+  if [ -n "${_SEED_TOLERATIONS:-}" ]; then
+    seed_tolerations_json "${_SEED_TOLERATIONS}" || exit 1
   fi
   if [ "${ACCELERATOR}" = "tpu" ]; then
     if [ "${_WORKLOAD}" != "ray-data-ray-train-pytorch" ]; then
