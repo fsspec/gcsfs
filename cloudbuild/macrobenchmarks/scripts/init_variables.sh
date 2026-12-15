@@ -251,9 +251,12 @@ if [ -n "${_CLUSTER:-}" ]; then
     if [ -n "${_GPU_RDMA_CLAIM_TEMPLATE:-}" ]; then
       echo "ERROR: _GPU_RDMA_CLAIM_TEMPLATE must be empty when _ACCELERATOR=tpu (got '${_GPU_RDMA_CLAIM_TEMPLATE}')."; exit 1
     fi
-    if [ -n "${_TPU_PRIORITY:-}" ] && ! [[ "${_TPU_PRIORITY}" =~ ${K8S_NAME_RE} ]]; then
-      echo "ERROR: _TPU_PRIORITY must be empty or a valid DNS label (got '${_TPU_PRIORITY}')."; exit 1
-    fi
+    case "${_TPU_PRIORITY:-}" in
+      ""|medium|low|very-low) ;;
+      *)
+        echo "ERROR: _TPU_PRIORITY must be empty or one of medium, low, very-low (got '${_TPU_PRIORITY}')."; exit 1
+        ;;
+    esac
   fi
   if [ "${_SEED_CHECKPOINT:-true}" = "true" ] && [ -z "${_CHECKPOINT_LOAD_PATH:-}" ]; then
     if [ -z "${_SEED_MACHINE_TYPE:-}" ]; then

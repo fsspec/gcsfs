@@ -776,6 +776,11 @@ def test_uninstall_release_cpu_mode_unchanged(env):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert calls == ["helm uninstall rel-1"]
 
+    Path(env["STUB_LOG"]).unlink()
+    proc, calls = _run_lib("uninstall_release rel-1 --wait", env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls == ["helm uninstall --wait rel-1"]
+
     proc, calls = _run_step("cleanup-helm", env, _SKIP_CLEANUP="false")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _calls(calls, "helm uninstall") == [
@@ -1404,6 +1409,54 @@ def test_init_shared_accepts_ray_tpu(shared_tpu_init_env):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
+    # 1 rank per chip (_RANKS_PER_NODE == _TPU_CHIPS_PER_NODE) is accepted.
+    Path(shared_tpu_init_env["BUILD_VARS_FILE"]).write_text("")
+    proc, _ = _run_step(
+        "init-variables",
+        shared_tpu_init_env,
+        _RANKS_PER_NODE="4",
+        _SEED_NODES="2",
+        _SEED_RANKS_PER_NODE="4",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # 1-node 2D topology (2x2 = 4 chips) is accepted.
+    Path(shared_tpu_init_env["BUILD_VARS_FILE"]).write_text("")
+    proc, _ = _run_step(
+        "init-variables",
+        shared_tpu_init_env,
+        _NODES="1",
+        _TPU_TOPOLOGY="2x2",
+        _RANKS_PER_NODE="8",
+        _SEED_NODES="2",
+        _SEED_RANKS_PER_NODE="4",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("priority", ["medium", "low", "very-low"])
+def test_tpu_priority_values_pass_init_and_render_ray_chart(
+    shared_tpu_init_env, priority
+):
+    proc, _ = _run_step(
+        "init-variables",
+        shared_tpu_init_env,
+        _TPU_PRIORITY=priority,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        shared_tpu_init_env,
+        _TPU_PRIORITY=priority,
+    )
+    jobset = _render_ray_jobset(helm_args)
+    pod_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+        "spec"
+    ]
+    assert jobset["metadata"]["labels"]["kueue.x-k8s.io/priority-class"] == priority
+    assert pod_spec["priorityClassName"] == priority
+
 
 def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
     proc, calls = _run_step(
@@ -1469,7 +1522,12 @@ def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
         (
             "bad_tpu_priority",
             {"_TPU_PRIORITY": "Bad_Priority"},
-            "_TPU_PRIORITY must be empty or a valid DNS label",
+            "_TPU_PRIORITY must be empty or one of medium, low, very-low",
+        ),
+        (
+            "unknown_tpu_priority_high",
+            {"_TPU_PRIORITY": "high"},
+            "_TPU_PRIORITY must be empty or one of medium, low, very-low",
         ),
         (
             "bad_tpu_chips_per_node",
