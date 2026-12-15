@@ -673,6 +673,49 @@ def test_shared_args_render_ray_chart_on_tpu(env):
     assert "HOST_CACHE_PATH" not in env_map
 
 
+def test_shared_and_seed_args_enable_exclusive_node_on_ray_tpu_chart(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
+    )
+    common = {
+        "_ACCELERATOR": "tpu",
+        "_MACHINE_TYPE": "tpu7x-standard-4t",
+        "_ZONE": "us-west1-a",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "8",
+        "_SEED_NODES": "4",
+        "_SEED_RANKS_PER_NODE": "4",
+        "_SEED_MACHINE_TYPE": "n2d-standard-64",
+        "_TPU_ACCELERATOR": "tpu7x",
+        "_TPU_TOPOLOGY": "2x2x2",
+        "_TPU_PRIORITY": "low",
+        "_TPU_CHIPS_PER_NODE": "4",
+        "_KUEUE_QUEUE": "",
+        "_GPU_RDMA_CLAIM_TEMPLATE": "",
+        "_INFRA_PREFIX": "pfx",
+    }
+    expected_term = {
+        "topologyKey": "kubernetes.io/hostname",
+        "namespaceSelector": {},
+        "labelSelector": {
+            "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"},
+        },
+    }
+    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
+        helm_args = _collect_helm_args(fn_name, env, **common)
+        assert "workload.exclusiveNode=true" in helm_args
+        jobset = _render_ray_jobset(helm_args)
+        pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+        assert (
+            pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+        )
+        terms = pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
+            "requiredDuringSchedulingIgnoredDuringExecution"
+        ]
+        assert expected_term in terms
+        assert len(terms) == 2
+
+
 def test_seed_args_render_ray_chart_on_cpu_for_tpu(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=30\n"
