@@ -328,9 +328,10 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
     pod/node metrics from the cluster's project.
 * **Cloud Build service account in-cluster RBAC**:
   * In `_NAMESPACE`: `create`, `get`, `list`, and `delete` on
-    `jobsets.jobset.x-k8s.io`, `configmaps`, and `services`, plus `get`/`list`
-    on `pods` and `get` on `pods/log` (Helm stores release state in ConfigMaps
-    via `HELM_DRIVER=configmap`, so no Secrets access is needed).
+    `jobsets.jobset.x-k8s.io` and `services`; `create`, `get`, `list`,
+    `update`, and `delete` on `configmaps` (Helm stores and updates release
+    state in ConfigMaps via `HELM_DRIVER=configmap`, so no Secrets access is
+    needed); plus `get`/`list` on `pods` and `get` on `pods/log`.
   * Cluster-scoped `get` on `customresourcedefinitions` for
     `jobsets.jobset.x-k8s.io` (checked by `check-cluster`).
 * **Pod identity** (the `default` Kubernetes service account in `_NAMESPACE`,
