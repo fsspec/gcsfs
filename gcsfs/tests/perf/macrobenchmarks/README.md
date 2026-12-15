@@ -36,9 +36,10 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   over NCCL. The chart requests `workload.ranksPerNode` GPUs (`nvidia.com/gpu`)
   per pod and adds GPU, impending-node-termination, and GKE-managed-components
   tolerations. Under `model_parallel_*` with `TENSOR_PARALLEL_SIZE > 1`, GPU
-  runs shard the streaming dataset by data-parallel rank (`rank // TP` of `DP`)
-  so tensor-parallel partners consume identical batches; CPU mode keeps
-  per-global-rank sharding.
+  runs (and CPU seed runs targeting GPU via `workload.seedTargetAccelerator=gpu`)
+  shard the streaming dataset by data-parallel rank (`rank // TP` of `DP`) so
+  tensor-parallel partners consume identical batches and saved dataloader state
+  matches on GPU resume; CPU benchmark runs keep per-global-rank sharding.
 - **Declared accelerator check:** `ACCELERATOR` is passed to every pod. On GPU
   pods, `launcher.sh` fails fast if neither `nvidia-smi` nor `/dev/nvidia0` is
   present, and `train_pytorch_lightning.py` checks `ACCELERATOR` against

@@ -359,6 +359,7 @@ def dataset_shard_coords(
     world_size: int,
     tensor_parallel_size: int,
     data_parallel_size: int,
+    seed_target_accelerator: str = "",
 ) -> tuple[int, int]:
     """Return ``(shard_rank, shard_world_size)`` for dataset sharding.
 
@@ -369,13 +370,19 @@ def dataset_shard_coords(
     ``(data_parallel, tensor_parallel)`` mesh, so TP partners share DP shard
     ``rank // tensor_parallel_size`` out of ``data_parallel_size``.
 
-    On CPU (including CPU seed runs targeting GPU), the batch is discarded in
-    ``training_step`` so different shards per TP partner are harmless; keep
-    per-global-rank sharding so scheduled CPU benchmarks preserve their dataset
-    read pattern and metrics series.
+    CPU seed runs targeting GPU (``SEED_TARGET_ACCELERATOR=gpu``) use the same
+    DP coordinates so the saved ``StatefulDataLoader`` state in ``meta.pt`` has
+    the same iterable structure and per-worker shard count as the resuming GPU
+    run (avoiding ``KeyError`` / ``IndexError`` in ``_inner_load_state_dict``).
+
+    On CPU benchmark runs (``use_gpu=False`` with no GPU seed target), the
+    batch is discarded in ``training_step`` so different shards per TP partner
+    are harmless; keep per-global-rank sharding so scheduled CPU benchmarks
+    preserve their dataset read pattern and metrics series.
     """
+    for_gpu = use_gpu or seed_target_accelerator.lower() == "gpu"
     if (
-        use_gpu
+        for_gpu
         and training_strategy in MODEL_PARALLEL_STRATEGIES
         and tensor_parallel_size > 1
     ):
@@ -423,14 +430,15 @@ def build_train_dataset(
     logging.info("dataset_num_shards: %d", ds.num_shards)
     if world_size > 1:
         if ds.num_shards % world_size != 0:
-            # Not a multiple of world_size: split_dataset_by_node falls back
+            # Not a multiple of shard_count: split_dataset_by_node falls back
             # to per-sample round-robin, so every rank reads the full dataset.
             logging.warning(
-                "dataset_num_shards=%d is not a multiple of world_size=%d; "
+                "dataset_num_shards=%d is not a multiple of shard_count=%d; "
                 "every rank will read the entire dataset (%dx read "
-                "amplification). Make the dataset's Parquet file count a "
-                "multiple of world_size.",
+                "amplification per data-parallel group). Make the dataset's "
+                "Parquet file count a multiple of %d.",
                 ds.num_shards,
+                world_size,
                 world_size,
                 world_size,
             )
@@ -1010,6 +1018,7 @@ if __name__ == "__main__":
         world_size=world_size,
         tensor_parallel_size=tensor_parallel_size,
         data_parallel_size=data_parallel_size,
+        seed_target_accelerator=seed_target_accelerator,
     )
     ds = build_train_dataset(
         dataset_path,

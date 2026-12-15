@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import datetime
 import os
 import socket
 from pathlib import Path
@@ -137,8 +138,9 @@ def test_dataset_shard_coords_gpu_tp1_unchanged(strategy):
     ("world_size", "tp_size", "dp_size"),
     [(16, 2, 8), (8, 4, 2), (8, 1, 8)],
 )
+@pytest.mark.parametrize("seed_target", ["", "cpu", "CPU"])
 def test_dataset_shard_coords_cpu_unchanged_for_every_strategy(
-    strategy, world_size, tp_size, dp_size
+    strategy, world_size, tp_size, dp_size, seed_target
 ):
     dataset_shard_coords, _ = _load_shard_coords_fn()
     for rank in range(world_size):
@@ -149,7 +151,54 @@ def test_dataset_shard_coords_cpu_unchanged_for_every_strategy(
             world_size=world_size,
             tensor_parallel_size=tp_size,
             data_parallel_size=dp_size,
+            seed_target_accelerator=seed_target,
         ) == (rank, world_size)
+
+
+@pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
+@pytest.mark.parametrize("seed_target", ["gpu", "GPU"])
+@pytest.mark.parametrize(
+    ("world_size", "tp_size", "dp_size"),
+    [(16, 2, 8), (8, 4, 2)],
+)
+def test_dataset_shard_coords_cpu_seed_for_gpu_matches_gpu_coords(
+    strategy, seed_target, world_size, tp_size, dp_size
+):
+    dataset_shard_coords, _ = _load_shard_coords_fn()
+    for rank in range(world_size):
+        seed_coords = dataset_shard_coords(
+            use_gpu=False,
+            training_strategy=strategy,
+            rank=rank,
+            world_size=world_size,
+            tensor_parallel_size=tp_size,
+            data_parallel_size=dp_size,
+            seed_target_accelerator=seed_target,
+        )
+        gpu_coords = dataset_shard_coords(
+            use_gpu=True,
+            training_strategy=strategy,
+            rank=rank,
+            world_size=world_size,
+            tensor_parallel_size=tp_size,
+            data_parallel_size=dp_size,
+        )
+        assert seed_coords == gpu_coords == (rank // tp_size, dp_size)
+
+
+@pytest.mark.parametrize("strategy", NON_MP_STRATEGIES)
+def test_dataset_shard_coords_cpu_seed_for_gpu_non_mp_unchanged(strategy):
+    dataset_shard_coords, _ = _load_shard_coords_fn()
+    for rank in range(16):
+        assert dataset_shard_coords(
+            use_gpu=False,
+            training_strategy=strategy,
+            rank=rank,
+            world_size=16,
+            tensor_parallel_size=2,
+            data_parallel_size=8,
+            seed_target_accelerator="gpu",
+        ) == (rank, 16)
 
 
 def test_dataset_shard_coords_gpu_rejects_mismatched_mesh():
@@ -196,6 +245,8 @@ def test_main_wires_dataset_shard_coords_into_build_train_dataset():
     shard_kw = {kw.arg: kw.value for kw in shard_call.keywords}
     assert isinstance(shard_kw.get("use_gpu"), ast.Name)
     assert shard_kw["use_gpu"].id == "use_gpu"
+    assert isinstance(shard_kw.get("seed_target_accelerator"), ast.Name)
+    assert shard_kw["seed_target_accelerator"].id == "seed_target_accelerator"
 
     build_kw = {kw.arg: kw.value for kw in build_call.keywords}
     assert isinstance(build_kw.get("rank"), ast.Name)
@@ -257,7 +308,12 @@ def _tp_gloo_worker(rank, world_size, port, use_dp_coords, losses_path):
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    dist.init_process_group(
+        backend="gloo",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=30),
+    )
     try:
         mesh = init_device_mesh(
             "cpu",
@@ -334,6 +390,10 @@ def test_tp_partners_match_losses_and_survive_variable_seqlen_gloo(tmp_path):
     import json
 
     pytest.importorskip("torch")
+    pytest.importorskip("torch.distributed.tensor")
+    fsdp_mod = pytest.importorskip("torch.distributed.fsdp")
+    if not hasattr(fsdp_mod, "fully_shard"):
+        pytest.skip("torch.distributed.fsdp.fully_shard not available")
     import torch.multiprocessing as mp
 
     # 1. Control: global-rank sharding with mismatched seq_len across TP
@@ -368,6 +428,125 @@ def test_tp_partners_match_losses_and_survive_variable_seqlen_gloo(tmp_path):
         )
         for rank in range(4)
     }
-    # TP partners (0, 1) and (2, 3) must see identical losses on both steps.
+    # TP partners (0, 1) and (2, 3) must see identical losses on both steps,
+    # while distinct DP groups (0 vs 2) train on distinct batches.
     assert losses[0] == pytest.approx(losses[1], rel=1e-5, abs=1e-5)
     assert losses[2] == pytest.approx(losses[3], rel=1e-5, abs=1e-5)
+    assert losses[0] != pytest.approx(losses[2], rel=1e-5, abs=1e-5)
+
+
+def _collate_texts(examples):
+    return [ex["text"] for ex in examples]
+
+
+@pytest.mark.parametrize(
+    ("num_shards", "world_size", "tp_size", "dp_size"),
+    [
+        (20, 8, 4, 2),
+        (64, 16, 2, 8),
+    ],
+)
+def test_cpu_seed_for_gpu_dataloader_state_roundtrip(
+    tmp_path, monkeypatch, num_shards, world_size, tp_size, dp_size
+):
+    """Saving StatefulDataLoader state on a CPU seed targeting GPU and loading
+    it on the resuming GPU run must succeed and align TP partners.
+    """
+    datasets = pytest.importorskip("datasets")
+    pytest.importorskip("datasets.distributed")
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    torch = pytest.importorskip("torch")
+    StatefulDataLoader = pytest.importorskip(
+        "torchdata.stateful_dataloader"
+    ).StatefulDataLoader
+
+    dataset_shard_coords, tree = _load_shard_coords_fn()
+    patch_node = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_patch_datasets_worker_restore"
+    )
+    orig_prepare = datasets.IterableDataset._prepare_ex_iterable_for_iteration
+    monkeypatch.setattr(
+        datasets.IterableDataset, "_prepare_ex_iterable_for_iteration", orig_prepare
+    )
+    ns = {"datasets": datasets, "torch": torch}
+    exec(
+        compile(
+            ast.Module(body=[patch_node], type_ignores=[]), str(TRAIN_SCRIPT), "exec"
+        ),
+        ns,
+    )
+    ns["_patch_datasets_worker_restore"]()
+
+    for i in range(num_shards):
+        table = pa.table({"text": [f"s{i:02d}-r{j:03d}" for j in range(20)]})
+        pq.write_table(table, tmp_path / f"part-{i:05d}.parquet")
+
+    def _build_ds(ds_rank: int, ds_world_size: int):
+        ds = datasets.load_dataset(
+            "parquet",
+            data_files=f"{tmp_path}/*.parquet",
+            split="train",
+            streaming=True,
+            columns=["text"],
+        )
+        ds = ds.shuffle(seed=42, buffer_size=40, max_buffer_input_shards=10)
+        if ds_world_size > 1:
+            ds = datasets.distributed.split_dataset_by_node(
+                ds, rank=ds_rank, world_size=ds_world_size
+            )
+        return ds
+
+    # Rank 0 CPU seed targeting GPU saves meta.pt dataloader state after 1 step.
+    seed_rank, seed_ws = dataset_shard_coords(
+        use_gpu=False,
+        training_strategy="model_parallel_sharded",
+        rank=0,
+        world_size=world_size,
+        tensor_parallel_size=tp_size,
+        data_parallel_size=dp_size,
+        seed_target_accelerator="gpu",
+    )
+    seed_loader = StatefulDataLoader(
+        _build_ds(seed_rank, seed_ws),
+        batch_size=4,
+        collate_fn=_collate_texts,
+        num_workers=2,
+        persistent_workers=True,
+        prefetch_factor=2,
+        multiprocessing_context="fork",
+    )
+    seed_it = iter(seed_loader)
+    next(seed_it)
+    saved_state = seed_loader.state_dict()
+    del seed_it, seed_loader
+
+    # TP partners (rank 0 and rank 1) on GPU restore rank 0's saved state and
+    # must receive identical resumed batches without KeyError/IndexError.
+    partner_batches = []
+    for gpu_rank in (0, 1):
+        ds_rank, ds_ws = dataset_shard_coords(
+            use_gpu=True,
+            training_strategy="model_parallel_sharded",
+            rank=gpu_rank,
+            world_size=world_size,
+            tensor_parallel_size=tp_size,
+            data_parallel_size=dp_size,
+        )
+        gpu_loader = StatefulDataLoader(
+            _build_ds(ds_rank, ds_ws),
+            batch_size=4,
+            collate_fn=_collate_texts,
+            num_workers=2,
+            persistent_workers=True,
+            prefetch_factor=2,
+            multiprocessing_context="fork",
+        )
+        gpu_loader.load_state_dict(saved_state)
+        gpu_it = iter(gpu_loader)
+        partner_batches.append([next(gpu_it) for _ in range(2)])
+        del gpu_it, gpu_loader
+
+    assert partner_batches[0] == partner_batches[1]
