@@ -75,8 +75,8 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   every pod. On GPU pods, `launcher.sh` fails fast if neither `nvidia-smi` nor
   `/dev/nvidia0` is present. In `llama_3_1_8b_ray_train.py`, every worker checks
   that its observed device (`cuda` → `gpu`, `tpu` → `tpu`, else `cpu`) matches
-  `ACCELERATOR`, and TPU workers also verify that Ray world ranks align with
-  host completion indices (`rank // ranks_per_node == node_rank`).
+  `ACCELERATOR`, and TPU workers also verify that each host's ranks are
+  contiguous by Ray Train's `node_rank` (`rank // ranks_per_node == node_rank`).
 - **Image `torch` preservation and CPU seed restore:** when `accelerator=gpu`
   (or `workload.gpu=true`), `accelerator=tpu`, or on CPU seed runs with
   `workload.seedTargetAccelerator` set (`gpu` or `tpu`), `launcher.sh` pins the
@@ -360,11 +360,13 @@ README).
     (`workload.ranksPerNode` at least `gpu.gpusPerNode`, default `8`); Helm
     rejects partial-node multi-node configurations.
   - **TPU slice preparation (`accelerator=tpu`):**
-    - Requests `tpu.chipsPerNode` (`google.com/tpu`, default `4`) per pod and
-      requires `workload.ranksPerNode` to equal `tpu.chipsPerNode` (one rank per
-      chip) or `2 × tpu.chipsPerNode` (one rank per TensorCore, e.g. `8` ranks
-      per 4-chip host). Enforces a release name of at most 20 characters and
-      restricts `workload.trainingStrategy` to `ddp` or `fsdp_sharded`.
+    - The chart requests `tpu.chipsPerNode` (`google.com/tpu`, default `4`) per
+      pod, requires `workload.ranksPerNode` to equal `tpu.chipsPerNode` (one
+      rank per chip) or `2 × tpu.chipsPerNode` (one rank per TensorCore, e.g.
+      `8` ranks per 4-chip host), and enforces a release name of at most 20
+      characters. The pipeline's `init-variables` step and
+      `llama_3_1_8b_ray_train.py` restrict `workload.trainingStrategy` to `ddp`
+      or `fsdp_sharded`.
     - Sets the raylet and TorchTPU environment that KubeRay's TPU webhook
       normally injects: the chart sets `TPU_NAME` (release name),
       `TPU_TOPOLOGY`, `TPU_ACCELERATOR_TYPE`
@@ -386,7 +388,8 @@ README).
       to `TorchTrainer`. Setup checks and the Ray driver run with
       `TORCH_DEVICE_BACKEND_AUTOLOAD=0` so parent processes do not initialize
       the TPU before Ray Train workers claim devices; workers verify device
-      `tpu` and check that Ray world ranks align with host completion indices.
+      `tpu` and check that each host's ranks are contiguous by Ray Train's
+      `node_rank` (`rank // ranks_per_node == node_rank`).
     - When uninstalling TPU releases directly, use foreground cascade
       (`helm uninstall <release> --cascade=foreground --wait --timeout 10m`;
       never force-delete TPU pods).

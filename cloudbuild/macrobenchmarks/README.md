@@ -363,14 +363,16 @@ substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pyt
   (`buildid-<8-char build id>`, 16 characters) and `SEED_RELEASE`
   (`<RUN_ID>-s`, 18 characters) satisfy this automatically.
 
-Example `gcloud builds submit` substitution set (replace placeholders with your
-own values):
+Example ad-hoc `gcloud builds triggers run` invocation using the run trigger
+created in [Setting up the triggers](#setting-up-the-triggers) (replace
+placeholders with your own values; use `gcloud builds triggers run --branch=...`
+rather than `gcloud builds submit` so Cloud Build populates `BRANCH_NAME`):
 
 ```bash
-gcloud builds submit \
+gcloud builds triggers run gcsfs-macrobench-run \
   --project=my-project \
   --region=us-west1 \
-  --config=cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml \
+  --branch=main \
   --substitutions=\
 _INFRA_PREFIX=my-prefix,\
 _CLUSTER=my-tpu-project/us-west1/my-tpu-cluster,\
