@@ -272,3 +272,83 @@ def test_build_filter_includes_all_patterns():
     for pattern in hf.ALL_PATTERNS:
         assert pattern in filter_str
     assert hf.CHECKPOINT_SIZE_PATTERN in hf.ALL_PATTERNS
+
+
+def test_build_filter_adds_cluster_and_namespace_when_given():
+    regex_or = " OR ".join(f'textPayload =~ "{p}"' for p in hf.ALL_PATTERNS)
+    expected_default = (
+        'resource.type="k8s_container" '
+        'resource.labels.project_id="p" '
+        'resource.labels.pod_name:"r-workload-0-" '
+        "severity>=DEFAULT "
+        'timestamp>="2026-01-01T00:00:00Z" '
+        'timestamp<="2026-01-01T01:00:00Z" '
+        f"AND ({regex_or})"
+    )
+
+    default_filter = hf.build_filter(
+        project="p",
+        run_id="r",
+        start_time="2026-01-01T00:00:00Z",
+        end_time="2026-01-01T01:00:00Z",
+    )
+    assert "cluster_name" not in default_filter
+    assert "namespace_name" not in default_filter
+    assert default_filter == expected_default
+
+    scoped_filter = hf.build_filter(
+        project="p",
+        run_id="r",
+        start_time="2026-01-01T00:00:00Z",
+        end_time="2026-01-01T01:00:00Z",
+        cluster_name="c1",
+        namespace="ns1",
+    )
+    assert (
+        'resource.labels.cluster_name="c1" resource.labels.namespace_name="ns1"'
+        in scoped_filter
+    )
+
+
+def test_main_passes_cluster_name_and_namespace(monkeypatch, tmp_path):
+    captured = {}
+
+    class _StubLoggingClient:
+        pass
+
+    monkeypatch.setattr(
+        "google.cloud.logging_v2.services.logging_service_v2.LoggingServiceV2Client",
+        _StubLoggingClient,
+    )
+
+    def _fake_iter(client, project, filter_string):
+        captured["project"] = project
+        captured["filter"] = filter_string
+        return iter(())
+
+    monkeypatch.setattr(hf, "iter_log_entries", _fake_iter)
+    hf.main(
+        [
+            "--run-id",
+            "r",
+            "--project",
+            "mp",
+            "--start-time",
+            "2026-01-01T00:00:00Z",
+            "--end-time",
+            "2026-01-01T01:00:00Z",
+            "--checkpoint-location",
+            "gs://b/ckpt",
+            "--out-dir",
+            str(tmp_path),
+            "--cluster-name",
+            "c1",
+            "--namespace",
+            "ns1",
+        ]
+    )
+    assert captured["project"] == "mp"
+    assert (
+        'resource.labels.cluster_name="c1" resource.labels.namespace_name="ns1"'
+        in captured["filter"]
+    )

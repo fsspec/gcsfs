@@ -544,3 +544,136 @@ def test_assemble_rows_uses_bucket_window_for_node_capacity():
         == (0, 420)
         for r in bucket_reqs
     )
+
+
+def test_pod_series_use_metrics_project_and_buckets_use_project():
+    client = _FakeClient(
+        {
+            "kubernetes.io/container/cpu/core_usage_time": [
+                _series("run-workload-0-a", [2.0])
+            ],
+            "kubernetes.io/pod/network/received_bytes_count": [
+                _series("run-workload-0-a", [10.0])
+            ],
+            "kubernetes.io/node/cpu/allocatable_cores": [_bucket_series([47.8])],
+            "storage.googleapis.com/network/sent_bytes_count": [_bucket_series([10.0])],
+            "storage.googleapis.com/api/request_count": [_bucket_series([5.0])],
+        }
+    )
+
+    monitoring.assemble_rows(
+        client,
+        None,
+        project="p",
+        metrics_project="mp",
+        run_id="run",
+        cluster="c1",
+        checkpoint_bucket="ckpt",
+        dataset_bucket="ds",
+        restore_rows=[],
+        start_epoch=0,
+        end_epoch=600,
+    )
+
+    pod_reqs = [
+        r
+        for r in client.requests
+        if 'resource.type = "k8s_container"' in r["filter"]
+        or 'resource.type = "k8s_pod"' in r["filter"]
+    ]
+    node_reqs = [
+        r for r in client.requests if 'resource.type = "k8s_node"' in r["filter"]
+    ]
+    bucket_reqs = [
+        r for r in client.requests if 'resource.type = "gcs_bucket"' in r["filter"]
+    ]
+    assert pod_reqs and all(r["name"] == "projects/mp" for r in pod_reqs)
+    assert node_reqs and all(r["name"] == "projects/mp" for r in node_reqs)
+    assert bucket_reqs and all(r["name"] == "projects/p" for r in bucket_reqs)
+
+
+def test_node_capacity_scoped_to_node_names():
+    client = _FakeClient(
+        {
+            "kubernetes.io/node/cpu/allocatable_cores": [_bucket_series([96.0])],
+            "kubernetes.io/node/memory/allocatable_bytes": [_bucket_series([300.0])],
+        }
+    )
+    monitoring.collect_node_capacity(
+        client,
+        project="mp",
+        cluster="c1",
+        start_epoch=0,
+        end_epoch=600,
+        node_names=["n1", "n2"],
+    )
+    assert len(client.requests) == len(monitoring.NODE_SERIES)
+    for req in client.requests:
+        assert req["name"] == "projects/mp"
+        assert 'resource.labels.cluster_name = "c1"' in req["filter"]
+        assert 'resource.labels.node_name = one_of("n1","n2")' in req["filter"]
+
+
+def test_main_passes_metrics_project_and_node_names_and_keeps_storage_project(
+    monkeypatch, tmp_path
+):
+    fake_client = _FakeClient({})
+    storage_projects = []
+
+    class _FakeStorageClient:
+        def __init__(self, project):
+            storage_projects.append(project)
+
+        def list_blobs(self, *args, **kwargs):
+            return iter(())
+
+    monkeypatch.setattr(
+        "google.cloud.monitoring_v3.MetricServiceClient",
+        lambda: fake_client,
+    )
+    monkeypatch.setattr("google.cloud.storage.Client", _FakeStorageClient)
+
+    monitoring.main(
+        [
+            "--project",
+            "p",
+            "--metrics-project",
+            "mp",
+            "--run-id",
+            "run",
+            "--start-time",
+            "2026-01-01T00:00:00Z",
+            "--end-time",
+            "2026-01-01T01:00:00Z",
+            "--out-dir",
+            str(tmp_path),
+            "--cluster",
+            "c1",
+            "--node-names",
+            "n1,n2",
+            "--checkpoint-bucket",
+            "ckpt",
+        ]
+    )
+
+    assert storage_projects == ["p"]
+    pod_reqs = [
+        r
+        for r in fake_client.requests
+        if 'resource.type = "k8s_container"' in r["filter"]
+        or 'resource.type = "k8s_pod"' in r["filter"]
+    ]
+    node_reqs = [
+        r for r in fake_client.requests if 'resource.type = "k8s_node"' in r["filter"]
+    ]
+    bucket_reqs = [
+        r for r in fake_client.requests if 'resource.type = "gcs_bucket"' in r["filter"]
+    ]
+    assert pod_reqs and all(r["name"] == "projects/mp" for r in pod_reqs)
+    assert node_reqs and all(
+        r["name"] == "projects/mp"
+        and 'resource.labels.cluster_name = "c1"' in r["filter"]
+        and 'resource.labels.node_name = one_of("n1","n2")' in r["filter"]
+        for r in node_reqs
+    )
+    assert bucket_reqs and all(r["name"] == "projects/p" for r in bucket_reqs)

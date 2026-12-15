@@ -6,6 +6,8 @@ injectable iterable of LogEntry, so it is unit-testable without a Cloud
 Logging client.
 """
 
+from __future__ import annotations
+
 import argparse
 import re
 from collections import defaultdict
@@ -286,12 +288,26 @@ def parse_entries(
     return out
 
 
-def build_filter(*, project: str, run_id: str, start_time: str, end_time: str) -> str:
+def build_filter(
+    *,
+    project: str,
+    run_id: str,
+    start_time: str,
+    end_time: str,
+    cluster_name: str | None = None,
+    namespace: str | None = None,
+) -> str:
     """Cloud Logging filter matching the patterns in ``ALL_PATTERNS``."""
     regex_or = " OR ".join(f'textPayload =~ "{p}"' for p in ALL_PATTERNS)
+    extra = ""
+    if cluster_name:
+        extra += f'resource.labels.cluster_name="{cluster_name}" '
+    if namespace:
+        extra += f'resource.labels.namespace_name="{namespace}" '
     return (
         'resource.type="k8s_container" '
         f'resource.labels.project_id="{project}" '
+        f"{extra}"
         f'resource.labels.pod_name:"{run_id}-workload-0-" '
         "severity>=DEFAULT "
         f'timestamp>="{start_time}" '
@@ -311,6 +327,8 @@ def main(argv=None) -> None:
     parser.add_argument("--checkpoint-location", required=True)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--run-type", default="perf_optimization")
+    parser.add_argument("--cluster-name")
+    parser.add_argument("--namespace")
     args = parser.parse_args(argv)
 
     from google.cloud.logging_v2.services.logging_service_v2 import (
@@ -323,6 +341,8 @@ def main(argv=None) -> None:
         run_id=args.run_id,
         start_time=args.start_time,
         end_time=args.end_time,
+        cluster_name=args.cluster_name,
+        namespace=args.namespace,
     )
 
     parsed = parse_entries(
