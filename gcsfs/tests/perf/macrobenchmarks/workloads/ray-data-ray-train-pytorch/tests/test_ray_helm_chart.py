@@ -182,6 +182,28 @@ def test_invalid_accelerator_fails():
     assert "accelerator must be 'cpu' or 'gpu'" in result.stderr
 
 
+@pytest.mark.parametrize("bad_accelerator", ["tpu", "bogus"])
+def test_invalid_accelerator_fails_even_when_workload_gpu_is_true(bad_accelerator):
+    result = _render_raw(f"accelerator={bad_accelerator}", "workload.gpu=true")
+
+    assert result.returncode != 0
+    assert (
+        f"accelerator must be 'cpu' or 'gpu' (got \"{bad_accelerator}\")"
+        in result.stderr
+    )
+
+
+def test_cpu_accelerator_with_workload_gpu_alias_renders_gpu():
+    resources = _render("accelerator=cpu", "workload.gpu=true")
+    container = _container(resources)
+    env = _container_env(resources)
+
+    assert env["ACCELERATOR"] == "gpu"
+    assert env["USE_GPU"] == "true"
+    assert container["resources"]["requests"] == {"nvidia.com/gpu": 4}
+    assert container["resources"]["limits"] == {"nvidia.com/gpu": 4}
+
+
 def test_multinode_queue_requires_full_gpu_nodes():
     for gpu_set in ("accelerator=gpu", "workload.gpu=true"):
         result = _render_raw(

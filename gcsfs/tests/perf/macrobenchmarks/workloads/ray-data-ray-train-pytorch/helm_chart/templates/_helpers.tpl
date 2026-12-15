@@ -1,16 +1,18 @@
 {{- define "ray.accelerator" -}}
-{{- if or (eq (toString .Values.accelerator) "gpu") .Values.workload.gpu -}}
+{{- $raw := toString .Values.accelerator -}}
+{{- if and (has $raw (list "cpu" "gpu")) (or (eq $raw "gpu") .Values.workload.gpu) -}}
 gpu
 {{- else -}}
-{{- toString .Values.accelerator -}}
+{{- $raw -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "ray.validate" -}}
-{{- $acc := include "ray.accelerator" . -}}
-{{- if not (has $acc (list "cpu" "gpu")) -}}
-  {{- fail (printf "accelerator must be 'cpu' or 'gpu' (got %q)" $acc) -}}
+{{- $rawAcc := toString .Values.accelerator -}}
+{{- if not (has $rawAcc (list "cpu" "gpu")) -}}
+  {{- fail (printf "accelerator must be 'cpu' or 'gpu' (got %q)" $rawAcc) -}}
 {{- end -}}
+{{- $acc := include "ray.accelerator" . -}}
 {{- if eq $acc "gpu" -}}
   {{- $ranks := int (default 4 .Values.workload.ranksPerNode) -}}
   {{- $gpusPerNode := int .Values.gpu.gpusPerNode -}}
