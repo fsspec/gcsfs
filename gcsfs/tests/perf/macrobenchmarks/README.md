@@ -21,7 +21,7 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 | Workload | Stack | Compute |
 | :-- | :-- | :-- |
 | `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU by default. GPU with `accelerator=gpu`. |
-| `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `accelerator=gpu` (or legacy alias `workload.gpu=true`). |
+| `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `accelerator=gpu` (or legacy alias `workload.gpu=true`). TPU (TorchTPU) with `accelerator=tpu`. |
 | `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` / `TpuGraphTrainer` (up to 6D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP` + `EP`. TPU has no `CP`, and TPU Qwen3.5 has no `TP` or `PP`) with a Grain dataloader streaming Parquet (or WebDataset `.tar` shards for GPU Qwen3.5) over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmarks for **Llama 3.1 70B**, **Qwen3.5-397B-A17B** (multimodal VL on GPU, text-only on TPU), and **DeepSeek-V3 671B** (GPU only). |
 | `adk-agent` (Cloud Build `_WORKLOAD`, with `_SCENARIO`) | ADK `FsspecArtifactService` over `gcsfs`, driven by `adk_bench.py` | CPU only, one pod. See below. |
 
@@ -61,17 +61,34 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   Llama-3.1-8B training over NCCL. The chart requests `workload.ranksPerNode`
   GPUs (`nvidia.com/gpu`) per pod and adds GPU, impending-node-termination, and
   GKE-managed-components tolerations.
+- **TPU mode (`accelerator=tpu`):** real Llama-3.1-8B training over TorchTPU
+  (`tpu_dist` backend) with `ddp` or `fsdp_sharded`, bf16 weights and bf16
+  autocast (no `GradScaler`, non-fused `AdamW`). The chart requests
+  `tpu.chipsPerNode` TPU chips (`google.com/tpu`, default `4`) per pod, accepts
+  `workload.ranksPerNode` equal to `tpu.chipsPerNode` (one rank per chip) or
+  `2 × tpu.chipsPerNode` (one rank per TensorCore, e.g. `8` on 4-chip hosts),
+  adds `cloud.google.com/gke-tpu-accelerator` and
+  `cloud.google.com/gke-tpu-topology` node selectors plus a
+  `google.com/tpu:NoSchedule` toleration, and enforces a 20-character release
+  name limit.
 - **Declared accelerator check:** `ACCELERATOR` and `USE_GPU` are passed to
   every pod. On GPU pods, `launcher.sh` fails fast if neither `nvidia-smi` nor
-  `/dev/nvidia0` is present.
+  `/dev/nvidia0` is present. In `llama_3_1_8b_ray_train.py`, every worker checks
+  that its observed device (`cuda` → `gpu`, `tpu` → `tpu`, else `cpu`) matches
+  `ACCELERATOR`, and TPU workers also verify that Ray world ranks align with
+  host completion indices (`rank // ranks_per_node == node_rank`).
 - **Image `torch` preservation and CPU seed restore:** when `accelerator=gpu`
-  (or `workload.gpu=true`) — and on CPU seed runs with
-  `workload.seedTargetAccelerator` set — `launcher.sh` pins the container
-  image's `torch`, `torchvision`, `torchaudio`, `triton`, and `nvidia-*`
-  packages via `PIP_CONSTRAINT` instead of installing `requirements-cpu.txt`. A
-  seed checkpoint written by a CPU run restores into the GPU run.
-- BigQuery records `workload_name` as `ray-data-ray-train-pytorch` for CPU runs
-  and `ray-data-ray-train-pytorch-gpu` for GPU runs.
+  (or `workload.gpu=true`), `accelerator=tpu`, or on CPU seed runs with
+  `workload.seedTargetAccelerator` set (`gpu` or `tpu`), `launcher.sh` pins the
+  container image's `torch`, `torch-tpu`/`torch_tpu`, `libtpu`, `torchvision`,
+  `torchaudio`, `triton`, and `nvidia-*` packages via `PIP_CONSTRAINT` instead
+  of installing `requirements-cpu.txt` (for TPU and TPU-targeted seeds it also
+  defaults `PIP_CONFIG_FILE=/dev/null` and runs setup/driver/seed Python
+  processes with `TORCH_DEVICE_BACKEND_AUTOLOAD=0`). A seed checkpoint written
+  by a CPU run restores into the GPU or TPU run.
+- BigQuery records `workload_name` as `ray-data-ray-train-pytorch` for CPU runs,
+  `ray-data-ray-train-pytorch-gpu` for GPU runs, and
+  `ray-data-ray-train-pytorch-tpu` for TPU runs.
 
 **TorchTitan workload**
 
@@ -187,6 +204,9 @@ The defaults are `nodes: 2` and `ranksPerNode: 4`, which gives 8 ranks.
 | `model_parallel_full` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Unsupported (uses sharded DCP) | One file, written by rank 0 |
 | `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 6D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`, `EP`). TPU rejects `CP`. TPU Qwen3.5 also rejects `TP` and `PP` | One shard per rank |
 
+On TPU (`accelerator=tpu`), `ray-data-ray-train-pytorch` supports `ddp` and
+`fsdp_sharded` only.
+
 ## Checkpoints
 
 The following Cloud Build settings apply across the workloads:
@@ -282,10 +302,11 @@ defaults it to `""` for the same reason.
 ## GPU and TPU
 
 Default Cloud Build runs (`_CLUSTER` empty) provision ephemeral CPU nodes
-(`c4-standard-192`). Setting `_CLUSTER=<project>/<location>/<cluster>` and
-`_ACCELERATOR=gpu` runs `hf-datasets-pytorch-lightning` or
-`ray-data-ray-train-pytorch` on GPUs on an existing shared cluster (see the
-Cloud Build README).
+(`c4-standard-192`). Setting `_CLUSTER=<project>/<location>/<cluster>` runs
+`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch` on GPUs
+(`_ACCELERATOR=gpu`), or `ray-data-ray-train-pytorch` on TPUs
+(`_ACCELERATOR=tpu`), on an existing shared cluster (see the Cloud Build
+README).
 
 - **Lightning (`hf-datasets-pytorch-lightning`)**: CPU by default
   (`accelerator=cpu`); set `accelerator=gpu` for real GPU training.
@@ -313,13 +334,20 @@ Cloud Build README).
 
 - **Ray (`ray-data-ray-train-pytorch`)**: CPU by default (`accelerator=cpu`);
   set `accelerator=gpu` (or the legacy alias `workload.gpu=true`) for real GPU
-  training, either through Cloud Build shared-cluster mode or by deploying the
-  chart directly with Helm.
-  - Chart GPU and shared-cluster values match Lightning: `accelerator` (`cpu`
-    or `gpu`, with `workload.gpu=true` as an alias for `gpu`),
-    `gpu.gpusPerNode` (default `8`), `gpu.rdmaClaimTemplate` (default `""`;
-    when set on GPU, attaches a DRA `ResourceClaimTemplate` named `rdma` while
-    preserving pod networking and Workload Identity), `kueueQueue` (default
+  training, or `accelerator=tpu` for real TorchTPU training, either through
+  Cloud Build shared-cluster mode or by deploying the chart directly with Helm.
+  - Chart GPU, TPU, and shared-cluster values: `accelerator` (`cpu`, `gpu`, or
+    `tpu`; `workload.gpu=true` is an alias for `gpu` and cannot be combined with
+    `accelerator=tpu`), `gpu.gpusPerNode` (default `8`),
+    `gpu.rdmaClaimTemplate` (default `""`; when set on GPU, attaches a DRA
+    `ResourceClaimTemplate` named `rdma` while preserving pod networking and
+    Workload Identity; rejected on CPU and TPU), `tpu.accelerator` (default
+    `"tpu7x"`), `tpu.chipsPerNode` (default `4`), `tpu.topology` (default `""`;
+    required for `tpu`, `WxH` or `WxHxD` chip dimensions whose product must
+    equal `workload.nodes × tpu.chipsPerNode`), `tpu.priority` (default `""`;
+    `""`, `medium`, `low`, or `very-low`; when set on TPU, sets both JobSet
+    label `kueue.x-k8s.io/priority-class` and pod `priorityClassName`),
+    `tpu.rayAcceleratorType` (default `"TPU-V7X"`), `kueueQueue` (default
     `""`; sets `kueue.x-k8s.io/queue-name` on the JobSet and
     `kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname` on GPU
     pods), `declaredDurationMinutes` (default `""`; sets the pod label
@@ -331,9 +359,41 @@ Cloud Build README).
     multi-node runs (`workload.nodes > 1`) must use full nodes
     (`workload.ranksPerNode` at least `gpu.gpusPerNode`, default `8`); Helm
     rejects partial-node multi-node configurations.
-  - `launcher.sh` preserves the container image's CUDA `torch` stack on GPU
-    runs and on CPU seed runs with `workload.seedTargetAccelerator` set, and
-    the seed checkpoint a CPU run writes restores into the GPU run. For CPU
+  - **TPU slice preparation (`accelerator=tpu`):**
+    - Requests `tpu.chipsPerNode` (`google.com/tpu`, default `4`) per pod and
+      requires `workload.ranksPerNode` to equal `tpu.chipsPerNode` (one rank per
+      chip) or `2 × tpu.chipsPerNode` (one rank per TensorCore, e.g. `8` ranks
+      per 4-chip host). Enforces a release name of at most 20 characters and
+      restricts `workload.trainingStrategy` to `ddp` or `fsdp_sharded`.
+    - Sets the raylet and TorchTPU environment that KubeRay's TPU webhook
+      normally injects: the chart sets `TPU_NAME` (release name),
+      `TPU_TOPOLOGY`, `TPU_ACCELERATOR_TYPE`
+      (`<tpu.accelerator>-<nodes × chipsPerNode × 2>`), `TPU_TOPOLOGY_HINT`
+      (comma-separated chip topology, plus `,<ranksPerNode / chipsPerNode>` when
+      `ranksPerNode > chipsPerNode`, e.g. `2,2,2,2` for `2x2x2` at 8 ranks/node),
+      `RAY_TPU_RESOURCE_PER_CHIP` (`ranksPerNode / chipsPerNode`), and
+      `RAY_TPU_ACCELERATOR_TYPE` (`tpu.rayAcceleratorType`).
+    - Before `ray start`, `launcher.sh` defaults `TPU_WORKER_ID` to
+      `JOB_COMPLETION_INDEX`, runs `python3 -m torch.tpu.distributed` (with
+      retries, passing `TORCH_TPU_TOPOLOGY=$TPU_TOPOLOGY_HINT`,
+      `TORCH_TPU_DEVICES_PER_HOST=$RANKS_PER_NODE`, and
+      `NODE_RANK=$JOB_COMPLETION_INDEX`) to derive and export
+      `TORCH_TPU_TOPOLOGY`, `TORCH_TPU_SLICEBUILDER_ADDRESSES`, and
+      `TORCH_TPU_DEVICES_PER_HOST`, and starts the raylet with
+      `--resources '{"train_slot": <ranksPerNode>, "TPU": <ranksPerNode>}'`.
+    - `llama_3_1_8b_ray_train.py` passes
+      `ScalingConfig(num_workers=<world>, use_tpu=True, topology=<tpu.topology>, accelerator_type=<tpu.rayAcceleratorType>, resources_per_worker={"CPU": 1, "TPU": 1, "train_slot": 1}, placement_strategy="PACK")`
+      to `TorchTrainer`. Setup checks and the Ray driver run with
+      `TORCH_DEVICE_BACKEND_AUTOLOAD=0` so parent processes do not initialize
+      the TPU before Ray Train workers claim devices; workers verify device
+      `tpu` and check that Ray world ranks align with host completion indices.
+    - When uninstalling TPU releases directly, use foreground cascade
+      (`helm uninstall <release> --cascade=foreground --wait --timeout 10m`;
+      never force-delete TPU pods).
+  - `launcher.sh` preserves the container image's CUDA or TorchTPU `torch`
+    stack on GPU/TPU runs and on CPU seed runs with
+    `workload.seedTargetAccelerator` set (`gpu` or `tpu`), and the seed
+    checkpoint a CPU run writes restores into the GPU or TPU run. For CPU
     seeds under `ddp`, each rank holds the full model and optimizer state
     (about 48 GB for Llama 3.1 8B) and each pod also holds the Ray object store
     (`workload.rayObjectStoreMemoryBytes`, default 50 GB); when the host cache
