@@ -116,6 +116,20 @@ install_workload_requirements() {
   pip3 install "${pip_args[@]}" -r "$config_dir/requirements.txt"
 
   if [[ -n "${REQUIREMENTS:-}" ]]; then
+    local git_req_re='(^|[[:space:]@])git\+'
+    if [[ "$REQUIREMENTS" =~ $git_req_re ]] && ! command -v git >/dev/null 2>&1; then
+      if ! command -v apt-get >/dev/null 2>&1 \
+        || ! apt-get update -qq \
+        || ! apt-get install -y --no-install-recommends git ca-certificates; then
+        echo "ERROR: REQUIREMENTS contains a git VCS requirement, but git is missing and could not be installed via apt-get" >&2
+        exit 1
+      fi
+      rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+      if ! command -v git >/dev/null 2>&1; then
+        echo "ERROR: REQUIREMENTS contains a git VCS requirement, but git is still missing after apt-get install" >&2
+        exit 1
+      fi
+    fi
     # Word splitting is intentional: this is the established operator override.
     # --no-cache-dir regardless of the shared pip cache: the build under test is
     # the one thing that must never be served from a previous pod's download, so a

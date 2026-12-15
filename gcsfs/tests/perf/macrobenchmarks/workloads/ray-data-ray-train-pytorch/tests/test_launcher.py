@@ -33,6 +33,7 @@ def _setup_launcher_env(
     tmp_path: Path,
     *,
     include_nvidia_smi: bool = True,
+    hermetic_path: bool = False,
     extra_env: dict[str, str] | None = None,
     columns_output: str = DEFAULT_PIP_COLUMNS,
 ) -> tuple[dict[str, str], Path, Path]:
@@ -58,10 +59,34 @@ printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
     if include_nvidia_smi:
         _write_exe(stub_dir / "nvidia-smi", "#!/bin/bash\nexit 0\n")
 
+    if not hermetic_path:
+        path_val = f"{stub_dir}:/usr/bin:/bin"
+    else:
+        # Hermetic PATH without host binaries (e.g. git, apt-get).
+        safe_bin = tmp_path / "safe_bin"
+        safe_bin.mkdir()
+        for tool in (
+            "awk",
+            "basename",
+            "bash",
+            "dirname",
+            "grep",
+            "mkdir",
+            "mktemp",
+            "mv",
+            "rm",
+            "test",
+            "touch",
+        ):
+            resolved = shutil.which(tool)
+            if resolved:
+                (safe_bin / tool).symlink_to(resolved)
+        path_val = f"{stub_dir}:{safe_bin}"
+
     tmpdir = tmp_path / "tmp"
     ray_tmpdir = tmp_path / "ray_tmp"
     env = {
-        "PATH": f"{stub_dir}:/usr/bin:/bin",
+        "PATH": path_val,
         "HOME": str(tmp_path),
         "TMPDIR": str(tmpdir),
         "RAY_TMPDIR": str(ray_tmpdir),
@@ -568,3 +593,162 @@ exit 0
     assert len(start_calls) == 1
     assert start_calls[0].endswith("\tAUTOLOAD=0")
     assert '--resources={"train_slot": 1}' in start_calls[0]
+
+
+def _setup_vcs_env(
+    tmp_path: Path,
+    *,
+    requirements: str,
+    has_git: bool,
+    has_apt_get: bool = True,
+    apt_exit_code: int = 0,
+) -> tuple[dict[str, str], Path]:
+    env, _, _ = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=False,
+        hermetic_path=True,
+        extra_env={
+            "ACCELERATOR": "tpu",
+            "USE_GPU": "false",
+            "REQUIREMENTS": requirements,
+        },
+        columns_output=TPU_COLUMNS,
+    )
+    stub_dir = tmp_path / "bin"
+    trace_log = tmp_path / "trace.log"
+
+    _write_exe(
+        stub_dir / "pip3",
+        f"""#!/bin/bash
+if [[ "$1" == "list" && "$2" == "--format=columns" ]]; then
+  printf '{TPU_COLUMNS}'
+  exit 0
+fi
+printf 'pip3 %s\\n' "$*" >> "{trace_log}"
+""",
+    )
+    if has_git:
+        _write_exe(stub_dir / "git", "#!/bin/bash\nexit 0\n")
+    if has_apt_get:
+        chmod_bin = shutil.which("chmod") or "/bin/chmod"
+        _write_exe(
+            stub_dir / "apt-get",
+            f"""#!/bin/bash
+printf 'apt-get %s\\n' "$*" >> "{trace_log}"
+if [[ "{apt_exit_code}" -ne 0 ]]; then
+  exit {apt_exit_code}
+fi
+if [[ "$1" == "install" ]]; then
+  printf '#!/bin/bash\\nexit 0\\n' > "{stub_dir}/git"
+  "{chmod_bin}" +x "{stub_dir}/git"
+fi
+exit 0
+""",
+        )
+    return env, trace_log
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [
+        "git+https://github.com/fsspec/gcsfs.git@main",
+        "gcsfs @ git+https://github.com/fsspec/gcsfs.git@main",
+        "gcsfs@git+https://github.com/fsspec/gcsfs.git@main",
+    ],
+)
+def test_ray_vcs_requirement_installs_git_when_missing(tmp_path, requirements):
+    env, trace_log = _setup_vcs_env(
+        tmp_path,
+        requirements=requirements,
+        has_git=False,
+    )
+    res = _run_install_requirements(env)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    calls = trace_log.read_text(encoding="utf-8").splitlines()
+    apt_update_idx = calls.index("apt-get update -qq")
+    apt_install_idx = calls.index(
+        "apt-get install -y --no-install-recommends git ca-certificates"
+    )
+    req_pip_indices = [
+        i
+        for i, c in enumerate(calls)
+        if c.startswith("pip3 install --no-cache-dir ") and requirements in c
+    ]
+    assert apt_update_idx < apt_install_idx
+    assert (
+        len(req_pip_indices) == 2
+    ), f"expected 2 pip3 install calls for REQUIREMENTS, got: {calls}"
+    assert apt_install_idx < min(req_pip_indices), f"apt must precede pip: {calls}"
+
+
+def test_ray_vcs_requirement_skips_apt_when_git_present(tmp_path):
+    env, trace_log = _setup_vcs_env(
+        tmp_path,
+        requirements="git+https://github.com/fsspec/gcsfs.git@main",
+        has_git=True,
+    )
+    res = _run_install_requirements(env)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    calls = trace_log.read_text(encoding="utf-8").splitlines()
+    assert not any(c.startswith("apt-get ") for c in calls), f"unexpected apt: {calls}"
+    assert any(
+        c == "pip3 install --no-cache-dir git+https://github.com/fsspec/gcsfs.git@main"
+        for c in calls
+    )
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [
+        "gcsfs",
+        "https://example.invalid/gcsfs.whl",
+        "gcsfs==2026.1.0+git123",
+    ],
+)
+def test_ray_non_vcs_requirement_skips_apt_when_git_missing(tmp_path, requirements):
+    env, trace_log = _setup_vcs_env(
+        tmp_path,
+        requirements=requirements,
+        has_git=False,
+    )
+    res = _run_install_requirements(env)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    calls = trace_log.read_text(encoding="utf-8").splitlines()
+    assert not any(c.startswith("apt-get ") for c in calls), f"unexpected apt: {calls}"
+    assert any(c == f"pip3 install --no-cache-dir {requirements}" for c in calls)
+
+
+def test_ray_vcs_requirement_fails_clearly_when_apt_install_fails(tmp_path):
+    env, trace_log = _setup_vcs_env(
+        tmp_path,
+        requirements="git+https://github.com/fsspec/gcsfs.git@main",
+        has_git=False,
+        has_apt_get=True,
+        apt_exit_code=100,
+    )
+    res = _run_install_requirements(env)
+    assert res.returncode != 0
+    assert "git" in res.stderr.lower()
+    calls = trace_log.read_text(encoding="utf-8").splitlines()
+    assert not any(
+        "git+https://" in c for c in calls
+    ), f"pip should not run after apt failure: {calls}"
+
+
+def test_ray_vcs_requirement_fails_clearly_when_apt_get_missing(tmp_path):
+    env, trace_log = _setup_vcs_env(
+        tmp_path,
+        requirements="git+https://github.com/fsspec/gcsfs.git@main",
+        has_git=False,
+        has_apt_get=False,
+    )
+    res = _run_install_requirements(env)
+    assert res.returncode != 0
+    assert "git" in res.stderr.lower()
+    calls = trace_log.read_text(encoding="utf-8").splitlines()
+    assert not any(
+        "git+https://" in c for c in calls
+    ), f"pip should not run when apt-get is missing: {calls}"
