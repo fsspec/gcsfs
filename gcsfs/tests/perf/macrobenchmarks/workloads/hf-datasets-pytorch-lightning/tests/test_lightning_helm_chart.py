@@ -181,3 +181,13 @@ def test_seed_target_only_on_cpu():
         _render("accelerator=cpu", "workload.seedTargetAccelerator=gpu")
     )
     assert env["SEED_TARGET_ACCELERATOR"] == "gpu"
+
+
+def test_model_staging_root_uses_dev_shm_only_when_host_cache_disabled():
+    default_env = _container_env(_render())
+    assert "MODEL_STAGING_ROOT" not in default_env
+    assert default_env["HOST_CACHE_PATH"] == "/workload/cache"
+
+    no_cache_env = _container_env(_render("workload.hostCachePath="))
+    assert no_cache_env["MODEL_STAGING_ROOT"] == "/dev/shm"
+    assert "HOST_CACHE_PATH" not in no_cache_env

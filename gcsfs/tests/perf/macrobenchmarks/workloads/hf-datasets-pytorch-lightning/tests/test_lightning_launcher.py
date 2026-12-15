@@ -56,6 +56,7 @@ printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
         stub_dir / "torchrun",
         f"""#!/bin/bash
 printf 'NCCL_DEBUG=%s\\n' "${{NCCL_DEBUG:-}}" > "{torchrun_env_log}"
+printf 'LOCAL_MODEL_PATH=%s\\n' "${{LOCAL_MODEL_PATH:-}}" >> "{torchrun_env_log}"
 printf 'ARGS=%s\\n' "$*" >> "{torchrun_env_log}"
 """,
     )
@@ -222,3 +223,90 @@ def test_gpu_launcher_fails_without_nvidia_device(tmp_path):
     assert res.returncode != 0
     assert "no NVIDIA device" in res.stderr
     assert _read_pip_calls(pip_log) == []
+
+
+def test_gcs_model_stages_under_model_staging_root_without_host_cache(tmp_path):
+    staging_root = tmp_path / "shm"
+    env, _, torchrun_env_log = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=False,
+        extra_env={
+            "ACCELERATOR": "cpu",
+            "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
+            "MODEL_STAGING_ROOT": str(staging_root),
+        },
+    )
+    _write_exe(
+        tmp_path / "bin" / "gcloud",
+        """#!/bin/bash
+if [[ "$1" == "storage" && "$2" == "cp" && "$3" == "-r" ]]; then
+  src="$4"
+  dest="$5"
+  name=$(basename "${src%/}")
+  mkdir -p "${dest%/}/$name"
+  printf '{"model_type":"llama"}\n' > "${dest%/}/$name/config.json"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    res = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    expected_model_dir = staging_root / "Llama-3.1-8B"
+    assert (expected_model_dir / "config.json").exists()
+    assert (expected_model_dir / ".complete").exists()
+    torchrun_env = torchrun_env_log.read_text(encoding="utf-8")
+    assert f"LOCAL_MODEL_PATH={expected_model_dir}\n" in torchrun_env
+
+
+def test_gcs_model_prefers_host_cache_over_model_staging_root(tmp_path):
+    host_cache = tmp_path / "host-cache"
+    staging_root = tmp_path / "shm"
+    env, _, torchrun_env_log = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=False,
+        extra_env={
+            "ACCELERATOR": "cpu",
+            "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
+            "HOST_CACHE_PATH": str(host_cache),
+            "MODEL_STAGING_ROOT": str(staging_root),
+        },
+    )
+    _write_exe(
+        tmp_path / "bin" / "gcloud",
+        """#!/bin/bash
+if [[ "$1" == "storage" && "$2" == "cp" && "$3" == "-r" ]]; then
+  src="$4"
+  dest="$5"
+  name=$(basename "${src%/}")
+  mkdir -p "${dest%/}/$name"
+  printf '{"model_type":"llama"}\n' > "${dest%/}/$name/config.json"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    res = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    expected_model_dir = host_cache / "Llama-3.1-8B"
+    assert (expected_model_dir / "config.json").exists()
+    assert (expected_model_dir / ".complete").exists()
+    assert not staging_root.exists()
+    torchrun_env = torchrun_env_log.read_text(encoding="utf-8")
+    assert f"LOCAL_MODEL_PATH={expected_model_dir}\n" in torchrun_env

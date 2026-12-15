@@ -285,9 +285,9 @@ EOF
 # target CLUSTER_PROJECT / CLUSTER_LOCATION, scope the context to K8S_NAMESPACE,
 # and store Helm releases in ConfigMaps (no cluster-wide Secrets access needed).
 connect_cluster() {
-  local kubeconfig
-  kubeconfig=$(mktemp "${TMPDIR:-/tmp}/kubeconfig.XXXXXX") || return 1
-  export KUBECONFIG="${kubeconfig}"
+  local kubeconfig_dir
+  kubeconfig_dir=$(mktemp -d "${TMPDIR:-/tmp}/kubeconfig.XXXXXX") || return 1
+  export KUBECONFIG="${kubeconfig_dir}/config"
   if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
     gcloud container clusters get-credentials "${CLUSTER_NAME}" --location="${CLUSTER_LOCATION}" --project="${CLUSTER_PROJECT}" || return 1
     kubectl config set-context --current --namespace="${K8S_NAMESPACE}" || return 1

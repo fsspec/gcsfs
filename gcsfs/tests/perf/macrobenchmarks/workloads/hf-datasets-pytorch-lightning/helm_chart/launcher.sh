@@ -222,7 +222,7 @@ fetch_model_from_gcs() {
 if [[ "${MODEL_ID:-}" == gs://* ]]; then
   echo "MODEL_ID is a GCS path: $MODEL_ID"
   DIR_NAME=$(basename "${MODEL_ID%/}")
-  MODEL_ROOT="${CACHE_ROOT:-/tmp}"
+  MODEL_ROOT="${CACHE_ROOT:-${MODEL_STAGING_ROOT:-/tmp}}"
   mkdir -p "$MODEL_ROOT"
   LOCAL_MODEL_PATH="$MODEL_ROOT/$DIR_NAME"
   stage_once "$LOCAL_MODEL_PATH" fetch_model_from_gcs

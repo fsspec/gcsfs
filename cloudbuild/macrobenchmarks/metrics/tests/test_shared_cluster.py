@@ -260,9 +260,12 @@ def test_connect_cluster_cpu_is_unchanged(env):
     assert kc1 != kc2
     for kc in (kc1, kc2):
         kc_path = Path(kc)
-        assert kc_path.parent == Path(env["TMPDIR"])
-        assert kc_path.name.startswith("kubeconfig.")
-        assert kc_path.exists()
+        assert kc_path.name == "config"
+        assert kc_path.parent.parent == Path(env["TMPDIR"])
+        assert kc_path.parent.name.startswith("kubeconfig.")
+        assert kc_path.parent.is_dir()
+        assert (kc_path.parent.stat().st_mode & 0o777) == 0o700
+        assert not kc_path.exists()
     assert calls == [
         "gcloud container clusters get-credentials test-cluster "
         "--zone=us-central1-a --project=test-project",
@@ -292,9 +295,12 @@ def test_connect_cluster_shared_uses_cluster_project_namespace_and_configmap_dri
     assert proc.returncode == 0, proc.stdout + proc.stderr
     kc = re.search(r"^KC=(.+)$", proc.stdout, re.M).group(1)
     kc_path = Path(kc)
-    assert kc_path.parent == Path(env["TMPDIR"])
-    assert kc_path.name.startswith("kubeconfig.")
-    assert kc_path.exists()
+    assert kc_path.name == "config"
+    assert kc_path.parent.parent == Path(env["TMPDIR"])
+    assert kc_path.parent.name.startswith("kubeconfig.")
+    assert kc_path.parent.is_dir()
+    assert (kc_path.parent.stat().st_mode & 0o777) == 0o700
+    assert not kc_path.exists()
     assert calls == [
         "gcloud container clusters get-credentials c1 "
         "--location=us-central1 --project=cp",
@@ -360,6 +366,10 @@ def test_shared_args_replace_nodepool_selector(env):
         {"name": "rdma", "resourceClaimTemplateName": "rdma-tmpl"}
     ]
     assert all(v["name"] != "host-cache" for v in pod_spec["volumes"])
+    (container,) = pod_spec["containers"]
+    env_map = {e["name"]: e.get("value") for e in container["env"]}
+    assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
+    assert "HOST_CACHE_PATH" not in env_map
 
 
 def test_seed_args_target_cpu_pool_and_mark_seed_target(env):
@@ -400,6 +410,8 @@ def test_seed_args_target_cpu_pool_and_mark_seed_target(env):
     assert job_spec["completions"] == 4
     assert env_map["GPUS_PER_NODE"] == "4"
     assert env_map["SEED_TARGET_ACCELERATOR"] == "gpu"
+    assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
+    assert "HOST_CACHE_PATH" not in env_map
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
 
 

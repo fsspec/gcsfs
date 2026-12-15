@@ -177,6 +177,9 @@ spec:
               {{- if $root.Values.workload.hostCachePath }}
               - name: HOST_CACHE_PATH
                 value: "/workload/cache"
+              {{- else }}
+              - name: MODEL_STAGING_ROOT
+                value: "/dev/shm"
               {{- end }}
               - name: TRAINING_STRATEGY
                 value: "{{ $root.Values.workload.trainingStrategy }}"
