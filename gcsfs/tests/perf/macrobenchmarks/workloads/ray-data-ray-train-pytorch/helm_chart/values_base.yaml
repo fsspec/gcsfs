@@ -1,5 +1,20 @@
-# Default values use the CPU translation. Set workload.gpu=true to request
-# one NVIDIA GPU for each Ray Train worker process.
+# Default values use the CPU translation. Set accelerator=gpu (or the legacy
+# alias workload.gpu=true) to request one NVIDIA GPU for each Ray Train worker.
+
+# Accelerator type: cpu (default) or gpu.
+accelerator: cpu
+# Kueue LocalQueue name for shared-cluster scheduling (empty disables Kueue).
+kueueQueue: ""
+# Pod template label declared-duration-minutes (empty omits the label).
+declaredDurationMinutes: ""
+# Extra labels added to the JobSet metadata.labels.
+jobsetLabels: {}
+
+gpu:
+  gpusPerNode: 8
+  # DRA ResourceClaimTemplate name for RDMA NICs (empty disables DRA).
+  rdmaClaimTemplate: ""
+
 nodeSelector:
   cloud.google.com/gke-nodepool: c4-standard-192
 
@@ -47,6 +62,8 @@ workload:
   tensorParallelSize: 4
   dataParallelSize: 2
   simulatedStepComputeSeconds: 1.0
+  # Optional target accelerator ("", "gpu", or "tpu") when seeding on CPU.
+  seedTargetAccelerator: ""
   learningRate: 2e-5
   weightDecay: 1e-6
   warmupRatio: 0.03
