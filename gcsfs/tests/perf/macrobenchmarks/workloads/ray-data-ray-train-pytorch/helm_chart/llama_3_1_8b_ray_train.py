@@ -1133,6 +1133,7 @@ class CheckpointAppState:
         scaler,
         metadata,
         state_dict_options,
+        checkpoint_keys=None,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -1140,6 +1141,9 @@ class CheckpointAppState:
         self.scaler = scaler
         self.metadata = dict(metadata)
         self.state_dict_options = state_dict_options
+        self.checkpoint_keys = (
+            frozenset(checkpoint_keys) if checkpoint_keys is not None else None
+        )
 
     def state_dict(self):
         from torch.distributed.checkpoint.state_dict import get_state_dict
@@ -1152,15 +1156,28 @@ class CheckpointAppState:
         local_rng = _capture_rng_state()
         gathered_rng = [None] * torch.distributed.get_world_size()
         torch.distributed.all_gather_object(gathered_rng, local_rng)
-        rng_by_rank = {
-            str(rng_index): rng_state
-            for rng_index, rng_state in enumerate(gathered_rng)
-        }
+        rng_by_rank = {}
+        for rng_index, rng_state in enumerate(gathered_rng):
+            if (
+                self.checkpoint_keys is not None
+                and f"app.rng_by_rank.{rng_index}.cuda" in self.checkpoint_keys
+            ):
+                rng_state = {**rng_state, "cuda": []}
+            rng_by_rank[str(rng_index)] = rng_state
+        scaler_state = (
+            None
+            if self.scaler is None
+            or (
+                self.checkpoint_keys is not None
+                and "app.scaler" in self.checkpoint_keys
+            )
+            else self.scaler.state_dict()
+        )
         return {
             "model": model_state,
             "optimizer": optimizer_state,
             "scheduler": self.scheduler.state_dict(),
-            "scaler": self.scaler.state_dict() if self.scaler is not None else None,
+            "scaler": scaler_state,
             "metadata": dict(self.metadata),
             "rng_by_rank": rng_by_rank,
         }
@@ -1316,7 +1333,7 @@ class CheckpointManager:
         self.config = config
         self._metadata = None
 
-    def _app_state(self, *, restoring=False):
+    def _app_state(self, *, restoring=False, checkpoint_keys=None):
         from torch.distributed.checkpoint.state_dict import StateDictOptions
 
         if self._metadata is None:
@@ -1334,6 +1351,7 @@ class CheckpointManager:
             scaler=self.scaler,
             metadata=self._metadata,
             state_dict_options=options,
+            checkpoint_keys=checkpoint_keys,
         )
 
     def save_local(self, *, step):
@@ -1383,7 +1401,6 @@ class CheckpointManager:
 
         rank = ray.train.get_context().get_world_rank()
         sharded = self.config.checkpoint_format == "sharded"
-        app_state = self._app_state(restoring=True)
         if self.optimizer is not None:
             _initialize_missing_optimizer_state_for_restore(self.optimizer)
         directory_context = (
@@ -1395,11 +1412,18 @@ class CheckpointManager:
             if sharded:
                 if not Path(local_directory, "_SUCCESS").is_file():
                     raise FileNotFoundError("incomplete sharded checkpoint")
+                storage_reader = dcp.FileSystemReader(local_directory)
+                checkpoint_keys = storage_reader.read_metadata().state_dict_metadata
+                app_state = self._app_state(
+                    restoring=True,
+                    checkpoint_keys=checkpoint_keys,
+                )
                 dcp.load(
                     {"app": app_state},
-                    storage_reader=dcp.FileSystemReader(local_directory),
+                    storage_reader=storage_reader,
                 )
             else:
+                app_state = self._app_state(restoring=True)
                 if rank == 0:
                     state = torch.load(
                         Path(local_directory, "checkpoint.pt"),
