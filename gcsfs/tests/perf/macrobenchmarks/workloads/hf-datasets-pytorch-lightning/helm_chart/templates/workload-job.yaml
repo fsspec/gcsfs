@@ -42,9 +42,15 @@ spec:
           metadata:
             name: {{ .Release.Name }}
             {{- $declaredDuration := $root.Values.declaredDurationMinutes | default "" | toString }}
-            {{- if $declaredDuration }}
+            {{- $exclusiveNode := $root.Values.workload.exclusiveNode }}
+            {{- if or $declaredDuration $exclusiveNode }}
             labels:
+              {{- if $declaredDuration }}
               declared-duration-minutes: {{ $declaredDuration | quote }}
+              {{- end }}
+              {{- if $exclusiveNode }}
+              gcsfs-macrobench/exclusive-node: "true"
+              {{- end }}
             {{- end }}
             annotations:
               kubectl.kubernetes.io/default-container: workload
@@ -66,14 +72,23 @@ spec:
             nodeSelector:
               {{- toYaml $root.Values.nodeSelector | nindent 14 }}
             {{- end }}
-            {{- if $root.Values.workload.singlePodPerNode }}
+            {{- if or $root.Values.workload.singlePodPerNode $root.Values.workload.exclusiveNode }}
             affinity:
               podAntiAffinity:
                 requiredDuringSchedulingIgnoredDuringExecution:
+                {{- if $root.Values.workload.singlePodPerNode }}
                 - topologyKey: kubernetes.io/hostname
                   labelSelector:
                     matchLabels:
                       jobset.sigs.k8s.io/jobset-name: "{{ .Release.Name }}"
+                {{- end }}
+                {{- if $root.Values.workload.exclusiveNode }}
+                - topologyKey: kubernetes.io/hostname
+                  namespaceSelector: {}
+                  labelSelector:
+                    matchLabels:
+                      gcsfs-macrobench/exclusive-node: "true"
+                {{- end }}
             {{- end }}
             {{- if eq $acc "gpu" }}
             tolerations:

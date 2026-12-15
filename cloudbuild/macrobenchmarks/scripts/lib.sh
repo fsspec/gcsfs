@@ -330,6 +330,7 @@ shared_workload_helm_args() {
       --set-string declaredDurationMinutes="${DECLARED_DURATION_MINUTES:-}"
       --set-string gpu.rdmaClaimTemplate="${_GPU_RDMA_CLAIM_TEMPLATE:-}"
       --set-string workload.hostCachePath=""
+      --set workload.exclusiveNode=true
       --set-string "jobsetLabels.gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}"
     )
   else

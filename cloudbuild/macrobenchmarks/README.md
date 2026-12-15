@@ -260,7 +260,11 @@ ephemeral CPU mode to **shared-cluster mode**, targeting an existing GKE cluster
 * **Node selection**: pods select nodes with
   `node.kubernetes.io/instance-type=<_MACHINE_TYPE>` and
   `topology.kubernetes.io/zone=<_ZONE>` instead of
-  `cloud.google.com/gke-nodepool`.
+  `cloud.google.com/gke-nodepool`. The pipeline also sets
+  `workload.exclusiveNode=true` so macrobenchmark pods of different runs never
+  share a node on a shared cluster; a second concurrent run's seed waits for
+  free nodes, so the seed CPU node pool must have at least `_SEED_NODES` free
+  nodes.
 * **Cross-project metric scraping**: `scrape-metrics` queries Cloud Logging
   (scoped to the cluster name and `_NAMESPACE`) and pod/node Cloud Monitoring
   series (node capacity scoped to the measured pods' node names) in the

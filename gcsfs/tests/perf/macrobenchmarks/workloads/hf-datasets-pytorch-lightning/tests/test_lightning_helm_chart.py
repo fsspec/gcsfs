@@ -191,3 +191,79 @@ def test_model_staging_root_uses_dev_shm_only_when_host_cache_disabled():
     no_cache_env = _container_env(_render("workload.hostCachePath="))
     assert no_cache_env["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in no_cache_env
+
+
+def _required_anti_affinity_terms(resources: list[dict]) -> list[dict]:
+    affinity = _pod_template(resources)["spec"].get("affinity") or {}
+    return affinity.get("podAntiAffinity", {}).get(
+        "requiredDuringSchedulingIgnoredDuringExecution", []
+    )
+
+
+EXCLUSIVE_NODE_TERM = {
+    "topologyKey": "kubernetes.io/hostname",
+    "namespaceSelector": {},
+    "labelSelector": {
+        "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"},
+    },
+}
+
+
+def test_exclusive_node_off_by_default():
+    resources = _render(release="rel-a")
+    pod_labels = _pod_template(resources)["metadata"].get("labels") or {}
+    terms = _required_anti_affinity_terms(resources)
+
+    assert "gcsfs-macrobench/exclusive-node" not in pod_labels
+    assert terms == [
+        {
+            "topologyKey": "kubernetes.io/hostname",
+            "labelSelector": {
+                "matchLabels": {"jobset.sigs.k8s.io/jobset-name": "rel-a"},
+            },
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode_sets",
+    [
+        ("accelerator=cpu",),
+        ("accelerator=gpu", "workload.ranksPerNode=8"),
+    ],
+    ids=["cpu", "gpu"],
+)
+def test_exclusive_node_adds_label_and_cross_namespace_anti_affinity(mode_sets):
+    resources = _render(
+        *mode_sets,
+        "workload.exclusiveNode=true",
+        "declaredDurationMinutes=150",
+        release="rel-a",
+    )
+    pod_labels = _pod_template(resources)["metadata"]["labels"]
+    terms = _required_anti_affinity_terms(resources)
+
+    assert pod_labels["gcsfs-macrobench/exclusive-node"] == "true"
+    assert pod_labels["declared-duration-minutes"] == "150"
+    assert terms == [
+        {
+            "topologyKey": "kubernetes.io/hostname",
+            "labelSelector": {
+                "matchLabels": {"jobset.sigs.k8s.io/jobset-name": "rel-a"},
+            },
+        },
+        EXCLUSIVE_NODE_TERM,
+    ]
+
+
+def test_exclusive_node_works_when_single_pod_per_node_is_false():
+    resources = _render(
+        "workload.singlePodPerNode=false",
+        "workload.exclusiveNode=true",
+        release="rel-a",
+    )
+    pod_labels = _pod_template(resources)["metadata"]["labels"]
+    terms = _required_anti_affinity_terms(resources)
+
+    assert pod_labels["gcsfs-macrobench/exclusive-node"] == "true"
+    assert terms == [EXCLUSIVE_NODE_TERM]
