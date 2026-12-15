@@ -35,18 +35,31 @@ Unreleased
 
 **Behavior changes**
 
-* When ``gcsfs`` checks a bucket's type, temporary failures now raise an error
-  after retries. Previously, ``gcsfs`` fell back to standard-bucket behavior,
-  which broke Hierarchical Namespace (HNS) folder operations and slowed down
-  local emulators. ``http://`` endpoints now skip this check, and permanent
-  errors (such as missing permissions) fall back to standard-bucket behavior
-  for 5 minutes (#1203).
+* HTTP requests now default to a 30-second connect timeout and a 60-second
+  read timeout (with no limit on total transfer time) so stalled requests fail
+  and retry automatically instead of hanging. Active transfers that keep
+  receiving data continue uninterrupted. Passing
+  ``requests_timeout=aiohttp.ClientTimeout()`` restores unbounded waits (a
+  numeric ``requests_timeout`` sets a non-retried total timeout) (#1202).
+* When ``gcsfs`` checks a bucket's type, transient errors and rejected
+  credentials now raise an error after retries. Previously, ``gcsfs`` fell
+  back to standard-bucket behavior on any failure, which broke Hierarchical
+  Namespace (HNS) folder operations and slowed down local emulators.
+  ``http://`` endpoints now skip this check, missing buckets fall back without
+  caching, and other non-retryable errors (such as missing permissions,
+  unsupported APIs, or initial mTLS auth errors) fall back to standard-bucket
+  behavior for 5 minutes (#1203).
+* Folder renames on HNS buckets now time out after 300 seconds by default
+  (``poll_timeout``), raising ``TimeoutError`` (``FSTimeoutError`` on sync
+  calls) where renames previously waited without a limit. Passing
+  ``poll_timeout=None`` (or ``fast_lro_polling=False``) restores unbounded
+  waits (#1096).
 * Calling ``sign()`` anonymously (without credentials) now raises
   ``ValueError`` instead of falling back to Application Default Credentials
   (#1192).
 * Writing to a versioned path (``bucket/object#generation``) now raises an
   error instead of overwriting the live object. Appends on Rapid Storage
-  (zonal) buckets are unchanged (#1190).
+  (zonal) buckets are unchanged (#1129, #1190).
 * Transfer size mismatches now raise ``ChecksumError`` instead of
   ``AssertionError``, and size checks still run under ``python -O`` (where they
   were previously skipped) (#1107).
@@ -60,49 +73,56 @@ Unreleased
   does not collect user data, bucket or object paths, argument values,
   credentials, or instance names. Telemetry can be disabled at any time by
   setting ``DO_NOT_TRACK=1`` or ``GCSFS_NO_TELEMETRY=true``. Full details are
-  in :doc:`telemetry` (#1220).
+  in :doc:`telemetry` (#1097, #1160, #1161, #1220).
 
 **Performance improvements**
 
-* **Multi-range reads on Rapid Storage buckets are over 2x faster.** Median
-  ``cat_ranges`` latency dropped from 1.7 seconds to 0.7 seconds (#1078).
+* **Multi-range reads on Rapid Storage buckets are over 2x faster.** Across a
+  19-case microbenchmark suite, geometric-mean ``cat_ranges`` latency dropped
+  from 1.68 seconds to 0.75 seconds (2.26x faster) (#1078).
 * **Folder renames on HNS buckets detect completion 5x to 7x faster.** Checking
-  status more often cuts wait time from 3.6 seconds to 0.5 seconds for 1,024
-  folders, and from 11.6 seconds to 2.1 seconds for 4,096 folders. Renames time
-  out after 300 seconds by default (``poll_timeout``) (#1096).
+  status more often cuts post-completion polling wait from 3.63 seconds to
+  0.53 seconds for 1,024 folders, and from 11.57 seconds to 2.14 seconds for
+  4,096 folders (#1096).
 * **Recursive deletes on HNS and Rapid Storage buckets run faster with safer
   default limits.** Deletes batch 100 objects per request (up from 20) and cap
   default concurrency at 4 on standard buckets and 15 on HNS and Rapid Storage
   buckets (configurable with ``concurrency``) (#1116, #1197).
 
-**Bug fixes**
+**Bug fixes & improvements**
 
-* Added default HTTP timeouts (30-second connect, 60-second read; overridable
-  with ``requests_timeout``) so stalled requests retry instead of hanging
-  (#1202).
-* Added conditional writes via ``if_generation_match`` across standard and
-  Rapid Storage buckets to prevent concurrent overwrites (#1102, #1131).
+* Added conditional writes via ``if_generation_match`` to prevent concurrent
+  overwrites; on Rapid Storage buckets, ``if_generation_match=0`` works today
+  while positive values require a ``google-cloud-storage`` release exposing
+  ``Preconditions`` (raising ``NotImplementedError`` otherwise) (#1102,
+  #1131).
 * Enabled keyless URL signing in ``sign()`` via IAM on Compute Engine and GKE
   Workload Identity (#1100).
-* Added ``content_type``, custom metadata, and customer-managed encryption key
-  (``kms_key_name``) support on Rapid Storage writes (#1237, #1187).
+* Added ``content_type`` and custom metadata support on Rapid Storage writes,
+  plus ``kms_key_name`` when ``google-cloud-storage`` exposes
+  ``Preconditions`` (raising ``NotImplementedError`` otherwise) (#1237,
+  #1187).
 * Added pickling support for open Rapid Storage read files across
   multiprocessing workers (#1139).
-* Added bytes-like buffer write support (such as NumPy arrays) on Rapid Storage
-  buckets (#1171).
+* Added bytes-like buffer write support (such as NumPy arrays) in
+  ``pipe_file`` and Rapid Storage writes across standard, HNS, and Rapid
+  Storage buckets (#1171).
 * Added a filesystem-level ``cache_type`` default on ``GCSFileSystem`` for
-  ``open()`` calls (#1173).
+  ``open()`` calls, and restored ``USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING=false``
+  (and ``use_experimental_adaptive_prefetching=False``) opt-out to
+  ``readahead`` (#1172, #1173).
 * Enforced TLS on anonymous gRPC connections to HTTPS endpoints (#1230).
 * Stripped auth tokens from error messages (#1189).
-* Fixed ``with`` blocks on Rapid Storage buckets to abort partial writes on
-  error (#1199).
+* Fixed binary ``with`` blocks on Rapid Storage buckets to skip the closing
+  flush and leave partial writes unfinalized on error (already-written bytes
+  remain persisted in GCS) (#1199).
 * Fixed versioned reads for object names containing ``#`` or ``?`` (#1129).
 * Fixed stale folder cache entries after HNS bucket and directory changes
-  (#1120).
+  (#1119, #1120, #1203).
 * Fixed URL escaping and quoted CSV parsing in Storage Insights inventory
   reports (#1185, #1246).
 * Fixed checksum validation, persisted object sizes, and reading specific
-  object generations on Rapid Storage buckets (#1221, #1194).
+  object generations on Rapid Storage buckets (#1125, #1156, #1194, #1221).
 
 2026.10.0
 ---------
