@@ -9,10 +9,16 @@ from .retry import ChecksumError
 
 def _extract_goog_hash(headers, name: str) -> str | None:
     prefix = f"{name}="
-    for part in (headers.get("X-Goog-Hash") or "").split(","):
-        token = part.strip()
-        if token.startswith(prefix):
-            return token.split("=", 1)[1].strip() or None
+    raw_values = (
+        headers.getall("X-Goog-Hash", ())
+        if hasattr(headers, "getall")
+        else (headers.get("X-Goog-Hash"),)
+    )
+    for raw in raw_values:
+        for part in (raw or "").split(","):
+            token = part.strip()
+            if token.startswith(prefix):
+                return token.split("=", 1)[1].strip() or None
     return None
 
 
@@ -91,9 +97,11 @@ class Crc32cChecker(ConsistencyChecker):
     def update(self, data: bytes):
         try:
             self.crc32c.update(data)
-        except TypeError:
-            # Older google-crc32c C builds reject memoryview/bytearray; the
-            # pure-Python build accepts the flat "B" views gcsfs passes.
+        except (TypeError, BufferError):
+            # Older google-crc32c C builds (<=1.9.0) raise TypeError on
+            # memoryview/bytearray, and >=1.9.1 raises BufferError on
+            # non-C-contiguous memoryviews; the pure-Python build accepts the
+            # flat "B" views gcsfs passes.
             with memoryview(data) as view:
                 if view.c_contiguous and view.nbytes > self._COPY_CHUNK_SIZE:
                     with view.cast("B") as raw:

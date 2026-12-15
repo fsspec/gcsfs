@@ -3,6 +3,7 @@ from hashlib import md5
 
 import google_crc32c
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
 
 from gcsfs.checkers import (
     ConsistencyChecker,
@@ -237,6 +238,34 @@ def test_consistency_checker_base():
             "No crc32c checksum",
             id="crc32c-header-missing",
         ),
+        pytest.param(
+            MD5Checker,
+            CIMultiDictProxy(CIMultiDict([("X-Goog-Hash", "crc32c=12345")])),
+            "No md5 checksum",
+            id="md5-multidict-omits-md5",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            CIMultiDictProxy(CIMultiDict()),
+            "No crc32c checksum",
+            id="crc32c-multidict-empty",
+        ),
+        pytest.param(
+            MD5Checker,
+            CIMultiDictProxy(
+                CIMultiDict(
+                    [
+                        ("X-Goog-Hash", "md5="),
+                        (
+                            "X-Goog-Hash",
+                            f"md5={base64.b64encode(md5(b'test').digest()).decode()}",
+                        ),
+                    ]
+                )
+            ),
+            "No md5 checksum",
+            id="md5-multidict-empty-before-valid",
+        ),
     ],
 )
 def test_checker_missing_or_invalid_header_hash_raises_not_implemented_error(
@@ -351,8 +380,71 @@ def test_crc32c_checker_chunks_large_contiguous_fallback(monkeypatch):
     real_checker.validate_json_response({"crc32c": "8P9ykg=="})
 
 
-def test_crc32c_checker_copies_small_or_noncontiguous_buffer_on_type_error(
+@pytest.mark.parametrize(
+    "header_pairs",
+    [
+        pytest.param(
+            lambda crc, md5_b64: [
+                ("x-goog-hash", f"crc32c={crc}"),
+                ("X-Goog-Hash", f"md5={md5_b64}"),
+            ],
+            id="crc32c-then-md5",
+        ),
+        pytest.param(
+            lambda crc, md5_b64: [
+                ("X-Goog-Hash", f"md5={md5_b64}"),
+                ("x-goog-hash", f"crc32c={crc}"),
+            ],
+            id="md5-then-crc32c",
+        ),
+    ],
+)
+@pytest.mark.parametrize("checker_cls", [MD5Checker, Crc32cChecker])
+def test_validate_headers_supports_multiline_cimultidict(header_pairs, checker_cls):
+    payload = b"hello world\n"
+    crc = _compute_crc32c_b64(payload)
+    md5_b64 = base64.b64encode(md5(payload).digest()).decode()
+    headers = CIMultiDictProxy(CIMultiDict(header_pairs(crc, md5_b64)))
+
+    matching = checker_cls()
+    matching.update(payload)
+    matching.validate_headers(headers)
+
+    mismatch = checker_cls()
+    mismatch.update(b"different payload")
+    with pytest.raises(ChecksumError):
+        mismatch.validate_headers(headers)
+
+
+def test_validate_headers_multiline_skips_none_line_before_valid_hash():
+    payload = b"hello world\n"
+    crc = _compute_crc32c_b64(payload)
+
+    crc_skip_none = Crc32cChecker()
+    crc_skip_none.update(payload)
+    crc_skip_none.validate_headers(
+        CIMultiDictProxy(
+            CIMultiDict([("X-Goog-Hash", None), ("X-Goog-Hash", f"crc32c={crc}")])
+        )
+    )
+
+
+def test_crc32c_checker_accepts_noncontiguous_memoryview():
+    checker = Crc32cChecker()
+    checker.update(memoryview(b"a1b2c3d4e5")[::2])
+    checker.validate_json_response({"crc32c": _compute_crc32c_b64(b"abcde")})
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [
+        pytest.param(TypeError, id="type-error"),
+        pytest.param(BufferError, id="buffer-error"),
+    ],
+)
+def test_crc32c_checker_copies_small_or_noncontiguous_buffer_on_fallback_error(
     monkeypatch,
+    exc_cls,
 ):
     monkeypatch.setattr(Crc32cChecker, "_COPY_CHUNK_SIZE", 4)
     seen = []
@@ -360,7 +452,7 @@ def test_crc32c_checker_copies_small_or_noncontiguous_buffer_on_type_error(
     class BytesOnlyChecksum:
         def update(self, data):
             if not isinstance(data, bytes):
-                raise TypeError("bytes required")
+                raise exc_cls("bytes required")
             seen.append(data)
 
     checker = Crc32cChecker()
