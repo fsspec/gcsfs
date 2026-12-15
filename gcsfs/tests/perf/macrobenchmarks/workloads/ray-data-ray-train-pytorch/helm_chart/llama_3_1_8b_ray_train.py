@@ -1,7 +1,7 @@
 """Ray Data + Ray Train Llama macrobenchmark.
 
-GPU workers execute real Llama training. CPU workers preserve the same data,
-parallelism, optimizer, and checkpoint paths while replacing the expensive
+GPU and TPU workers execute real Llama training. CPU workers preserve the same
+data, parallelism, optimizer, and checkpoint paths while replacing the expensive
 decoder forward with a small token-derived probe.
 """
 
@@ -51,6 +51,8 @@ SUPPORTED_STRATEGIES = frozenset(
         "model_parallel_full",
     }
 )
+SUPPORTED_ACCELERATORS = frozenset({"cpu", "gpu", "tpu"})
+TPU_SUPPORTED_STRATEGIES = frozenset({"ddp", "fsdp_sharded"})
 
 _METRIC_LOGGER = None
 
@@ -627,21 +629,22 @@ class CausalProbe(torch.nn.Module):
 
 
 class BenchmarkModel(torch.nn.Module):
-    def __init__(self, payload, probe, use_gpu):
+    def __init__(self, payload, probe, use_accelerator):
         super().__init__()
         self.payload = payload
         self.probe = probe
-        self.use_gpu = use_gpu
+        self.use_accelerator = use_accelerator
 
     def forward(self, batch):
-        if self.use_gpu:
+        if self.use_accelerator:
             return self.payload(**batch).loss
         return self.probe(batch)
 
 
-def load_benchmark_model(config, *, use_gpu, mp_dtype):
+def load_benchmark_model(config, *, accelerator, mp_dtype):
     from transformers import AutoModelForCausalLM
 
+    use_accelerator = accelerator in ("gpu", "tpu")
     payload = AutoModelForCausalLM.from_pretrained(
         config.local_model_path,
         local_files_only=True,
@@ -652,7 +655,7 @@ def load_benchmark_model(config, *, use_gpu, mp_dtype):
     )
     payload.config.use_cache = False
     probe = CausalProbe()
-    if use_gpu:
+    if use_accelerator:
         payload.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
@@ -660,7 +663,26 @@ def load_benchmark_model(config, *, use_gpu, mp_dtype):
         probe.requires_grad_(False)
     else:
         payload.requires_grad_(False)
-    return BenchmarkModel(payload, probe, use_gpu)
+    return BenchmarkModel(payload, probe, use_accelerator)
+
+
+def validate_tpu_rank_alignment(
+    node_ranks: list[int],
+    *,
+    ranks_per_node: int,
+) -> None:
+    if ranks_per_node <= 0:
+        raise ValueError(
+            f"TPU rank alignment requires positive ranks_per_node, got {ranks_per_node}"
+        )
+    for rank, node_rank in enumerate(node_ranks):
+        expected_node_rank = rank // ranks_per_node
+        if node_rank != expected_node_rank:
+            raise ValueError(
+                f"TPU rank {rank} placed on node_rank={node_rank}, "
+                f"expected node_rank={expected_node_rank} "
+                f"(ranks_per_node={ranks_per_node})"
+            )
 
 
 def validate_tp_node_ids(node_ids, *, tp_size):
@@ -680,6 +702,11 @@ def gather_and_validate_placement(config):
     context = ray.train.get_context()
     node_ranks = [None] * context.get_world_size()
     torch.distributed.all_gather_object(node_ranks, context.get_node_rank())
+    if config.accelerator == "tpu":
+        validate_tpu_rank_alignment(
+            node_ranks,
+            ranks_per_node=config.ranks_per_node,
+        )
     if config.is_model_parallel:
         validate_tp_node_ids(node_ranks, tp_size=config.tensor_parallel_size)
     if context.get_world_rank() == 0:
@@ -821,25 +848,32 @@ class PrecisionPolicy:
     scaler: object | None
 
 
-def select_precision(*, use_gpu):
-    if not use_gpu:
+def select_precision(*, accelerator: str) -> PrecisionPolicy:
+    if accelerator == "cpu":
         return PrecisionPolicy(
             model_dtype=torch.bfloat16,
             compute_dtype=torch.float32,
             scaler=None,
         )
-
-    torch.set_float32_matmul_precision("high")
-    if not torch.cuda.is_bf16_supported():
-        raise RuntimeError(
-            "Ray GPU macrobenchmark requires a GPU with bfloat16 support "
-            "(torch.cuda.is_bf16_supported() is False)"
+    if accelerator == "tpu":
+        return PrecisionPolicy(
+            model_dtype=torch.bfloat16,
+            compute_dtype=torch.bfloat16,
+            scaler=None,
         )
-    return PrecisionPolicy(
-        model_dtype=torch.bfloat16,
-        compute_dtype=torch.bfloat16,
-        scaler=None,
-    )
+    if accelerator == "gpu":
+        torch.set_float32_matmul_precision("high")
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError(
+                "Ray GPU macrobenchmark requires a GPU with bfloat16 support "
+                "(torch.cuda.is_bf16_supported() is False)"
+            )
+        return PrecisionPolicy(
+            model_dtype=torch.bfloat16,
+            compute_dtype=torch.bfloat16,
+            scaler=None,
+        )
+    raise ValueError(f"unsupported accelerator: {accelerator}")
 
 
 def _materialize_frozen_adamw_state(optimizer):
@@ -886,17 +920,17 @@ def _initialize_missing_optimizer_state_for_restore(optimizer):
             parameter.grad = grad
 
 
-def build_optimizer(model, config, *, use_gpu):
+def build_optimizer(model, config, *, accelerator):
     optimizer_options = {
         "lr": config.learning_rate,
         "weight_decay": config.weight_decay,
     }
     if config.is_model_parallel:
         optimizer_options.update(foreach=False, fused=False)
-    elif use_gpu and torch.cuda.is_available():
+    elif accelerator == "gpu" and torch.cuda.is_available():
         optimizer_options["fused"] = True
     optimizer = torch.optim.AdamW(model.parameters(), **optimizer_options)
-    if not use_gpu:
+    if accelerator == "cpu":
         _materialize_frozen_adamw_state(optimizer)
     return optimizer
 
@@ -914,10 +948,10 @@ def build_scheduler(optimizer, *, total_steps, warmup_ratio):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_scale)
 
 
-def active_training_module(model, config, *, use_gpu):
+def active_training_module(model, config, *, accelerator):
     if config.strategy == "ddp":
         return model
-    return model.payload if use_gpu else model.probe
+    return model.payload if accelerator in ("gpu", "tpu") else model.probe
 
 
 def trainable_parameters(model):
@@ -1491,7 +1525,7 @@ class CheckpointManager:
                         prefix=f"ray-train-step-{step}-rank-0-"
                     )
                     torch.save(state, Path(local_directory, "checkpoint.pt"))
-        except Exception:
+        except BaseException:
             if local_directory is not None:
                 shutil.rmtree(local_directory, ignore_errors=True)
             raise
@@ -1558,19 +1592,27 @@ class CheckpointManager:
         return None
 
 
-def require_declared_gpu_mode(observed_gpu, *, config, where) -> None:
+def accelerator_of(device_type: str) -> str:
+    if device_type == "cuda":
+        return "gpu"
+    if device_type == "tpu":
+        return "tpu"
+    return "cpu"
+
+
+def require_declared_accelerator(observed: str, *, config, where) -> None:
     """Fail unless the accelerator present is the one the chart declared.
 
-    ``USE_GPU`` is the chart's ``workload.gpu``. Detecting the mode instead of
-    declaring it lets a GPU run whose driver or device plugin is missing fall
-    through to the CPU probe and report a "successful" benchmark that measured
-    something else entirely, with nothing in the summary row to show it.
+    ``ACCELERATOR`` (or legacy ``USE_GPU``) is declared by the chart. Detecting
+    the mode instead of declaring it lets an accelerator run whose driver or
+    device plugin is missing fall through to the CPU probe and report a
+    "successful" benchmark that measured something else entirely, with nothing
+    in the summary row to show it.
     """
-    if observed_gpu != config.use_gpu:
+    if observed != config.accelerator:
         raise RuntimeError(
-            f"USE_GPU={config.use_gpu} but {where} sees "
-            f"use_gpu={observed_gpu}; refusing to run a benchmark in a mode "
-            "the configuration did not ask for"
+            f"ACCELERATOR={config.accelerator} but {where} sees {observed}; "
+            "refusing to run a benchmark in a mode the configuration did not ask for"
         )
 
 
@@ -1588,15 +1630,16 @@ def train_loop_per_worker(train_loop_config):
     context = ray.train.get_context()
     rank = context.get_world_rank()
     device = ray.train.torch.get_device()
-    use_gpu = device.type == "cuda"
-    require_declared_gpu_mode(use_gpu, config=config, where=f"rank {rank}")
+    accelerator = accelerator_of(device.type)
+    require_declared_accelerator(accelerator, config=config, where=f"rank {rank}")
+    use_accelerator = accelerator in ("gpu", "tpu")
     dataset_shard = ray.train.get_dataset_shard("train")
     gather_and_validate_placement(config)
 
-    precision = select_precision(use_gpu=use_gpu)
+    precision = select_precision(accelerator=accelerator)
     model = load_benchmark_model(
         config,
-        use_gpu=use_gpu,
+        accelerator=accelerator,
         mp_dtype=precision.model_dtype,
     )
     model, _, tp_mesh = parallelize_benchmark_model(
@@ -1605,9 +1648,9 @@ def train_loop_per_worker(train_loop_config):
         device=device,
         mp_dtype=precision.compute_dtype,
     )
-    sync_module = active_training_module(model, config, use_gpu=use_gpu)
+    sync_module = active_training_module(model, config, accelerator=accelerator)
     parameters_to_clip = trainable_parameters(model)
-    optimizer = build_optimizer(model, config, use_gpu=use_gpu)
+    optimizer = build_optimizer(model, config, accelerator=accelerator)
     total_steps = (
         config.max_steps if config.max_steps > 0 else max(config.epochs, 1) * 1000
     )
@@ -1720,10 +1763,10 @@ def train_loop_per_worker(train_loop_config):
                         ):
                             autocast = (
                                 torch.autocast(
-                                    device_type="cuda",
+                                    device_type=device.type,
                                     dtype=precision.compute_dtype,
                                 )
-                                if use_gpu
+                                if use_accelerator
                                 else contextlib.nullcontext()
                             )
                             with autocast:
@@ -1738,7 +1781,7 @@ def train_loop_per_worker(train_loop_config):
                         optimizer.zero_grad(set_to_none=True)
                         break
 
-                    if not use_gpu and config.simulated_step_compute_seconds:
+                    if not use_accelerator and config.simulated_step_compute_seconds:
                         time.sleep(config.simulated_step_compute_seconds)
                     if scaler is not None:
                         scaler.unscale_(optimizer)
@@ -1860,16 +1903,29 @@ class WorkloadConfig:
     warmup_ratio: float = 0.03
     max_grad_norm: float = 1.0
     tokenize_batch_size: int = 64
+    accelerator: str = "cpu"
     use_gpu: bool = False
+    tpu_topology: str | None = None
+    tpu_accelerator_type: str = "TPU-V7X"
     read_concurrency: int | None = None
     shuffle_files: bool = True
     checkpoint_upload_timeout_seconds: float = 1800.0
     overwrite_existing_run: bool = False
     torch_distributed_timeout_seconds: int = 14400
 
+    def __post_init__(self) -> None:
+        if self.accelerator == "cpu" and self.use_gpu:
+            object.__setattr__(self, "accelerator", "gpu")
+        object.__setattr__(self, "use_gpu", self.accelerator == "gpu")
+
     @classmethod
     def from_env(cls) -> "WorkloadConfig":
         model_id = os.getenv("MODEL_ID", "meta-llama/Llama-3.1-8B")
+        raw_accelerator = os.getenv("ACCELERATOR", "").strip().lower()
+        if raw_accelerator:
+            accelerator = raw_accelerator
+        else:
+            accelerator = "gpu" if _bool_env("USE_GPU") else "cpu"
         return cls(
             run_id=os.getenv("RUN_ID", ""),
             dataset_path=os.getenv("DATASET_PATH", "").rstrip("/"),
@@ -1904,7 +1960,12 @@ class WorkloadConfig:
             warmup_ratio=float(os.getenv("WARMUP_RATIO", "0.03")),
             max_grad_norm=float(os.getenv("MAX_GRAD_NORM", "1.0")),
             tokenize_batch_size=int(os.getenv("TOKENIZE_BATCH_SIZE", "64")),
-            use_gpu=_bool_env("USE_GPU"),
+            accelerator=accelerator,
+            use_gpu=(accelerator == "gpu"),
+            tpu_topology=os.getenv("TPU_TOPOLOGY", "").strip() or None,
+            tpu_accelerator_type=(
+                os.getenv("RAY_TPU_ACCELERATOR_TYPE", "").strip() or "TPU-V7X"
+            ),
             read_concurrency=_optional_int_env("READ_CONCURRENCY"),
             checkpoint_upload_timeout_seconds=float(
                 os.getenv("CHECKPOINT_UPLOAD_TIMEOUT_SECONDS", "1800")
@@ -1942,8 +2003,15 @@ class WorkloadConfig:
             raise ValueError(
                 "RUN_ID, DATASET_PATH, MODEL_ID, and LOCAL_MODEL_PATH are required"
             )
+        if self.accelerator not in SUPPORTED_ACCELERATORS:
+            raise ValueError(f"unsupported accelerator: {self.accelerator}")
         if self.strategy not in SUPPORTED_STRATEGIES:
             raise ValueError(f"unsupported strategy: {self.strategy}")
+        if self.accelerator == "tpu":
+            if not self.tpu_topology:
+                raise ValueError("TPU_TOPOLOGY is required when ACCELERATOR=tpu")
+            if self.strategy not in TPU_SUPPORTED_STRATEGIES:
+                raise ValueError(f"unsupported strategy on tpu: {self.strategy}")
 
         positive = {
             "nodes": self.nodes,
@@ -2009,7 +2077,25 @@ class WorkloadConfig:
                 raise ValueError("TP must divide ranks per node")
 
 
-def _build_trainer(config, dataset, *, use_gpu):
+def scaling_config_kwargs(config) -> dict:
+    if config.accelerator == "tpu":
+        return {
+            "num_workers": config.world_size,
+            "use_tpu": True,
+            "topology": config.tpu_topology,
+            "accelerator_type": config.tpu_accelerator_type,
+            "resources_per_worker": {"CPU": 1, "TPU": 1, "train_slot": 1},
+            "placement_strategy": "PACK",
+        }
+    return {
+        "num_workers": config.world_size,
+        "use_gpu": config.use_gpu,
+        "resources_per_worker": {"CPU": 1, "train_slot": 1},
+        "placement_strategy": "PACK",
+    }
+
+
+def _build_trainer(config, dataset):
     if config.checkpoint_write_path:
         _, storage_filesystem, storage_path = _checkpoint_storage(
             config.checkpoint_write_path
@@ -2032,12 +2118,7 @@ def _build_trainer(config, dataset, *, use_gpu):
         dataset_config=DPAwareDataConfig(
             config.tensor_parallel_size if config.is_model_parallel else 1
         ),
-        scaling_config=ray.train.ScalingConfig(
-            num_workers=config.world_size,
-            use_gpu=use_gpu,
-            resources_per_worker={"CPU": 1, "train_slot": 1},
-            placement_strategy="PACK",
-        ),
+        scaling_config=ray.train.ScalingConfig(**scaling_config_kwargs(config)),
         torch_config=ray.train.torch.TorchConfig(
             timeout_s=config.torch_distributed_timeout_seconds
         ),
@@ -2060,8 +2141,14 @@ def _build_trainer(config, dataset, *, use_gpu):
 def main():
     config = WorkloadConfig.from_env()
     config.validate()
-    require_declared_gpu_mode(torch.cuda.is_available(), config=config, where="driver")
-    use_gpu = config.use_gpu
+    observed_driver_accelerator = (
+        "gpu"
+        if torch.cuda.is_available()
+        else ("tpu" if config.accelerator == "tpu" else "cpu")
+    )
+    require_declared_accelerator(
+        observed_driver_accelerator, config=config, where="driver"
+    )
     prepare_checkpoint_run(config)
     ray.init(address="auto")
     ray.data.DataContext.get_current().enable_progress_bars = False
@@ -2072,10 +2159,11 @@ def main():
         config.dataset_path,
     )
     logging.info(
-        "Ray Train configuration: use_gpu=%s strategy=%s world_size=%d "
+        "Ray Train configuration: accelerator=%s use_gpu=%s strategy=%s world_size=%d "
         "ranks_per_node=%d tp_size=%d dp_size=%d per_device_batch=%d "
         "gradient_accumulation=%d",
-        use_gpu,
+        config.accelerator,
+        config.use_gpu,
         config.strategy,
         config.world_size,
         config.ranks_per_node,
@@ -2092,7 +2180,7 @@ def main():
         duration_s=time.perf_counter() - dataset_started,
         dataset_path=config.dataset_path,
     )
-    trainer = _build_trainer(config, dataset, use_gpu=use_gpu)
+    trainer = _build_trainer(config, dataset)
     result = trainer.fit()
     if result.error:
         raise result.error
