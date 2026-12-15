@@ -27,6 +27,7 @@ from gcsfs.extended_gcsfs import (
     simple_upload,
     upload_chunk,
 )
+from gcsfs.retry import ChecksumError
 from gcsfs.tests import layouts
 from gcsfs.tests.conftest import csv_files, files, requires_rapid
 from gcsfs.tests.settings import TEST_BUCKET, TEST_ZONAL_BUCKET
@@ -1928,7 +1929,6 @@ async def test_get_file_request_checksum_mismatch_removes_file(
     Tests that a checksum mismatch on the single-stream gRPC download raises
     ChecksumError and does not keep the local file.
     """
-    from gcsfs.retry import ChecksumError
 
     with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
         mocks["downloader"].persisted_size = len(json_data)
@@ -1983,7 +1983,6 @@ async def test_get_file_checksum_mismatch_removes_file(
     Tests that `consistency` passed to _get_file reaches the single-stream gRPC
     download: a crc32c mismatch raises ChecksumError and removes the local file.
     """
-    from gcsfs.retry import ChecksumError
 
     with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
         mocks["downloader"].persisted_size = len(json_data)
@@ -2039,6 +2038,122 @@ async def test_get_file_request_stale_metadata_falls_back_to_size_check(
         spy_checker.assert_called_once_with("size")
         assert f"checking 'size' instead of {consistency!r}" in caplog.text
         assert lpath.read_bytes() == json_data
+
+
+@pytest.mark.parametrize(
+    "stream_size",
+    [
+        pytest.param(5, id="smaller"),
+        pytest.param(20, id="larger"),
+    ],
+)
+@pytest.mark.parametrize(
+    "consistency,expected_exc",
+    [
+        pytest.param("size", ChecksumError, id="size_raises_checksum_error"),
+        pytest.param("crc32c", ChecksumError, id="crc32c_raises_checksum_error"),
+        pytest.param(
+            "md5", NotImplementedError, id="md5_missing_hash_raises_not_implemented"
+        ),
+    ],
+)
+def test_reconcile_grpc_consistency_finalized_size_mismatch_raises(
+    stream_size, consistency, expected_exc
+):
+    """Test finalized size mismatch raises with consistency checks enabled."""
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    details = {
+        "size": 10,
+        "crc32c": "AAAAAA==",
+        "timeFinalized": "2026-11-04T00:00:00Z",
+    }
+
+    with pytest.raises(expected_exc):
+        fs._reconcile_grpc_consistency("b/obj", details, stream_size, consistency)
+
+
+@pytest.mark.parametrize(
+    "stream_size",
+    [
+        pytest.param(5, id="smaller"),
+        pytest.param(20, id="larger"),
+    ],
+)
+@pytest.mark.parametrize(
+    "requested_consistency",
+    [
+        pytest.param("none", id="consistency_str_none"),
+        pytest.param(None, id="consistency_none"),
+    ],
+)
+def test_reconcile_grpc_consistency_finalized_size_mismatch_none_updates_size(
+    stream_size, requested_consistency
+):
+    """Test finalized size mismatch updates size and drops stale hash for none/None."""
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    details = {
+        "size": 10,
+        "crc32c": "AAAAAA==",
+        "timeFinalized": "2026-11-04T00:00:00Z",
+    }
+
+    consistency = fs._reconcile_grpc_consistency(
+        "b/obj", details, stream_size, requested_consistency
+    )
+
+    assert consistency == requested_consistency
+    assert details["size"] == stream_size
+    assert "crc32c" not in details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_request_finalized_size_mismatch_raises(
+    async_gcs,
+    gcs_bucket_mocks,
+    tmp_path,
+    file_path,
+    bucket_layout,
+):
+    """Test _get_file_request fails before downloading on finalized size mismatch."""
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {
+            "size": 10,
+            "timeFinalized": "2026-11-04T00:00:00Z",
+        }
+        lpath = tmp_path / "output.txt"
+
+        with pytest.raises(ChecksumError):
+            await async_gcs._get_file_request(file_path, str(lpath), consistency="size")
+
+        assert not lpath.exists()
+        mocks["downloader"].download_ranges.assert_not_awaited()
+        mocks["pool"].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_request_finalized_size_mismatch_none_downloads(
+    async_gcs,
+    gcs_bucket_mocks,
+    tmp_path,
+    file_path,
+    bucket_layout,
+):
+    """Test _get_file_request downloads on finalized size mismatch when consistency='none'."""
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {
+            "size": 10,
+            "timeFinalized": "2026-11-04T00:00:00Z",
+        }
+        lpath = tmp_path / "output.txt"
+
+        await async_gcs._get_file_request(file_path, str(lpath), consistency="none")
+
+        assert lpath.read_bytes() == json_data
+        mocks["pool"].close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2788,9 +2903,6 @@ async def test_get_file_concurrent_crc32c_mismatch_raises(tmp_path, bucket_layou
     """Test _get_file_concurrent raises ChecksumError when crc32c does not match."""
     from types import SimpleNamespace
 
-    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
-    from gcsfs.retry import ChecksumError
-
     # Arrange
     data = b"x" * (6 * 1024 * 1024)
     lpath = tmp_path / "corrupt.bin"
@@ -2868,6 +2980,52 @@ async def test_get_file_concurrent_missing_md5_raises_not_implemented(
             chunk_size=3 * 1024 * 1024,
             max_prefetch_size=6 * 1024 * 1024,
             consistency="md5",
+        )
+
+    assert not lpath.exists()
+    mock_cat_file.assert_not_awaited()
+    assert pool.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_concurrent_finalized_size_mismatch_raises(
+    tmp_path, bucket_layout
+):
+    """Test _get_file_concurrent fails before fetching on finalized size mismatch."""
+    from types import SimpleNamespace
+
+    lpath = tmp_path / "out.bin"
+    pool = _make_fake_mrd_pool(
+        persisted_size=20,
+        details={
+            "size": 10,
+            "generation": "123",
+            "timeFinalized": "2026-11-04T00:00:00Z",
+        },
+    )
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    fs._mrd_pool_cache = SimpleNamespace(get=mock.AsyncMock(return_value=pool))
+    mock_cat_file = mock.AsyncMock()
+
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new=mock.AsyncMock(return_value=bucket_layout)
+        ),
+        mock.patch.object(fs, "_cat_file", new=mock_cat_file),
+        pytest.raises(ChecksumError),
+    ):
+        await fs._get_file_concurrent(
+            "zonal-bucket/obj.bin",
+            str(lpath),
+            concurrency=2,
+            chunk_size=10,
+            max_prefetch_size=20,
+            consistency="size",
         )
 
     assert not lpath.exists()
