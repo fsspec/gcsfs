@@ -45,7 +45,7 @@ RCU_TYPES = [
     "hns_rcu_warm",
     "hns_rcu_cold",
 ]
-SEED = "gs://ckpt-bucket/seed/buildid-test-seed/model.ckpt"
+SEED = "gs://ckpt-bucket/seed/buildid-test-s/model.ckpt"
 GiB = 1 << 30
 
 # STUB_FAIL is a regex matched against the arguments (its error message is
@@ -206,7 +206,8 @@ def _job(env):
 
 def test_rcu_steps_run_after_provisioning_and_seeding_and_before_the_clock():
     assert sorted(STEPS["rcu-stage"]["waitFor"]) == ["create-buckets", "create-cluster"]
-    assert STEPS["seed-checkpoint"]["waitFor"] == ["rcu-stage"]
+    assert STEPS["check-cluster"]["waitFor"] == ["create-cluster"]
+    assert sorted(STEPS["seed-checkpoint"]["waitFor"]) == ["check-cluster", "rcu-stage"]
     assert STEPS["rcu-prepare-reads"]["waitFor"] == ["seed-checkpoint"]
     assert STEPS["run-workload"]["waitFor"] == ["rcu-prepare-reads"]
 

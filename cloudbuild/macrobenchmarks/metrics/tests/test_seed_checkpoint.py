@@ -184,45 +184,45 @@ def _bash_printf_q(value):
 @pytest.mark.parametrize(
     ("case_id", "ls_template"),
     [
-        ("cmd_subst", "gs://ckpt-bucket/seed/buildid-test-seed/$(touch {marker}).ckpt"),
+        ("cmd_subst", "gs://ckpt-bucket/seed/buildid-test-s/$(touch {marker}).ckpt"),
         (
             "semicolon",
-            "gs://ckpt-bucket/seed/buildid-test-seed/x; touch {marker} #.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/x; touch {marker} #.ckpt",
         ),
-        ("backticks", "gs://ckpt-bucket/seed/buildid-test-seed/`touch {marker}`.ckpt"),
+        ("backticks", "gs://ckpt-bucket/seed/buildid-test-s/`touch {marker}`.ckpt"),
         (
             "double_quotes",
-            'gs://ckpt-bucket/seed/buildid-test-seed/"$(touch {marker})".ckpt',
+            'gs://ckpt-bucket/seed/buildid-test-s/"$(touch {marker})".ckpt',
         ),
-        ("single_quotes", "gs://ckpt-bucket/seed/buildid-test-seed/'quoted'.ckpt"),
-        ("spaces", "gs://ckpt-bucket/seed/buildid-test-seed/bad space.ckpt"),
-        ("dotdot_leading", "gs://ckpt-bucket/seed/buildid-test-seed/../other/m.ckpt"),
-        ("dotdot_nested", "gs://ckpt-bucket/seed/buildid-test-seed/sub/../m.ckpt"),
+        ("single_quotes", "gs://ckpt-bucket/seed/buildid-test-s/'quoted'.ckpt"),
+        ("spaces", "gs://ckpt-bucket/seed/buildid-test-s/bad space.ckpt"),
+        ("dotdot_leading", "gs://ckpt-bucket/seed/buildid-test-s/../other/m.ckpt"),
+        ("dotdot_nested", "gs://ckpt-bucket/seed/buildid-test-s/sub/../m.ckpt"),
         (
             "double_slash_boundary",
-            "gs://ckpt-bucket/seed/buildid-test-seed//model.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s//model.ckpt",
         ),
         (
             "double_slash_nested",
-            "gs://ckpt-bucket/seed/buildid-test-seed/sub//model.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/sub//model.ckpt",
         ),
         (
             "newline_inject_ckpt",
-            "gs://ckpt-bucket/seed/buildid-test-seed/prefix\n$(touch {marker}).ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/prefix\n$(touch {marker}).ckpt",
         ),
         (
             "newline_two_ckpts",
-            "gs://ckpt-bucket/seed/buildid-test-seed/ok.ckpt\n"
-            "gs://ckpt-bucket/seed/buildid-test-seed/$(touch {marker}).ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/ok.ckpt\n"
+            "gs://ckpt-bucket/seed/buildid-test-s/$(touch {marker}).ckpt",
         ),
         (
             "newline_trailing_line",
-            "gs://ckpt-bucket/seed/buildid-test-seed/ok.ckpt\n$(touch {marker})",
+            "gs://ckpt-bucket/seed/buildid-test-s/ok.ckpt\n$(touch {marker})",
         ),
-        ("wrong_bucket", "gs://other-bucket/seed/buildid-test-seed/model.ckpt"),
-        ("wrong_run_prefix", "gs://ckpt-bucket/seed/other-run-seed/model.ckpt"),
-        ("non_ascii", "gs://ckpt-bucket/seed/buildid-test-seed/café.ckpt"),
-        ("bare_dot_ckpt", "gs://ckpt-bucket/seed/buildid-test-seed/.ckpt"),
+        ("wrong_bucket", "gs://other-bucket/seed/buildid-test-s/model.ckpt"),
+        ("wrong_run_prefix", "gs://ckpt-bucket/seed/other-run-s/model.ckpt"),
+        ("non_ascii", "gs://ckpt-bucket/seed/buildid-test-s/café.ckpt"),
+        ("bare_dot_ckpt", "gs://ckpt-bucket/seed/buildid-test-s/.ckpt"),
     ],
 )
 def test_seed_checkpoint_rejects_crafted_or_invalid_ckpt_paths(
@@ -237,7 +237,7 @@ def test_seed_checkpoint_rejects_crafted_or_invalid_ckpt_paths(
     assert "ERROR:" in proc.stdout + proc.stderr
     assert _failures(env) == ["seed-checkpoint"]
     assert "SEEDED_CKPT_PATH" not in Path(env["BUILD_VARS_FILE"]).read_text()
-    assert _calls(calls, "helm uninstall buildid-test-seed")
+    assert _calls(calls, "helm uninstall buildid-test-s")
     assert _source_var(env["BUILD_VARS_FILE"], "SEEDED_CKPT_PATH") is None
     assert not marker.exists()
 
@@ -246,13 +246,13 @@ def test_seed_checkpoint_missing_ckpt_fails_closed(env):
     proc, calls = _run_step(
         "seed-checkpoint",
         env,
-        STUB_LS="gs://ckpt-bucket/seed/buildid-test-seed/experiment_state.json",
+        STUB_LS="gs://ckpt-bucket/seed/buildid-test-s/experiment_state.json",
     )
 
     assert proc.returncode != 0
     assert _failures(env) == ["seed-checkpoint"]
     assert "SEEDED_CKPT_PATH" not in Path(env["BUILD_VARS_FILE"]).read_text()
-    assert _calls(calls, "helm uninstall buildid-test-seed")
+    assert _calls(calls, "helm uninstall buildid-test-s")
 
 
 def test_seed_checkpoint_shell_escapes_seeded_ckpt_path_with_printf_q(env, tmp_path):
@@ -265,7 +265,7 @@ def test_seed_checkpoint_shell_escapes_seeded_ckpt_path_with_printf_q(env, tmp_p
             f"export RUN_ID={shlex.quote(tricky_run_id)}\n",
         )
     )
-    expected = f"gs://ckpt-bucket/seed/{tricky_run_id}-seed/epoch=0-step=1.ckpt"
+    expected = f"gs://ckpt-bucket/seed/{tricky_run_id}-s/epoch=0-step=1.ckpt"
 
     proc, _ = _run_step("seed-checkpoint", env, STUB_LS=expected)
 
@@ -279,25 +279,25 @@ def test_seed_checkpoint_shell_escapes_seeded_ckpt_path_with_printf_q(env, tmp_p
     ("ls_output", "expected_seed", "expected_cold"),
     [
         (
-            "gs://ckpt-bucket/seed/buildid-test-seed/sub/epoch=0-step=1.ckpt",
-            "gs://ckpt-bucket/seed/buildid-test-seed/sub/epoch=0-step=1.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/sub/epoch=0-step=1.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/sub/epoch=0-step=1.ckpt",
             "gs://ckpt-bucket/seed-cold/epoch=0-step=1.ckpt",
         ),
         (
-            "gs://ckpt-bucket/seed/buildid-test-seed/llama-epoch=00-step=01.ckpt",
-            "gs://ckpt-bucket/seed/buildid-test-seed/llama-epoch=00-step=01.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01.ckpt",
             "gs://ckpt-bucket/seed-cold/llama-epoch=00-step=01.ckpt",
         ),
         (
-            "gs://ckpt-bucket/seed/buildid-test-seed/sub/step_1.ckpt/",
-            "gs://ckpt-bucket/seed/buildid-test-seed/sub/step_1.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/sub/step_1.ckpt/",
+            "gs://ckpt-bucket/seed/buildid-test-s/sub/step_1.ckpt",
             "gs://ckpt-bucket/seed-cold/step_1.ckpt",
         ),
         (
-            "gs://ckpt-bucket/seed/buildid-test-seed/\n"
-            "gs://ckpt-bucket/seed/buildid-test-seed/experiment_state.json\n"
-            "gs://ckpt-bucket/seed/buildid-test-seed/TorchTrainer_001/step-1.ckpt/",
-            "gs://ckpt-bucket/seed/buildid-test-seed/TorchTrainer_001/step-1.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/\n"
+            "gs://ckpt-bucket/seed/buildid-test-s/experiment_state.json\n"
+            "gs://ckpt-bucket/seed/buildid-test-s/TorchTrainer_001/step-1.ckpt/",
+            "gs://ckpt-bucket/seed/buildid-test-s/TorchTrainer_001/step-1.ckpt",
             "gs://ckpt-bucket/seed-cold/step-1.ckpt",
         ),
     ],
@@ -318,7 +318,7 @@ def test_seed_checkpoint_valid_ddp_and_fsdp_round_trip(
     assert _failures(env) == []
     assert build_vars.read_text().endswith(_bash_printf_q(expected_seed))
     assert _source_var(build_vars, "SEEDED_CKPT_PATH") == expected_seed
-    assert _calls(calls, "helm uninstall --wait buildid-test-seed")
+    assert _calls(calls, "helm uninstall --wait buildid-test-s")
 
     proc, _ = _run_step(
         "rcu-prepare-reads",
@@ -354,7 +354,7 @@ def test_rcu_prepare_reads_cold_shell_escapes_seeded_ckpt_path(
     env, tmp_path, case_id, leaf
 ):
     marker = tmp_path / f"pwned-cold-{case_id}"
-    seed_path = f"gs://ckpt-bucket/seed/buildid-test-seed/{leaf}"
+    seed_path = f"gs://ckpt-bucket/seed/buildid-test-s/{leaf}"
     expected_cold = f"gs://ckpt-bucket/seed-cold/{leaf}"
     build_vars = Path(env["BUILD_VARS_FILE"])
     with open(build_vars, "a") as f:

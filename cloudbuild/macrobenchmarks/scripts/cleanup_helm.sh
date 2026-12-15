@@ -7,9 +7,8 @@ fi
 source "$(dirname "$0")/lib.sh"
 source "${BUILD_VARS_FILE}"
 install_helm || true
-gcloud container clusters get-credentials "$CLUSTER_NAME" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}" || true
+connect_cluster || true
 helm uninstall "$RUN_ID" || true
 # Best-effort: the seed release is normally uninstalled by the seed-checkpoint
-# step; clean up here in case that step failed mid-way. Whole-cluster deletion
-# in cleanup-cluster is the ultimate backstop.
-helm uninstall "${RUN_ID}-seed" || true
+# step; clean up here in case that step failed mid-way.
+helm uninstall "${SEED_RELEASE:-${RUN_ID}-s}" || true

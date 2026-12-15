@@ -7,8 +7,10 @@ Lightning Helm chart when the helm binary is installed).
 """
 
 import os
+import re
 import shutil
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -17,11 +19,21 @@ import yaml
 from .test_rcu_scripts import GCLOUD_STUB, HELM_STUB
 
 REPO = Path(__file__).resolve().parents[4]
+PIPELINE_YAML = REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"
 LIB_SH = REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh"
 LIGHTNING_CHART = (
     REPO
     / "gcsfs/tests/perf/macrobenchmarks/workloads"
     / "hf-datasets-pytorch-lightning/helm_chart"
+)
+PLUMBING = (
+    "PATH",
+    "STUB_LOG",
+    "STUB_SEQ",
+    "STUB_DATE_FILE",
+    "FAILED_FILE",
+    "BUILD_VARS_FILE",
+    "WORKSPACE_DIR",
 )
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -63,6 +75,23 @@ case "$*" in
     pop_field failed "${STUB_FAILED_DEFAULT:-}" || exit 1 ;;
   "get jobset "*"{.status.restarts}"*)
     pop_field restarts "${STUB_RESTARTS_DEFAULT:-}" || exit 1 ;;
+  "get crd "*)
+    if [[ -n "${STUB_CRD_FAIL:-}" ]]; then
+      echo "Error from server (NotFound): customresourcedefinitions.apiextensions.k8s.io not found" >&2
+      exit 1
+    fi ;;
+  "auth can-i "*)
+    ans="${STUB_CAN_I:-yes}"
+    echo "$ans"
+    [[ "$ans" == "yes" ]] || exit 1 ;;
+  "get pods "*"nodeName"*)
+    if [[ -n "${STUB_POD_NODES:-}" ]]; then
+      printf '%s' "$STUB_POD_NODES"
+    fi ;;
+  "get jobsets "*)
+    if [[ -n "${STUB_JOBSETS:-}" ]]; then
+      printf '%s\n' "$STUB_JOBSETS"
+    fi ;;
 esac
 exit 0
 """
@@ -471,3 +500,399 @@ def test_wait_for_jobset_transient_kubectl_error_during_queue_wait(env):
     assert "helm uninstall j" not in calls
     # 3 sleeps in Phase 1 (true, __FAIL__, true) + 1 sleep in Phase 2 (not yet Completed).
     assert len([c for c in calls if c == "sleep 30"]) == 4
+
+
+# --- pipeline steps (shared cluster + CPU regression) ---------------------
+
+
+def _load_pipeline():
+    return yaml.safe_load(PIPELINE_YAML.read_text())
+
+
+def _run_step(step_id, env, **overrides):
+    pipeline = _load_pipeline()
+    steps = {s["id"]: s for s in pipeline["steps"]}
+    step = steps[step_id]
+    values = {**pipeline.get("substitutions", {}), **env, **overrides}
+    log = Path(values["STUB_LOG"])
+    before = len(log.read_text().splitlines()) if log.exists() else 0
+    run_env = {k: values[k] for k in PLUMBING if k in values}
+    run_env.update({k: v for k, v in values.items() if k.startswith("STUB_")})
+    for entry in step.get("env", []):
+        name, template = entry.split("=", 1)
+        run_env[name] = re.sub(
+            r"\$\{(\w+)\}", lambda m: values.get(m.group(1), ""), template
+        )
+    proc = subprocess.run(
+        ["bash", *step["args"]],
+        cwd=REPO,
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+    calls = log.read_text().splitlines()[before:] if log.exists() else []
+    return proc, calls
+
+
+def _calls(calls, prefix):
+    return [c for c in calls if c.startswith(prefix)]
+
+
+def _build_var(env, name):
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'set -e; source "$1"; printf "%s" "${{{name}-__UNSET__}}"',
+            "_",
+            str(env["BUILD_VARS_FILE"]),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return None if proc.stdout == "__UNSET__" else proc.stdout
+
+
+@pytest.fixture
+def init_env(env):
+    Path(env["BUILD_VARS_FILE"]).write_text("")
+    return {
+        **env,
+        "BUILD_ID": "1234abcd-0000",
+        "BRANCH_NAME": "main",
+        "_GKE_SERVICE_ACCOUNT": "sa@example.com",
+        "_WORKLOAD": "hf-datasets-pytorch-lightning",
+        "_TRAINING_STRATEGY": "ddp",
+        "_ENABLE_TIER1_NETWORKING": "true",
+        "_SIMULATED_STEP_COMPUTE_SECONDS": "0.0",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "4",
+        "_STEPS": "100",
+        "_CHECKPOINT_INTERVAL": "25",
+        "_CKPT_TO_KEEP": "1",
+        "_PER_DEVICE_BATCH": "8",
+        "_GRAD_ACCUM": "1",
+        "_TENSOR_PARALLEL_SIZE": "4",
+        "_DATA_PARALLEL_SIZE": "2",
+        "_DATALOADER_WORKERS": "4",
+        "_EPOCHS": "3",
+        "_SHUFFLE_BUFFER_SIZE": "10000",
+        "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS": "10",
+        "_DATALOADER_PREFETCH_FACTOR": "2",
+        "_WORKLOAD_TIMEOUT_SECONDS": "7200",
+        "_SEED_CHECKPOINT": "true",
+        "_CHECKPOINT_LOAD_PATH": "",
+        "_SKIP_CLEANUP": "false",
+    }
+
+
+@pytest.fixture
+def shared_init_env(init_env):
+    return {
+        **init_env,
+        "_CLUSTER": "cluster-proj/us-east1/c1",
+        "_ACCELERATOR": "gpu",
+        "_NAMESPACE": "ns1",
+        "_KUEUE_QUEUE": "q",
+        "_GPU_RDMA_CLAIM_TEMPLATE": "rdma-tmpl",
+        "_MACHINE_TYPE": "a3-ultragpu-8g",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "8",
+        "_SEED_MACHINE_TYPE": "n2d-standard-64",
+        "_SEED_NODES": "4",
+        "_SEED_RANKS_PER_NODE": "4",
+        "_TENSOR_PARALLEL_SIZE": "4",
+        "_DATA_PARALLEL_SIZE": "4",
+        "_SIMULATED_STEP_COMPUTE_SECONDS": "0",
+        "_WORKLOAD_TIMEOUT_SECONDS": "7200",
+        "_BUCKET_TYPE": "regional",
+    }
+
+
+def test_pipeline_timeout_is_24h_and_cluster_steps_noop_in_shared_mode(env):
+    pipeline = _load_pipeline()
+    assert pipeline["timeout"] == "86400s"
+
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export REGION=us-east1\n"
+    )
+    for step_id in ("create-cluster", "cleanup-cluster"):
+        proc, calls = _run_step(step_id, env, _SKIP_CLEANUP="false")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert _calls(calls, "gcloud container") == []
+        assert _calls(calls, "gcloud compute") == []
+
+
+def test_cleanup_cluster_noops_when_cluster_env_set_without_shared_var(env):
+    # Defense in depth (R1): even if build_vars.env lacks SHARED_CLUSTER,
+    # _CLUSTER in step env prevents any delete against CLUSTER_NAME.
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export CLUSTER_NAME=c1\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export REGION=us-east1\n"
+    )
+    for step_id in ("create-cluster", "cleanup-cluster"):
+        proc, calls = _run_step(
+            step_id,
+            env,
+            _CLUSTER="cluster-proj/us-east1/c1",
+            _SKIP_CLEANUP="false",
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert _calls(calls, "gcloud container") == []
+        assert _calls(calls, "gcloud compute") == []
+
+
+def test_init_cpu_writes_6h_deadline_and_rejects_accelerator(init_env):
+    # STUB_DATE_FILE starts at 10000 -> expected deadline = 10000 + 21600 - 1800 = 29800.
+    proc, _ = _run_step("init-variables", init_env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    deadline = int(_build_var(init_env, "BUILD_DEADLINE_EPOCH"))
+    assert 29700 <= deadline <= 29900
+    assert _build_var(init_env, "SEED_RELEASE") == "buildid-1234abcd-s"
+    assert _build_var(init_env, "SHARED_CLUSTER") is None
+
+    Path(init_env["BUILD_VARS_FILE"]).write_text("")
+    proc, calls = _run_step("init-variables", init_env, _ACCELERATOR="gpu")
+    assert proc.returncode == 1
+    assert "ERROR:" in proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
+    proc, _ = _run_step("init-variables", shared_init_env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _build_var(shared_init_env, "SHARED_CLUSTER") == "true"
+    assert _build_var(shared_init_env, "CLUSTER_PROJECT") == "cluster-proj"
+    assert _build_var(shared_init_env, "CLUSTER_LOCATION") == "us-east1"
+    assert _build_var(shared_init_env, "CLUSTER_NAME") == "c1"
+    assert _build_var(shared_init_env, "K8S_NAMESPACE") == "ns1"
+    assert _build_var(shared_init_env, "DECLARED_DURATION_MINUTES") == "120"
+    assert _build_var(shared_init_env, "SEED_RELEASE") == "buildid-1234abcd-s"
+    assert (
+        _build_var(shared_init_env, "CHECKPOINT_BUCKET")
+        == "pfx-macrobench-shared-checkpoint-1234abcd"
+    )
+    assert (
+        _build_var(shared_init_env, "DATASET_BUCKET")
+        == "pfx-macrobench-shared-dataset-1234abcd"
+    )
+    # STUB_DATE_FILE starts at 10000 -> 10000 + 86400 - 1800 = 94600.
+    deadline = int(_build_var(shared_init_env, "BUILD_DEADLINE_EPOCH"))
+    assert 94500 <= deadline <= 94700
+
+
+@pytest.mark.parametrize(
+    ("case_id", "overrides"),
+    [
+        ("bad_cluster_format", {"_CLUSTER": "not-a-cluster"}),
+        ("bad_cluster_short_project", {"_CLUSTER": "cp/us-east1/c1"}),
+        ("bad_cluster_location", {"_CLUSTER": "cluster-proj/badloc/c1"}),
+        ("bad_cluster_name", {"_CLUSTER": "cluster-proj/us-east1/BadName"}),
+        ("tpu_with_lightning", {"_ACCELERATOR": "tpu"}),
+        ("ray_workload", {"_WORKLOAD": "ray-data-ray-train-pytorch"}),
+        ("rcu_bucket_type", {"_BUCKET_TYPE": "standard_rcu_z"}),
+        (
+            "adk_workload",
+            {"_WORKLOAD": "adk-agent", "_SEED_CHECKPOINT": "false", "_NODES": "1"},
+        ),
+        ("timeout_over_3h", {"_WORKLOAD_TIMEOUT_SECONDS": "10801"}),
+        ("nonzero_simulated_compute", {"_SIMULATED_STEP_COMPUTE_SECONDS": "1.0"}),
+        ("bad_namespace", {"_NAMESPACE": "Bad_NS"}),
+        ("bad_kueue_queue", {"_KUEUE_QUEUE": "Bad_Queue"}),
+        ("bad_rdma_template", {"_GPU_RDMA_CLAIM_TEMPLATE": "Bad_RDMA"}),
+        ("missing_seed_machine_type", {"_SEED_MACHINE_TYPE": ""}),
+        ("seed_world_mismatch", {"_SEED_NODES": "2", "_SEED_RANKS_PER_NODE": "4"}),
+        (
+            "tp_not_dividing_seed_ranks",
+            {
+                "_TRAINING_STRATEGY": "model_parallel_sharded",
+                "_TENSOR_PARALLEL_SIZE": "4",
+                "_DATA_PARALLEL_SIZE": "4",
+                "_SEED_NODES": "8",
+                "_SEED_RANKS_PER_NODE": "2",
+            },
+        ),
+    ],
+)
+def test_init_shared_rejects(shared_init_env, case_id, overrides):
+    proc, calls = _run_step("init-variables", shared_init_env, **overrides)
+
+    assert proc.returncode == 1, f"{case_id}: expected failure, got 0: {proc.stdout}"
+    assert "ERROR:" in proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_check_cluster_fails_without_jobset_permission(env):
+    # CPU mode: no-op.
+    proc, calls = _run_step("check-cluster", env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls == []
+    assert _failures(env) == []
+
+    # Shared mode: CRD exists and can-i=yes succeeds.
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+    )
+    proc, _ = _run_step("check-cluster", env, STUB_CAN_I="yes")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+
+    # Shared mode: missing CRD records failure and names permission.
+    proc, _ = _run_step("check-cluster", env, STUB_CRD_FAIL="1")
+    assert proc.returncode == 1
+    assert _failures(env) == ["check-cluster"]
+    assert "jobsets.jobset.x-k8s.io" in (proc.stdout + proc.stderr)
+    Path(env["FAILED_FILE"]).unlink()
+
+    # Shared mode: missing can-i permission records failure and names permission.
+    proc, calls = _run_step("check-cluster", env, STUB_CAN_I="no")
+    assert proc.returncode == 1
+    assert _failures(env) == ["check-cluster"]
+    assert "jobsets.jobset.x-k8s.io" in (proc.stdout + proc.stderr)
+    assert any("kubectl get crd jobsets.jobset.x-k8s.io" in c for c in calls)
+    assert any("kubectl auth can-i create jobsets.jobset.x-k8s.io" in c for c in calls)
+
+
+def test_cpu_reaper_never_matches_shared_bucket_names(env):
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%S+0000")
+    buckets = [
+        f"pfx-macrobench-shared-checkpoint-x\t{old}",
+        f"pfx-macrobench-shared-dataset-y\t{old}",
+    ]
+    proc, calls = _run_step(
+        "cleanup-leaked-resources",
+        env,
+        STUB_BUCKETS="\n".join(buckets),
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert _calls(calls, "gcloud storage buckets delete") == []
+    assert _calls(calls, "gcloud storage rm") == []
+
+
+def test_shared_reaper_uninstalls_only_labeled_old_releases(env):
+    # Use real date so date -d parsing matches real UTC timestamps.
+    Path(env["PATH"].split(":", 1)[0]).joinpath("date").unlink()
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    young = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+    )
+    jobsets = "\n".join(
+        [
+            f"buildid-old1 {old}",
+            f"buildid-new1 {young}",
+            "buildid-badts not-a-timestamp",
+        ]
+    )
+    buckets = "\n".join(
+        [
+            f"pfx-macrobench-shared-checkpoint-old1\t{old}",
+            f"pfx-macrobench-shared-dataset-new1\t{young}",
+            f"pfx-macrobench-checkpoint-cpu1\t{old}",
+        ]
+    )
+    proc, calls = _run_step(
+        "cleanup-leaked-resources",
+        env,
+        _CLUSTER="cluster-proj/us-east1/c1",
+        _NAMESPACE="ns1",
+        STUB_JOBSETS=jobsets,
+        STUB_BUCKETS=buckets,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "gcloud container clusters list") == []
+    assert _calls(calls, "gcloud container clusters delete") == []
+    assert _calls(calls, "gcloud compute") == []
+    get_jobsets = _calls(calls, "kubectl get jobsets")
+    assert len(get_jobsets) == 1
+    assert "-l gcsfs-macrobench/infra-prefix=pfx" in get_jobsets[0]
+    assert _calls(calls, "helm uninstall") == ["helm uninstall buildid-old1"]
+    deleted = [c.split()[4] for c in _calls(calls, "gcloud storage buckets delete")]
+    assert deleted == ["gs://pfx-macrobench-shared-checkpoint-old1"]
+
+
+def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path):
+    bin_dir = Path(env["PATH"].split(":", 1)[0])
+    (bin_dir / "python3").write_text(
+        '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
+    )
+    (bin_dir / "python3").chmod(0o755)
+    (tmp_path / "start_time.txt").write_text("2026-12-15T00:00:00Z")
+    (tmp_path / "end_time.txt").write_text("2026-12-15T01:00:00Z")
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cp\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export CLUSTER_NAME=c\n"
+        "export K8S_NAMESPACE=ns\n"
+        "export MEASURED_NODE_NAMES=n1,n2\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export DATASET_BUCKET=dataset-bucket\n"
+        "export RESULTS_BUCKET=results-bucket\n"
+        "export REGION=us-east1\n"
+    )
+
+    proc, calls = _run_step(
+        "scrape-metrics",
+        env,
+        _WORKLOAD="hf-datasets-pytorch-lightning",
+        _ACCELERATOR="gpu",
+        _STEPS="100",
+        _CHECKPOINT_INTERVAL="25",
+        _SEED_CHECKPOINT="true",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    python_calls = _calls(calls, "python3")
+    (parser_call,) = [c for c in python_calls if "-m metrics.parsers.hf" in c]
+    assert "--project cp" in parser_call
+    assert "--cluster-name c" in parser_call
+    assert "--namespace ns" in parser_call
+
+    calculate_calls = [c for c in python_calls if "-m metrics.calculate" in c]
+    assert calculate_calls
+    assert all("--workload-name hf-pytorch-lightning-gpu" in c for c in calculate_calls)
+
+    (monitoring_call,) = [c for c in python_calls if "-m metrics.monitoring" in c]
+    assert "--project test-project" in monitoring_call
+    assert "--metrics-project cp" in monitoring_call
+    assert "--cluster c" in monitoring_call
+    assert "--node-names n1,n2" in monitoring_call
+
+
+def test_run_workload_records_measured_node_names(env):
+    Path(env["STUB_SEQ"]).write_text("completed:True\n")
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _SEED_CHECKPOINT="false",
+        STUB_POD_NODES="node-a node-b node-a",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+    assert _build_var(env, "MEASURED_NODE_NAMES") == "node-a,node-b"
+    assert any(
+        "kubectl get pods -l jobset.sigs.k8s.io/jobset-name=buildid-test" in c
+        for c in calls
+    )

@@ -3,10 +3,10 @@
 # is supplied, run the real workload once (1 step) to write a single,
 # format-exact checkpoint into the per-run checkpoint bucket, then export its
 # path for run-workload to restore from. The seed runs under its own helm
-# release (${RUN_ID}-seed) so its logs never enter the benchmark's metrics
+# release (${RUN_ID}-s) so its logs never enter the benchmark's metrics
 # (the scraper filters by the benchmark RUN_ID). Skips entirely when seeding is
 # disabled or an external checkpoint is supplied (that path takes precedence).
-set -e
+set -eE
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure seed-checkpoint' ERR
 skip_if_failed
@@ -17,10 +17,10 @@ if [ "${_SEED_CHECKPOINT}" != "true" ] || [ -n "${_CHECKPOINT_LOAD_PATH}" ]; the
   exit 0
 fi
 
-SEED_RUN_ID="${RUN_ID}-seed"
+SEED_RUN_ID="${SEED_RELEASE:-${RUN_ID}-s}"
 SEED_CKPT_DIR="gs://$CHECKPOINT_BUCKET/seed"
 install_helm
-gcloud container clusters get-credentials "$CLUSTER_NAME" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}"
+connect_cluster
 CHART="gcsfs/tests/perf/macrobenchmarks/workloads/${_WORKLOAD}/helm_chart"
 
 # One optimizer step (gradient accumulation is fixed at 1 in launcher.sh) with
@@ -32,7 +32,7 @@ CHART="gcsfs/tests/perf/macrobenchmarks/workloads/${_WORKLOAD}/helm_chart"
 # *_rcu_cold); shared_workload_helm_args sets gcsfs.rcuRapidWrite=true for
 # *_rcu_z so the seed checkpoint is written as RAPID objects over gRPC.
 echo "Installing seed release $SEED_RUN_ID to write one checkpoint to $SEED_CKPT_DIR ..."
-shared_workload_helm_args
+seed_workload_helm_args
 helm install "$SEED_RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   "${SHARED_HELM_ARGS[@]}" \
   --set gcsfs.ckptWritePath="$SEED_CKPT_DIR" \
@@ -41,7 +41,8 @@ helm install "$SEED_RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   --set workload.ckptWriterInterval="1" \
   --set workload.simulatedStepComputeSeconds="0"
 
-if ! wait_for_jobset "$SEED_RUN_ID" seed-checkpoint; then
+SEED_RESERVE=$(( ${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}} + 2700 ))
+if ! wait_for_jobset "$SEED_RUN_ID" seed-checkpoint "$SEED_RESERVE"; then
   helm uninstall "$SEED_RUN_ID" || true
   exit 1
 fi

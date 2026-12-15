@@ -71,6 +71,18 @@ substitutions:
   # false turns gcsfs parallel upload on or off for the measured run. true needs
   # _TRAINING_STRATEGY ddp, fsdp_full or model_parallel_full.
   _PARALLEL_UPLOAD: ""
+  # Accelerator type ("cpu", "gpu", or "tpu"). Non-cpu requires _CLUSTER.
+  _ACCELERATOR: "cpu"
+  # Shared-cluster target in "<project>/<location>/<name>" form. Empty runs in
+  # ephemeral CPU mode (creates and deletes a per-run GKE cluster).
+  _CLUSTER: ""
+  _NAMESPACE: "default"
+  _KUEUE_QUEUE: ""
+  _GPU_RDMA_CLAIM_TEMPLATE: ""
+  # Shared-cluster seed-checkpoint topology (runs on a CPU node pool).
+  _SEED_MACHINE_TYPE: ""
+  _SEED_NODES: ""
+  _SEED_RANKS_PER_NODE: ""
 
 # Each step's logic lives in scripts/<step>.sh; the step bodies below are just
 # the env wiring (Cloud Build substitutions reach the scripts as environment
@@ -117,6 +129,15 @@ steps:
       - "_RCU_WARMUP_SETTLE_SECONDS=${_RCU_WARMUP_SETTLE_SECONDS}"
       - "_RUN_SOURCE=${_RUN_SOURCE}"
       - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
+      - "_CLUSTER=${_CLUSTER}"
+      - "_NAMESPACE=${_NAMESPACE}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
+      - "_SEED_NODES=${_SEED_NODES}"
+      - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
+      - "BUILD_TIMEOUT_SECONDS=86400"
     args: ["cloudbuild/macrobenchmarks/scripts/init_variables.sh"]
     waitFor: ["-"]
 
@@ -127,6 +148,9 @@ steps:
     env:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_INFRA_PREFIX=${_INFRA_PREFIX}"
+      - "_CLUSTER=${_CLUSTER}"
+      - "_NAMESPACE=${_NAMESPACE}"
+      - "_ZONE=${_ZONE}"
     args: ["cloudbuild/macrobenchmarks/scripts/cleanup_leaked_resources.sh"]
     waitFor: ["init-variables"]
 
@@ -151,6 +175,7 @@ steps:
     env:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
+      - "_CLUSTER=${_CLUSTER}"
       - "_GKE_SERVICE_ACCOUNT=${_GKE_SERVICE_ACCOUNT}"
       - "_MACHINE_TYPE=${_MACHINE_TYPE}"
       - "_NODES=${_NODES}"
@@ -158,6 +183,17 @@ steps:
       - "_ENABLE_TIER1_NETWORKING=${_ENABLE_TIER1_NETWORKING}"
     args: ["cloudbuild/macrobenchmarks/scripts/create_cluster.sh"]
     waitFor: ["init-variables"]
+
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "check-cluster"
+    entrypoint: "bash"
+    allowFailure: true
+    env:
+      - "PROJECT_ID=${PROJECT_ID}"
+      - "_ZONE=${_ZONE}"
+      - "_CLUSTER=${_CLUSTER}"
+    args: ["cloudbuild/macrobenchmarks/scripts/check_cluster.sh"]
+    waitFor: ["create-cluster"]
 
   # *_rcu_* only: stage the dataset in the state the bucket type measures.
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
@@ -205,8 +241,15 @@ steps:
       - "_DATALOADER_WORKERS=${_DATALOADER_WORKERS}"
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
+      - "_INFRA_PREFIX=${_INFRA_PREFIX}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
+      - "_SEED_NODES=${_SEED_NODES}"
+      - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
     args: ["cloudbuild/macrobenchmarks/scripts/seed_checkpoint.sh"]
-    waitFor: ["rcu-stage"]
+    waitFor: ["rcu-stage", "check-cluster"]
 
   # *_rcu_* only: put the seed checkpoint and the dataset in the state the
   # bucket type measures (warm-up reads, or fresh copies for cold) before
@@ -264,6 +307,10 @@ steps:
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
       - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
+      - "_INFRA_PREFIX=${_INFRA_PREFIX}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
     waitFor: ["rcu-prepare-reads"]
 
@@ -304,6 +351,7 @@ steps:
       - "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS=${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}"
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
       - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
     args: ["cloudbuild/macrobenchmarks/scripts/scrape_metrics.sh"]
     waitFor: ["run-workload"]
 
@@ -330,6 +378,7 @@ steps:
     env:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
+      - "_CLUSTER=${_CLUSTER}"
       - "_SKIP_CLEANUP=${_SKIP_CLEANUP}"
     args: ["cloudbuild/macrobenchmarks/scripts/cleanup_cluster.sh"]
     waitFor: ["cleanup-helm"]
@@ -349,7 +398,7 @@ steps:
     args: ["cloudbuild/macrobenchmarks/scripts/check_failure.sh"]
     waitFor: ["cleanup-cluster", "delete-buckets", "upload-summary"]
 
-timeout: "21600s"
+timeout: "86400s"
 
 options:
   logging: CLOUD_LOGGING_ONLY

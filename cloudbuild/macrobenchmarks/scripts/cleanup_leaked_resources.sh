@@ -3,12 +3,50 @@
 # builds that have already ended, without touching resources that might belong
 # to a build still in flight.
 source "$(dirname "$0")/lib.sh"
+if [[ -f "${BUILD_VARS_FILE}" ]]; then
+  source "${BUILD_VARS_FILE}"
+fi
 
 CURRENT_TIME=$(date +%s)
-# Must be >= the build `timeout` (21600s). A concurrently-running build's
-# cluster/bucket is always younger than that build's own elapsed time (and thus
-# younger than the timeout), so it is never reaped mid-run; only resources from
-# a build that has already ended age past this.
+
+if [[ -n "${_CLUSTER:-}" || "${SHARED_CLUSTER:-false}" == "true" ]]; then
+  # Shared-cluster mode: never touch clusters, networks, or subnets. Only reap
+  # this pipeline's shared per-run buckets in PROJECT_ID and labeled Helm
+  # releases older than 24h on the shared cluster.
+  THRESHOLD=86400
+  BUCKETS=$(gcloud storage buckets list --project="${PROJECT_ID}" --filter="name~'${_INFRA_PREFIX}-macrobench-shared-(checkpoint|dataset)-'" --format="value(name,creation_time)" || true)
+  while read -r name creation_time; do
+    if [ -z "$name" ]; then continue; fi
+    if [[ "$name" =~ ^${_INFRA_PREFIX}-macrobench-shared-(checkpoint|dataset)- ]]; then
+      CREATED=$(date -d "$creation_time" +%s 2>/dev/null) || continue
+      AGE=$((CURRENT_TIME - CREATED))
+      if [ "$AGE" -gt "$THRESHOLD" ]; then
+        echo "Deleting leaked shared bucket gs://$name"
+        delete_bucket_and_caches "$name"
+      fi
+    fi
+  done <<< "$BUCKETS"
+
+  install_helm || true
+  connect_cluster
+  JOBSETS=$(kubectl get jobsets -l "gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}" \
+    -o jsonpath='{range .items[*]}{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.creationTimestamp}{"\n"}{end}' || true)
+  while read -r release creation_time; do
+    if [ -z "$release" ] || [ -z "$creation_time" ]; then continue; fi
+    CREATED=$(date -d "$creation_time" +%s 2>/dev/null) || continue
+    AGE=$((CURRENT_TIME - CREATED))
+    if [ "$AGE" -gt "$THRESHOLD" ]; then
+      echo "Uninstalling leaked Helm release $release (age: ${AGE}s)"
+      helm uninstall "$release" || true
+    fi
+  done <<< "$JOBSETS"
+  exit 0
+fi
+
+# Must be >= the ephemeral CPU budget (21600s). A concurrently-running CPU
+# build's cluster/bucket is always younger than that build's own elapsed time,
+# so it is never reaped mid-run; only resources from a build that has already
+# ended age past this.
 THRESHOLD=21600
 CLUSTERS=$(gcloud container clusters list --project="${PROJECT_ID}" --filter="name~'${_INFRA_PREFIX}-gke-'" --format="value(name,location,createTime)")
 while read -r name location create_time; do
