@@ -363,11 +363,13 @@ checkpoint that the GPU run can restore.
   restore.
 * **Seed sizing**: the seed CPU nodes need enough ephemeral storage for the
   workload image. With the host cache disabled in shared-cluster mode, the
-  Lightning chart stages the model in the pod's memory-backed `/dev/shm`, so
-  count the model size in the pod's memory. Under `ddp`, each rank holds the
-  full model and optimizer state (about 48 GB for Llama 3.1 8B).
-* **Ray CPU seed memory sizing**: in addition to the per-rank model and
-  optimizer state under `ddp`, each Ray pod also holds the Ray object store
+  model is staged in the pod's memory-backed `/dev/shm` (for both Lightning
+  and Ray), so count the model size in the pod's memory. Under `ddp`, each
+  rank holds the full model and optimizer state (about 48 GB for Llama 3.1
+  8B).
+* **Ray CPU seed memory sizing**: in addition to the staged model in
+  `/dev/shm` (when the host cache is off) and the per-rank model and optimizer
+  state under `ddp`, each Ray pod also holds the Ray object store
   (`workload.rayObjectStoreMemoryBytes`, default 50 GB). Choose
   `_SEED_RANKS_PER_NODE` (and `_SEED_NODES` to keep the world size equal) so
   each seed pod fits in the `_SEED_MACHINE_TYPE` nodes' memory.

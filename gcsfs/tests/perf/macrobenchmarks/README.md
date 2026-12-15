@@ -334,7 +334,9 @@ Cloud Build README).
     the seed checkpoint a CPU run writes restores into the GPU run. For CPU
     seeds under `ddp`, each rank holds the full model and optimizer state
     (about 48 GB for Llama 3.1 8B) and each pod also holds the Ray object store
-    (`workload.rayObjectStoreMemoryBytes`, default 50 GB), so size
+    (`workload.rayObjectStoreMemoryBytes`, default 50 GB); when the host cache
+    is off (`workload.hostCachePath=""`), the model is staged in the pod's
+    memory-backed `/dev/shm`, so its size also counts toward pod memory. Size
     `_SEED_RANKS_PER_NODE` (or `workload.ranksPerNode`) to fit the CPU nodes'
     memory.
 - **TorchTitan (`torchtitan`)**: supports both GPU (`accelerator=gpu`, default)

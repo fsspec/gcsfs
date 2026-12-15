@@ -289,7 +289,7 @@ model_name=$(basename "${MODEL_ID%/}")
 # reuses what the seed release already pulled. This download is deliberately
 # outside the measurement boundary (gcloud, not gcsfs) so caching it moves no
 # metric -- it only removes idle time from the run.
-model_root="${CACHE_ROOT:-/workload}/models"
+model_root="${CACHE_ROOT:-${MODEL_STAGING_ROOT:-/workload}}/models"
 LOCAL_MODEL_PATH="$model_root/$model_name"
 mkdir -p "$model_root"
 fetch_model_from_gcs() {

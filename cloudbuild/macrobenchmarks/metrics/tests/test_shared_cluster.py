@@ -526,6 +526,8 @@ def test_shared_args_render_ray_chart(env):
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 8
     assert env_map["ACCELERATOR"] == "gpu"
     assert env_map["USE_GPU"] == "true"
+    assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
+    assert "HOST_CACHE_PATH" not in env_map
 
 
 def test_seed_args_render_ray_chart_on_cpu(env):
@@ -569,6 +571,8 @@ def test_seed_args_render_ray_chart_on_cpu(env):
     assert env_map["USE_GPU"] == "false"
     assert env_map["ACCELERATOR"] == "cpu"
     assert env_map["SEED_TARGET_ACCELERATOR"] == "gpu"
+    assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
+    assert "HOST_CACHE_PATH" not in env_map
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
 
 

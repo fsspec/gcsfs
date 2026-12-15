@@ -249,3 +249,103 @@ def test_unknown_accelerator_fails(tmp_path):
     assert res.returncode == 1
     assert "unsupported ACCELERATOR" in res.stderr
     assert _read_pip_calls(pip_log) == []
+
+
+def _run_full_launcher_for_model_staging(
+    tmp_path: Path,
+    *,
+    extra_env: dict[str, str],
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    env, _, _ = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=False,
+        extra_env={
+            "ACCELERATOR": "cpu",
+            "USE_GPU": "false",
+            "JOB_COMPLETION_INDEX": "0",
+            "NNODES": "1",
+            "RANKS_PER_NODE": "1",
+            "PYTHON_MAIN": "x.py",
+            "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
+            **extra_env,
+        },
+    )
+    stub_dir = tmp_path / "bin"
+    train_env_log = tmp_path / "train_env.log"
+    _write_exe(stub_dir / "curl", "#!/bin/bash\nexit 0\n")
+    _write_exe(stub_dir / "ray", "#!/bin/bash\nexit 0\n")
+    _write_exe(
+        stub_dir / "gcloud",
+        """#!/bin/bash
+if [[ "$1" == "storage" && "$2" == "cp" && "$3" == "-r" ]]; then
+  src="$4"
+  dest="$5"
+  name=$(basename "${src%/}")
+  mkdir -p "${dest%/}/$name"
+  printf '{"model_type":"llama"}\\n' > "${dest%/}/$name/config.json"
+  exit 0
+fi
+exit 0
+""",
+    )
+    _write_exe(
+        stub_dir / "python3",
+        f"""#!/bin/bash
+if [[ "${{1:-}}" == "-c" ]]; then
+  printf 'LOCAL_MODEL_PATH=%s\\n' "${{LOCAL_MODEL_PATH:-}}" > "{train_env_log}"
+fi
+exit 0
+""",
+    )
+    res = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res, train_env_log
+
+
+def test_gcs_model_stages_under_model_staging_root_without_host_cache(tmp_path):
+    staging_root = tmp_path / "shm"
+    res, train_env_log = _run_full_launcher_for_model_staging(
+        tmp_path,
+        extra_env={"MODEL_STAGING_ROOT": str(staging_root)},
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    expected_model_dir = staging_root / "models" / "Llama-3.1-8B"
+    assert (expected_model_dir / "config.json").exists()
+    assert (expected_model_dir / ".complete").exists()
+    train_env = train_env_log.read_text(encoding="utf-8")
+    assert f"LOCAL_MODEL_PATH={expected_model_dir}\n" in train_env
+
+
+def test_gcs_model_prefers_host_cache_over_model_staging_root(tmp_path):
+    host_cache = tmp_path / "host-cache"
+    staging_root = tmp_path / "shm"
+    res, train_env_log = _run_full_launcher_for_model_staging(
+        tmp_path,
+        extra_env={
+            "HOST_CACHE_PATH": str(host_cache),
+            "MODEL_STAGING_ROOT": str(staging_root),
+        },
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    expected_model_dir = host_cache / "models" / "Llama-3.1-8B"
+    assert (expected_model_dir / "config.json").exists()
+    assert (expected_model_dir / ".complete").exists()
+    assert not staging_root.exists()
+    train_env = train_env_log.read_text(encoding="utf-8")
+    assert f"LOCAL_MODEL_PATH={expected_model_dir}\n" in train_env
+
+
+def test_model_root_falls_back_to_workload_when_unset():
+    code = [
+        line.strip()
+        for line in LAUNCHER.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    assert 'model_root="${CACHE_ROOT:-${MODEL_STAGING_ROOT:-/workload}}/models"' in code
