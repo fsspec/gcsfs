@@ -283,6 +283,11 @@ these existing substitutions explicitly for a GPU run:
 
 `_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set.
 
+**Image and NCCL compatibility**: the workload image's `torch` must be
+compatible with the NCCL the cluster provides to GPU pods (a cluster-provided
+NCCL can take precedence over the image's); pick `_IMAGE` accordingly. A
+mismatch fails at `import torch` with an undefined NCCL symbol.
+
 ### Queueing, timeouts, and eviction
 
 * **Pipeline timeout**: `macrobenchmarks-cloudbuild.yaml` has a 24-hour
@@ -319,6 +324,11 @@ checkpoint that the GPU run can restore.
   sets `workload.seedTargetAccelerator=gpu` so the launcher preserves the
   image's CUDA `torch` stack and writes a checkpoint format the GPU run can
   restore.
+* **Seed sizing**: the seed CPU nodes need enough ephemeral storage for the
+  workload image. With the host cache disabled in shared-cluster mode, the
+  model is staged in the pod's memory-backed `/dev/shm`, so count the model
+  size in the pod's memory (in addition to about 48 GB per DDP rank for
+  Llama 3.1 8B).
 
 ### Prerequisites (shared-cluster mode)
 
