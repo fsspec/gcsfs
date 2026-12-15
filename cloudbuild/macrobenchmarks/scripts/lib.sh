@@ -281,6 +281,20 @@ EOF
   fi
 }
 
+# Authenticate kubectl to the target GKE cluster. In shared-cluster mode,
+# target CLUSTER_PROJECT / CLUSTER_LOCATION, scope the context to K8S_NAMESPACE,
+# and store Helm releases in ConfigMaps (no cluster-wide Secrets access needed).
+connect_cluster() {
+  export KUBECONFIG="${WORKSPACE_DIR}/kubeconfig"
+  if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+    gcloud container clusters get-credentials "${CLUSTER_NAME}" --location="${CLUSTER_LOCATION}" --project="${CLUSTER_PROJECT}"
+    kubectl config set-context --current --namespace="${K8S_NAMESPACE}"
+    export HELM_DRIVER=configmap
+  else
+    gcloud container clusters get-credentials "${CLUSTER_NAME}" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}"
+  fi
+}
+
 shared_workload_helm_args() {
   SHARED_HELM_ARGS=(
     --set gcsfs.datasetPath="${RUN_DATASET_PATH:-${_DATASET_PATH}}"
@@ -300,36 +314,137 @@ shared_workload_helm_args() {
     --set workload.dataloaderPrefetchFactor="${_DATALOADER_PREFETCH_FACTOR}"
     --set workload.dataloaderWorkers="${_DATALOADER_WORKERS}"
     --set workload.torchDistributedTimeoutSeconds="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}}"
-    --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"
     --set serviceAccount=default
   )
+  if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+    # Replace values_base.yaml's nodeSelector map via --set-json (Helm leaves
+    # null values intact when overriding -f files without a chart values.yaml).
+    SHARED_HELM_ARGS+=(
+      --set accelerator="${_ACCELERATOR:-}"
+      --set-json 'nodeSelector={}'
+      --set "nodeSelector.node\.kubernetes\.io/instance-type=${_MACHINE_TYPE}"
+      --set "nodeSelector.topology\.kubernetes\.io/zone=${_ZONE}"
+      --set-string kueueQueue="${_KUEUE_QUEUE:-}"
+      --set-string declaredDurationMinutes="${DECLARED_DURATION_MINUTES:-}"
+      --set-string gpu.rdmaClaimTemplate="${_GPU_RDMA_CLAIM_TEMPLATE:-}"
+      --set-string workload.hostCachePath=""
+      --set-string "jobsetLabels.gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}"
+    )
+  else
+    SHARED_HELM_ARGS+=(
+      --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"
+    )
+  fi
 }
 
-# Poll a JobSet until it reports Completed (return 0) or Failed/timeout (record
-# the failure in the ledger, dump diagnostics, return 1). Shared by the
+# Build SHARED_HELM_ARGS for the seed-checkpoint JobSet. In shared-cluster mode,
+# seeds run on a CPU node pool (no GPUs or RDMA) and tag the target accelerator
+# so checkpoint format matches the measured run.
+seed_workload_helm_args() {
+  shared_workload_helm_args
+  if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+    SHARED_HELM_ARGS+=(
+      --set accelerator=cpu
+      --set workload.nodes="${_SEED_NODES}"
+      --set workload.ranksPerNode="${_SEED_RANKS_PER_NODE}"
+      --set "nodeSelector.node\.kubernetes\.io/instance-type=${_SEED_MACHINE_TYPE}"
+      --set-string gpu.rdmaClaimTemplate=""
+    )
+    if [[ -n "${_ACCELERATOR:-}" && "${_ACCELERATOR}" != "cpu" ]]; then
+      SHARED_HELM_ARGS+=(
+        --set-string workload.seedTargetAccelerator="${_ACCELERATOR}"
+      )
+    fi
+  fi
+}
+
+_fail_wait_jobset() {
+  local jobset="$1" step="$2" msg="$3" uninstall="${4:-false}"
+  echo "$msg"
+  kubectl describe jobset "$jobset" || true
+  kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
+  if [[ "$uninstall" == "true" ]]; then
+    helm uninstall "$jobset" || true
+  fi
+  record_failure "$step"
+  return 1
+}
+
+# Poll a JobSet until it reports Completed (return 0) or Failed/evicted/timeout
+# (record the failure in the ledger, dump diagnostics, return 1). Shared by the
 # seed-checkpoint and run-workload steps so the polling loop lives in one place.
-# Usage: wait_for_jobset <jobset-name> <step-id>
+# When BUILD_DEADLINE_EPOCH is set, runs a two-phase wait: phase 1 waits for
+# Kueue admission (.spec.suspend != true) up to BUILD_DEADLINE_EPOCH - reserve -
+# run_timeout; phase 2 runs up to min(run_timeout, BUILD_DEADLINE_EPOCH -
+# reserve) and detects post-admission eviction, uninstalling on failure.
+# Usage: wait_for_jobset <jobset-name> <step-id> [<reserve-seconds>]
 wait_for_jobset() {
-  local jobset="$1" step="$2" complete failed i
+  local jobset="$1" step="$2" reserve_seconds="${3:-0}" complete failed i
   local timeout_seconds="${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}}"
-  local max_iterations=$(( (timeout_seconds + 29) / 30 ))
-  echo "Waiting for JobSet $jobset to complete (timeout: ${timeout_seconds}s, up to ${max_iterations} checks)..."
-  for ((i = 1; i <= max_iterations; i++)); do
-    complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
-    failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
-    if [ "$complete" = "True" ]; then echo "JobSet $jobset completed."; return 0; fi
-    if [ "$failed" = "True" ]; then
-      echo "JobSet $jobset failed."
-      kubectl describe jobset "$jobset" || true
-      kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
-      record_failure "$step"
+  if [[ -z "${BUILD_DEADLINE_EPOCH:-}" ]]; then
+    local max_iterations=$(( (timeout_seconds + 29) / 30 ))
+    echo "Waiting for JobSet $jobset to complete (timeout: ${timeout_seconds}s, up to ${max_iterations} checks)..."
+    for ((i = 1; i <= max_iterations; i++)); do
+      complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
+      failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
+      if [ "$complete" = "True" ]; then echo "JobSet $jobset completed."; return 0; fi
+      if [ "$failed" = "True" ]; then
+        _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." false
+        return 1
+      fi
+      sleep 30
+    done
+    _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${timeout_seconds}s." false
+    return 1
+  fi
+
+  local hard_deadline=$(( BUILD_DEADLINE_EPOCH - reserve_seconds ))
+  local queue_deadline=$(( hard_deadline - timeout_seconds ))
+  local now suspend restarts
+  while true; do
+    suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null || echo "")
+    if [[ "$suspend" != "true" ]]; then
+      break
+    fi
+    now=$(date +%s)
+    if (( now >= queue_deadline )); then
+      _fail_wait_jobset "$jobset" "$step" "Timed out waiting in the queue for JobSet $jobset" true
       return 1
     fi
     sleep 30
   done
-  echo "Timed out waiting for JobSet $jobset to complete after ${timeout_seconds}s."
-  kubectl describe jobset "$jobset" || true
-  kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
-  record_failure "$step"
+
+  local start_epoch run_deadline effective_timeout
+  start_epoch=$(date +%s)
+  run_deadline=$(( start_epoch + timeout_seconds ))
+  if (( hard_deadline < run_deadline )); then
+    run_deadline=$hard_deadline
+  fi
+  effective_timeout=$(( run_deadline - start_epoch ))
+  if (( effective_timeout < 0 )); then
+    effective_timeout=0
+  fi
+  echo "Waiting for JobSet $jobset to complete (timeout: ${effective_timeout}s)..."
+  while true; do
+    complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
+    failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
+    if [ "$complete" = "True" ]; then echo "JobSet $jobset completed."; return 0; fi
+    if [ "$failed" = "True" ]; then
+      _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." true
+      return 1
+    fi
+    suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null || echo "")
+    restarts=$(kubectl get jobset "$jobset" -o jsonpath='{.status.restarts}' 2>/dev/null || echo "")
+    if [[ "$suspend" == "true" ]] || [[ "$restarts" =~ ^[0-9]+$ && "$restarts" -gt 0 ]]; then
+      _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was evicted after admission" true
+      return 1
+    fi
+    now=$(date +%s)
+    if (( now >= run_deadline )); then
+      break
+    fi
+    sleep 30
+  done
+  _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${effective_timeout}s." true
   return 1
 }
