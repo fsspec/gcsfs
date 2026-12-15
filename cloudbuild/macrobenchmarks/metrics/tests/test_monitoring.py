@@ -614,6 +614,26 @@ def test_node_capacity_scoped_to_node_names():
         assert 'resource.labels.node_name = one_of("n1","n2")' in req["filter"]
 
 
+def test_node_capacity_materializes_node_names_iterator():
+    client = _FakeClient(
+        {
+            "kubernetes.io/node/cpu/allocatable_cores": [_bucket_series([96.0])],
+            "kubernetes.io/node/memory/allocatable_bytes": [_bucket_series([300.0])],
+        }
+    )
+    monitoring.collect_node_capacity(
+        client,
+        project="mp",
+        cluster="c1",
+        start_epoch=0,
+        end_epoch=600,
+        node_names=(n for n in ("n1", "n2")),
+    )
+    assert len(client.requests) == len(monitoring.NODE_SERIES)
+    for req in client.requests:
+        assert 'resource.labels.node_name = one_of("n1","n2")' in req["filter"]
+
+
 def test_main_passes_metrics_project_and_node_names_and_keeps_storage_project(
     monkeypatch, tmp_path
 ):

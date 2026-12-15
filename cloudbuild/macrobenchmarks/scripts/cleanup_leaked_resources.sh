@@ -28,18 +28,19 @@ if [[ -n "${_CLUSTER:-}" || "${SHARED_CLUSTER:-false}" == "true" ]]; then
   done <<< "$BUCKETS"
 
   install_helm || true
-  connect_cluster
-  JOBSETS=$(kubectl get jobsets -l "gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}" \
-    -o jsonpath='{range .items[*]}{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.creationTimestamp}{"\n"}{end}' || true)
-  while read -r release creation_time; do
-    if [ -z "$release" ] || [ -z "$creation_time" ]; then continue; fi
-    CREATED=$(date -d "$creation_time" +%s 2>/dev/null) || continue
-    AGE=$((CURRENT_TIME - CREATED))
-    if [ "$AGE" -gt "$THRESHOLD" ]; then
-      echo "Uninstalling leaked Helm release $release (age: ${AGE}s)"
-      helm uninstall "$release" || true
-    fi
-  done <<< "$JOBSETS"
+  if connect_cluster; then
+    JOBSETS=$(kubectl get jobsets -l "gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}" \
+      -o jsonpath='{range .items[*]}{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.creationTimestamp}{"\n"}{end}' || true)
+    while read -r release creation_time; do
+      if [ -z "$release" ] || [ -z "$creation_time" ]; then continue; fi
+      CREATED=$(date -d "$creation_time" +%s 2>/dev/null) || continue
+      AGE=$((CURRENT_TIME - CREATED))
+      if [ "$AGE" -gt "$THRESHOLD" ]; then
+        echo "Uninstalling leaked Helm release $release (age: ${AGE}s)"
+        helm uninstall "$release" || true
+      fi
+    done <<< "$JOBSETS"
+  fi
   exit 0
 fi
 

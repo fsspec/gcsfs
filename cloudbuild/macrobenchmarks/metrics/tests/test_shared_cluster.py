@@ -34,6 +34,7 @@ PLUMBING = (
     "FAILED_FILE",
     "BUILD_VARS_FILE",
     "WORKSPACE_DIR",
+    "TMPDIR",
 )
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -92,6 +93,11 @@ case "$*" in
     if [[ -n "${STUB_JOBSETS:-}" ]]; then
       printf '%s\n' "$STUB_JOBSETS"
     fi ;;
+  "config set-context "*)
+    if [[ -n "${STUB_SET_CONTEXT_FAIL:-}" ]]; then
+      echo "error: set-context failed" >&2
+      exit 1
+    fi ;;
 esac
 exit 0
 """
@@ -134,6 +140,9 @@ def env(tmp_path):
         stub.write_text(body)
         stub.chmod(0o755)
 
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+
     date_file = tmp_path / "epoch.txt"
     date_file.write_text("10000\n")
 
@@ -158,6 +167,7 @@ def env(tmp_path):
         "FAILED_FILE": str(tmp_path / "FAILED"),
         "BUILD_VARS_FILE": str(build_vars),
         "WORKSPACE_DIR": str(tmp_path),
+        "TMPDIR": str(tmp_dir),
         "PROJECT_ID": "test-project",
         "_INFRA_PREFIX": "pfx",
         "_ZONE": "us-central1-a",
@@ -239,19 +249,29 @@ def _collect_helm_args(fn_name, env, **overrides):
 
 def test_connect_cluster_cpu_is_unchanged(env):
     proc, calls = _run_lib(
-        'connect_cluster\necho "DRIVER=${HELM_DRIVER:-}"\necho "KC=${KUBECONFIG:-}"',
+        'connect_cluster\necho "DRIVER=${HELM_DRIVER:-}"\necho "KC1=${KUBECONFIG:-}"\n'
+        'connect_cluster\necho "KC2=${KUBECONFIG:-}"',
         env,
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    expected_kc = f"{env['WORKSPACE_DIR']}/kubeconfig"
+    kc1 = re.search(r"^KC1=(.+)$", proc.stdout, re.M).group(1)
+    kc2 = re.search(r"^KC2=(.+)$", proc.stdout, re.M).group(1)
+    assert kc1 != kc2
+    for kc in (kc1, kc2):
+        kc_path = Path(kc)
+        assert kc_path.parent == Path(env["TMPDIR"])
+        assert kc_path.name.startswith("kubeconfig.")
+        assert kc_path.exists()
     assert calls == [
         "gcloud container clusters get-credentials test-cluster "
         "--zone=us-central1-a --project=test-project",
-        f"KUBECONFIG={expected_kc}",
+        f"KUBECONFIG={kc1}",
+        "gcloud container clusters get-credentials test-cluster "
+        "--zone=us-central1-a --project=test-project",
+        f"KUBECONFIG={kc2}",
     ]
     assert "DRIVER=\n" in proc.stdout
-    assert f"KC={expected_kc}\n" in proc.stdout
 
 
 def test_connect_cluster_shared_uses_cluster_project_namespace_and_configmap_driver(
@@ -270,15 +290,39 @@ def test_connect_cluster_shared_uses_cluster_project_namespace_and_configmap_dri
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    expected_kc = f"{env['WORKSPACE_DIR']}/kubeconfig"
+    kc = re.search(r"^KC=(.+)$", proc.stdout, re.M).group(1)
+    kc_path = Path(kc)
+    assert kc_path.parent == Path(env["TMPDIR"])
+    assert kc_path.name.startswith("kubeconfig.")
+    assert kc_path.exists()
     assert calls == [
         "gcloud container clusters get-credentials c1 "
         "--location=us-central1 --project=cp",
-        f"KUBECONFIG={expected_kc}",
+        f"KUBECONFIG={kc}",
         "kubectl config set-context --current --namespace=ns1",
     ]
     assert "DRIVER=configmap\n" in proc.stdout
-    assert f"KC={expected_kc}\n" in proc.stdout
+
+
+def test_connect_cluster_returns_nonzero_and_skips_helm_driver_on_set_context_failure(
+    env,
+):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cp\n"
+        "export CLUSTER_LOCATION=us-central1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+    )
+    proc, _ = _run_lib(
+        'set +e\nconnect_cluster\nrc=$?\necho "RC=$rc"\necho "DRIVER=${HELM_DRIVER:-}"\nexit 0',
+        env,
+        STUB_SET_CONTEXT_FAIL="1",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "RC=1\n" in proc.stdout
+    assert "DRIVER=\n" in proc.stdout
 
 
 # --- shared_workload_helm_args & seed_workload_helm_args ------------------
@@ -383,7 +427,9 @@ def test_wait_for_jobset_cpu_mode_unchanged(env):
 
 def test_wait_for_jobset_cpu_deadline_caps_run_at_build_budget(env):
     # BUILD_DEADLINE_EPOCH is 1h (3600s) from t0=10000; run_timeout is 4h
-    # (14400s); reserve is 300s -> effective budget is 3300s (~110 polls).
+    # (14400s); reserve_seconds=300 is ignored in CPU mode -> stops at
+    # BUILD_DEADLINE_EPOCH (3600s / 30s = 120 polls), with no queue phase,
+    # no eviction check, and no helm uninstall.
     Path(env["BUILD_VARS_FILE"]).write_text("export BUILD_DEADLINE_EPOCH=13600\n")
     proc, calls = _run_lib(
         "wait_for_jobset j run-workload 300",
@@ -393,10 +439,15 @@ def test_wait_for_jobset_cpu_deadline_caps_run_at_build_budget(env):
 
     assert proc.returncode == 1
     assert _failures(env) == ["run-workload"]
-    assert "helm uninstall j" in calls
+    assert "Timed out waiting for JobSet j" in proc.stdout
+    assert "helm uninstall j" not in calls
+    assert not any("{.spec.suspend}" in c for c in calls)
+    assert not any("{.status.restarts}" in c for c in calls)
+    assert "kubectl describe jobset j" in calls
+    assert "kubectl get pods -l jobset.sigs.k8s.io/jobset-name=j -o wide" in calls
     sleeps = [c for c in calls if c == "sleep 30"]
-    # 3300s / 30s = 110 ticks; allow +-2 polls around the 1h-minus-reserve cap.
-    assert 108 <= len(sleeps) <= 112, f"expected ~110 polls, got {len(sleeps)}"
+    # 3600s / 30s = 120 ticks; allow +-1 poll around BUILD_DEADLINE_EPOCH.
+    assert 119 <= len(sleeps) <= 121, f"expected ~120 polls, got {len(sleeps)}"
 
 
 def test_wait_for_jobset_queue_deadline_uninstalls(env):
@@ -896,3 +947,122 @@ def test_run_workload_records_measured_node_names(env):
         "kubectl get pods -l jobset.sigs.k8s.io/jobset-name=buildid-test" in c
         for c in calls
     )
+
+
+def test_cpu_mode_init_seed_run_workload_with_default_4h_timeout_after_50min(init_env):
+    # Regression test for C1: default CPU run (_WORKLOAD_TIMEOUT_SECONDS=14400)
+    # 50 minutes after init-variables must still poll both seed-checkpoint and
+    # run-workload (not fail as a queue timeout), return 0 when the JobSets
+    # complete, and never issue helm uninstall on a CPU-mode wait failure.
+    proc, _ = _run_step(
+        "init-variables",
+        init_env,
+        _WORKLOAD_TIMEOUT_SECONDS="14400",
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # Put "now" 50 minutes (3000s) after init-variables (t0=10000 -> now=13000).
+    Path(init_env["STUB_DATE_FILE"]).write_text("13000\n")
+    seed_ckpt = (
+        "gs://pfx-macrobench-checkpoint-1234abcd/seed/buildid-1234abcd-s/step-1.ckpt"
+    )
+    Path(init_env["STUB_SEQ"]).write_text("completed:\ncompleted:True\n")
+    proc, seed_calls = _run_step(
+        "seed-checkpoint",
+        init_env,
+        _WORKLOAD_TIMEOUT_SECONDS="14400",
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+        STUB_LS=seed_ckpt,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Timed out waiting in the queue" not in proc.stdout
+    assert not any("{.spec.suspend}" in c for c in seed_calls)
+    assert any(c == "sleep 30" for c in seed_calls)
+
+    Path(init_env["STUB_SEQ"]).write_text("completed:\ncompleted:True\n")
+    proc, run_calls = _run_step(
+        "run-workload",
+        init_env,
+        _WORKLOAD_TIMEOUT_SECONDS="14400",
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Timed out waiting in the queue" not in proc.stdout
+    assert not any("{.spec.suspend}" in c for c in run_calls)
+    assert any(c == "sleep 30" for c in run_calls)
+    assert _failures(init_env) == []
+
+    # A CPU-mode wait failure in run-workload must not issue helm uninstall
+    # (preserving _SKIP_CLEANUP=true debugging).
+    Path(init_env["STUB_SEQ"]).write_text("failed:True\n")
+    proc, fail_calls = _run_step(
+        "run-workload",
+        init_env,
+        _WORKLOAD_TIMEOUT_SECONDS="14400",
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+    )
+    assert proc.returncode == 1
+    assert _failures(init_env) == ["run-workload"]
+    assert _calls(fail_calls, "helm uninstall") == []
+
+
+def test_cleanup_leaked_resources_skips_kubectl_and_helm_when_connect_cluster_fails(
+    env,
+):
+    Path(env["PATH"].split(":", 1)[0]).joinpath("date").unlink()
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+    )
+    proc, calls = _run_step(
+        "cleanup-leaked-resources",
+        env,
+        _CLUSTER="cluster-proj/us-east1/c1",
+        STUB_JOBSETS=f"buildid-old1 {old}",
+        STUB_SET_CONTEXT_FAIL="1",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "kubectl config set-context")
+    assert _calls(calls, "kubectl get") == []
+    assert _calls(calls, "helm uninstall") == []
+
+
+def test_cleanup_helm_skips_uninstall_when_connect_cluster_fails(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SEED_RELEASE=buildid-test-s\n"
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+    )
+    proc, calls = _run_step(
+        "cleanup-helm",
+        env,
+        _SKIP_CLEANUP="false",
+        STUB_SET_CONTEXT_FAIL="1",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "kubectl config set-context")
+    assert _calls(calls, "kubectl get") == []
+    assert _calls(calls, "helm uninstall") == []
+
+
+def test_cleanup_leaked_resources_step_has_no_unused_namespace_env():
+    pipeline = _load_pipeline()
+    step = next(s for s in pipeline["steps"] if s["id"] == "cleanup-leaked-resources")
+    env_keys = {entry.split("=", 1)[0] for entry in step.get("env", [])}
+    assert "_NAMESPACE" not in env_keys

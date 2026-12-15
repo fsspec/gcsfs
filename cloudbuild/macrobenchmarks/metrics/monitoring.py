@@ -244,6 +244,7 @@ def collect_node_capacity(
     Max over the cluster's nodes, so the (larger) benchmark pool wins over
     any small system node pool.
     """
+    node_names = list(node_names) if node_names is not None else None
     rows = []
     for series in NODE_SERIES:
         try:

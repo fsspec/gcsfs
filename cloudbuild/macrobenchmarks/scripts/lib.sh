@@ -285,13 +285,15 @@ EOF
 # target CLUSTER_PROJECT / CLUSTER_LOCATION, scope the context to K8S_NAMESPACE,
 # and store Helm releases in ConfigMaps (no cluster-wide Secrets access needed).
 connect_cluster() {
-  export KUBECONFIG="${WORKSPACE_DIR}/kubeconfig"
+  local kubeconfig
+  kubeconfig=$(mktemp "${TMPDIR:-/tmp}/kubeconfig.XXXXXX") || return 1
+  export KUBECONFIG="${kubeconfig}"
   if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
-    gcloud container clusters get-credentials "${CLUSTER_NAME}" --location="${CLUSTER_LOCATION}" --project="${CLUSTER_PROJECT}"
-    kubectl config set-context --current --namespace="${K8S_NAMESPACE}"
+    gcloud container clusters get-credentials "${CLUSTER_NAME}" --location="${CLUSTER_LOCATION}" --project="${CLUSTER_PROJECT}" || return 1
+    kubectl config set-context --current --namespace="${K8S_NAMESPACE}" || return 1
     export HELM_DRIVER=configmap
   else
-    gcloud container clusters get-credentials "${CLUSTER_NAME}" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}"
+    gcloud container clusters get-credentials "${CLUSTER_NAME}" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}" || return 1
   fi
 }
 
@@ -373,15 +375,19 @@ _fail_wait_jobset() {
 # Poll a JobSet until it reports Completed (return 0) or Failed/evicted/timeout
 # (record the failure in the ledger, dump diagnostics, return 1). Shared by the
 # seed-checkpoint and run-workload steps so the polling loop lives in one place.
-# When BUILD_DEADLINE_EPOCH is set, runs a two-phase wait: phase 1 waits for
-# Kueue admission (.spec.suspend != true) up to BUILD_DEADLINE_EPOCH - reserve -
-# run_timeout; phase 2 runs up to min(run_timeout, BUILD_DEADLINE_EPOCH -
-# reserve) and detects post-admission eviction, uninstalling on failure.
+# In CPU mode (SHARED_CLUSTER != true), runs the single-phase poll loop (no
+# queue phase, no eviction check, no helm uninstall, ignoring reserve_seconds),
+# also stopping once date +%s reaches BUILD_DEADLINE_EPOCH when set.
+# In shared-cluster mode with BUILD_DEADLINE_EPOCH set, runs a two-phase wait:
+# phase 1 waits for Kueue admission (.spec.suspend != true) up to
+# BUILD_DEADLINE_EPOCH - reserve - run_timeout; phase 2 runs up to
+# min(run_timeout, BUILD_DEADLINE_EPOCH - reserve) and detects post-admission
+# eviction, uninstalling on failure.
 # Usage: wait_for_jobset <jobset-name> <step-id> [<reserve-seconds>]
 wait_for_jobset() {
-  local jobset="$1" step="$2" reserve_seconds="${3:-0}" complete failed i
+  local jobset="$1" step="$2" reserve_seconds="${3:-0}" complete failed i now
   local timeout_seconds="${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}}"
-  if [[ -z "${BUILD_DEADLINE_EPOCH:-}" ]]; then
+  if [[ "${SHARED_CLUSTER:-false}" != "true" || -z "${BUILD_DEADLINE_EPOCH:-}" ]]; then
     local max_iterations=$(( (timeout_seconds + 29) / 30 ))
     echo "Waiting for JobSet $jobset to complete (timeout: ${timeout_seconds}s, up to ${max_iterations} checks)..."
     for ((i = 1; i <= max_iterations; i++)); do
@@ -392,6 +398,12 @@ wait_for_jobset() {
         _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." false
         return 1
       fi
+      if [[ -n "${BUILD_DEADLINE_EPOCH:-}" ]]; then
+        now=$(date +%s)
+        if (( now >= BUILD_DEADLINE_EPOCH )); then
+          break
+        fi
+      fi
       sleep 30
     done
     _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${timeout_seconds}s." false
@@ -400,7 +412,7 @@ wait_for_jobset() {
 
   local hard_deadline=$(( BUILD_DEADLINE_EPOCH - reserve_seconds ))
   local queue_deadline=$(( hard_deadline - timeout_seconds ))
-  local now suspend restarts
+  local suspend restarts
   while true; do
     if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null); then
       if [[ "$suspend" != "true" ]]; then

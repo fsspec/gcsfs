@@ -149,7 +149,6 @@ steps:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_INFRA_PREFIX=${_INFRA_PREFIX}"
       - "_CLUSTER=${_CLUSTER}"
-      - "_NAMESPACE=${_NAMESPACE}"
       - "_ZONE=${_ZONE}"
     args: ["cloudbuild/macrobenchmarks/scripts/cleanup_leaked_resources.sh"]
     waitFor: ["init-variables"]

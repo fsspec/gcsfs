@@ -181,7 +181,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `_NAMESPACE` | `default` | Kubernetes namespace on the shared cluster (DNS label). |
 | `_KUEUE_QUEUE` | `""` | Kueue `LocalQueue` name for shared-cluster scheduling (empty disables Kueue). |
 | `_GPU_RDMA_CLAIM_TEMPLATE` | `""` | DRA `ResourceClaimTemplate` name for GPU RDMA NICs (empty disables DRA). |
-| `_SEED_MACHINE_TYPE` | `""` | Shared-cluster mode with seeding enabled: GCE instance type of the CPU node pool that runs `seed-checkpoint` (e.g. `n2d-standard-64`). |
+| `_SEED_MACHINE_TYPE` | `""` | Shared-cluster mode with seeding enabled: GCE instance type of the CPU node pool in `_ZONE` that runs `seed-checkpoint` (e.g. `n2d-standard-64`). |
 | `_SEED_NODES` | `""` | Shared-cluster mode with seeding enabled: node count for `seed-checkpoint`. |
 | `_SEED_RANKS_PER_NODE` | `""` | Shared-cluster mode with seeding enabled: ranks per node for `seed-checkpoint`. `_SEED_NODES × _SEED_RANKS_PER_NODE` must equal `_NODES × _RANKS_PER_NODE`. |
 
@@ -287,8 +287,9 @@ these existing substitutions explicitly for a GPU run:
 
 * **Pipeline timeout**: `macrobenchmarks-cloudbuild.yaml` has a 24-hour
   (`86400s`) timeout for all runs. Ephemeral CPU runs still enforce a 6-hour
-  self-limit (`BUILD_DEADLINE_EPOCH` minus a 30-minute margin for scrape and
-  cleanup).
+  self-limit: CPU JobSet waits stop 5 h 30 min after `init-variables`
+  (`BUILD_DEADLINE_EPOCH`), leaving 30 minutes for scrape and cleanup inside the
+  6-hour budget.
 * **Two-phase wait**: in shared-cluster mode, a JobSet may wait in the Kueue
   queue for many hours before admission. The run timeout
   (`_WORKLOAD_TIMEOUT_SECONDS`) starts only after the JobSet is admitted
@@ -307,7 +308,9 @@ consuming accelerator capacity, because it only needs to write a 1-step
 checkpoint that the GPU run can restore.
 
 * Set `_SEED_MACHINE_TYPE` (e.g. `n2d-standard-64`), `_SEED_NODES`, and
-  `_SEED_RANKS_PER_NODE`.
+  `_SEED_RANKS_PER_NODE`. The seed CPU node pool (`_SEED_MACHINE_TYPE`) must
+  have nodes in `_ZONE` (the chart keeps the `topology.kubernetes.io/zone`
+  selector).
 * The seed runs with the same `_IMAGE` and the same world size
   (`_SEED_NODES × _SEED_RANKS_PER_NODE` must equal
   `_NODES × _RANKS_PER_NODE`). For `model_parallel_*` strategies,
