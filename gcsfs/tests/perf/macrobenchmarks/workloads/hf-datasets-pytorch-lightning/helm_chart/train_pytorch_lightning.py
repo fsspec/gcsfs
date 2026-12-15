@@ -351,6 +351,43 @@ def collate_fn(examples):
     return tokens
 
 
+def dataset_shard_coords(
+    *,
+    use_gpu: bool,
+    training_strategy: str,
+    rank: int,
+    world_size: int,
+    tensor_parallel_size: int,
+    data_parallel_size: int,
+) -> tuple[int, int]:
+    """Return ``(shard_rank, shard_world_size)`` for dataset sharding.
+
+    On GPU under ``model_parallel_*`` with ``tensor_parallel_size > 1``, every
+    rank in a tensor-parallel group holds a slice of the same model replica and
+    must consume identical batches (otherwise variable sequence lengths deadlock
+    TP collectives). Lightning's ``ModelParallelStrategy`` builds a row-major
+    ``(data_parallel, tensor_parallel)`` mesh, so TP partners share DP shard
+    ``rank // tensor_parallel_size`` out of ``data_parallel_size``.
+
+    On CPU (including CPU seed runs targeting GPU), the batch is discarded in
+    ``training_step`` so different shards per TP partner are harmless; keep
+    per-global-rank sharding so scheduled CPU benchmarks preserve their dataset
+    read pattern and metrics series.
+    """
+    if (
+        use_gpu
+        and training_strategy in MODEL_PARALLEL_STRATEGIES
+        and tensor_parallel_size > 1
+    ):
+        if tensor_parallel_size * data_parallel_size != world_size:
+            raise ValueError(
+                f"TP({tensor_parallel_size}) * DP({data_parallel_size}) must equal "
+                f"world_size({world_size})"
+            )
+        return rank // tensor_parallel_size, data_parallel_size
+    return rank, world_size
+
+
 def build_train_dataset(
     path,
     *,
@@ -965,13 +1002,22 @@ if __name__ == "__main__":
     logging.info("[INFO] Loading %s dataset", dataset_path)
     logging.info("[INFO] Using HF dataloader")
     load_start = time.perf_counter()
+    global_rank = int(os.environ.get("RANK", "0"))
+    ds_rank, ds_world_size = dataset_shard_coords(
+        use_gpu=use_gpu,
+        training_strategy=training_strategy,
+        rank=global_rank,
+        world_size=world_size,
+        tensor_parallel_size=tensor_parallel_size,
+        data_parallel_size=data_parallel_size,
+    )
     ds = build_train_dataset(
         dataset_path,
         shuffle_buffer_size=shuffle_buffer_size,
         shuffle_seed=SHUFFLE_SEED,
         max_buffer_input_shards=shuffle_max_buffer_input_shards,
-        rank=int(os.environ.get("RANK", "0")),
-        world_size=world_size,
+        rank=ds_rank,
+        world_size=ds_world_size,
     )
     logging.info(
         "Dataset Build : Rank : %s : Duration : %.6f seconds : Path: %s",
