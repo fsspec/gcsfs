@@ -402,9 +402,10 @@ wait_for_jobset() {
   local queue_deadline=$(( hard_deadline - timeout_seconds ))
   local now suspend restarts
   while true; do
-    suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null || echo "")
-    if [[ "$suspend" != "true" ]]; then
-      break
+    if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null); then
+      if [[ "$suspend" != "true" ]]; then
+        break
+      fi
     fi
     now=$(date +%s)
     if (( now >= queue_deadline )); then

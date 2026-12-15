@@ -42,6 +42,9 @@ pop_field() {
       val=$(sed -n "${lineno}p" "$STUB_SEQ")
       val="${val#"${field}:"}"
       sed -i "${lineno}d" "$STUB_SEQ"
+      if [[ "$val" == "__FAIL__" ]]; then
+        return 1
+      fi
       printf '%s\n' "$val"
       return 0
     fi
@@ -53,13 +56,13 @@ pop_field() {
 
 case "$*" in
   "get jobset "*"{.spec.suspend}"*)
-    pop_field suspend "${STUB_SUSPEND_DEFAULT:-}" ;;
+    pop_field suspend "${STUB_SUSPEND_DEFAULT:-}" || exit 1 ;;
   "get jobset "*Completed*)
-    pop_field completed "${STUB_COMPLETED_DEFAULT:-}" ;;
+    pop_field completed "${STUB_COMPLETED_DEFAULT:-}" || exit 1 ;;
   "get jobset "*Failed*)
-    pop_field failed "${STUB_FAILED_DEFAULT:-}" ;;
+    pop_field failed "${STUB_FAILED_DEFAULT:-}" || exit 1 ;;
   "get jobset "*"{.status.restarts}"*)
-    pop_field restarts "${STUB_RESTARTS_DEFAULT:-}" ;;
+    pop_field restarts "${STUB_RESTARTS_DEFAULT:-}" || exit 1 ;;
 esac
 exit 0
 """
@@ -442,3 +445,29 @@ def test_wait_for_jobset_fails_on_restarts_eviction(env):
     assert "JobSet j was evicted after admission" in proc.stdout
     assert _failures(env) == ["run-workload"]
     assert "helm uninstall j" in calls
+
+
+def test_wait_for_jobset_transient_kubectl_error_during_queue_wait(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
+    )
+    # Queued, then a transient kubectl failure, still queued, then admitted and
+    # completed (first Phase 2 poll is not yet Completed, so a false admission
+    # on the kubectl error would hit the eviction check on suspend:true).
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:true\nsuspend:__FAIL__\nsuspend:true\nsuspend:false\n"
+        "completed:\ncompleted:True\n"
+    )
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="600",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "evicted after admission" not in proc.stdout
+    assert "JobSet j completed." in proc.stdout
+    assert _failures(env) == []
+    assert "helm uninstall j" not in calls
+    # 3 sleeps in Phase 1 (true, __FAIL__, true) + 1 sleep in Phase 2 (not yet Completed).
+    assert len([c for c in calls if c == "sleep 30"]) == 4
