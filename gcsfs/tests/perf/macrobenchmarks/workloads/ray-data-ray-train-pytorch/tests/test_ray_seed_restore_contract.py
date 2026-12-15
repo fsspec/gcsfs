@@ -87,6 +87,24 @@ def test_cpu_seed_optimizer_state_restores_into_gpu_mode():
     gpu_optimizer = torch.optim.AdamW(gpu_model.parameters(), lr=1e-2)
     init_missing(gpu_optimizer)
 
+    for name, param in gpu_model.payload.named_parameters():
+        state = gpu_optimizer.state[param]
+        assert "exp_avg" in state, f"missing pre-restore exp_avg for payload.{name}"
+        assert (
+            "exp_avg_sq" in state
+        ), f"missing pre-restore exp_avg_sq for payload.{name}"
+        assert state["exp_avg"].shape == param.shape
+        assert state["exp_avg_sq"].shape == param.shape
+
+    for name, param in gpu_model.probe.named_parameters():
+        state = gpu_optimizer.state.get(param, {})
+        assert (
+            "exp_avg" not in state
+        ), f"unexpected pre-restore exp_avg for probe.{name}"
+        assert (
+            "exp_avg_sq" not in state
+        ), f"unexpected pre-restore exp_avg_sq for probe.{name}"
+
     # Load trainable (payload) states by name, matching DCP set_state_dict.
     for name, param in gpu_model.named_parameters():
         if param.requires_grad:
