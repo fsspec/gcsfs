@@ -81,6 +81,11 @@ substitutions:
   _GPU_RDMA_CLAIM_TEMPLATE: ""
   # GPUs per node on the shared GPU pool (enforces full-node multi-node runs).
   _GPUS_PER_NODE: "8"
+  # Shared-cluster TPU knobs (_ACCELERATOR=tpu, _WORKLOAD=ray-data-ray-train-pytorch).
+  _TPU_ACCELERATOR: ""
+  _TPU_TOPOLOGY: ""
+  _TPU_PRIORITY: ""
+  _TPU_CHIPS_PER_NODE: "4"
   # Shared-cluster seed-checkpoint topology (runs on a CPU node pool).
   _SEED_MACHINE_TYPE: ""
   _SEED_NODES: ""
@@ -138,6 +143,10 @@ steps:
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
       - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
+      - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"
+      - "_TPU_TOPOLOGY=${_TPU_TOPOLOGY}"
+      - "_TPU_PRIORITY=${_TPU_PRIORITY}"
+      - "_TPU_CHIPS_PER_NODE=${_TPU_CHIPS_PER_NODE}"
       - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
@@ -255,6 +264,10 @@ steps:
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
       - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
+      - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"
+      - "_TPU_TOPOLOGY=${_TPU_TOPOLOGY}"
+      - "_TPU_PRIORITY=${_TPU_PRIORITY}"
+      - "_TPU_CHIPS_PER_NODE=${_TPU_CHIPS_PER_NODE}"
       - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
@@ -322,6 +335,10 @@ steps:
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
       - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
+      - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"
+      - "_TPU_TOPOLOGY=${_TPU_TOPOLOGY}"
+      - "_TPU_PRIORITY=${_TPU_PRIORITY}"
+      - "_TPU_CHIPS_PER_NODE=${_TPU_CHIPS_PER_NODE}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
     waitFor: ["rcu-prepare-reads"]
 

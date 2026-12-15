@@ -8,8 +8,8 @@ source "$(dirname "$0")/lib.sh"
 source "${BUILD_VARS_FILE}"
 install_helm || true
 if connect_cluster; then
-  helm_uninstall_retry "$RUN_ID"
+  uninstall_release "$RUN_ID" || true
   # Best-effort: the seed release is normally uninstalled by the seed-checkpoint
   # step; clean up here in case that step failed mid-way.
-  helm_uninstall_retry "${SEED_RELEASE:-${RUN_ID}-s}"
+  uninstall_release "${SEED_RELEASE:-${RUN_ID}-s}" || true
 fi

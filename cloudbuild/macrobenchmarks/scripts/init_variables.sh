@@ -184,9 +184,12 @@ if [ -n "${_CLUSTER:-}" ]; then
   if [ -n "${_KUEUE_QUEUE:-}" ] && (( _NODES > 1 && _RANKS_PER_NODE < GPUS_PER_NODE_VAL )); then
     echo "ERROR: _KUEUE_QUEUE with _NODES > 1 requires full nodes (_RANKS_PER_NODE=${_RANKS_PER_NODE} is below _GPUS_PER_NODE=${GPUS_PER_NODE_VAL})."; exit 1
   fi
-  if [ "${ACCELERATOR}" != "gpu" ]; then
-    echo "ERROR: shared-cluster mode currently requires _ACCELERATOR=gpu (got '${ACCELERATOR}')."; exit 1
-  fi
+  case "${ACCELERATOR}" in
+    gpu|tpu) ;;
+    *)
+      echo "ERROR: shared-cluster mode requires _ACCELERATOR=gpu or tpu (got '${ACCELERATOR}')."; exit 1
+      ;;
+  esac
   case "${_WORKLOAD}" in
     hf-datasets-pytorch-lightning|ray-data-ray-train-pytorch) ;;
     *)
@@ -212,6 +215,45 @@ if [ -n "${_CLUSTER:-}" ]; then
   fi
   if [ -n "${_GPU_RDMA_CLAIM_TEMPLATE:-}" ] && ! [[ "${_GPU_RDMA_CLAIM_TEMPLATE}" =~ ${K8S_NAME_RE} ]]; then
     echo "ERROR: _GPU_RDMA_CLAIM_TEMPLATE must be a valid DNS label (got '${_GPU_RDMA_CLAIM_TEMPLATE}')."; exit 1
+  fi
+  if [ "${ACCELERATOR}" = "tpu" ]; then
+    if [ "${_WORKLOAD}" != "ray-data-ray-train-pytorch" ]; then
+      echo "ERROR: _ACCELERATOR=tpu requires _WORKLOAD=ray-data-ray-train-pytorch (got '${_WORKLOAD}')."; exit 1
+    fi
+    if [ -z "${_TPU_ACCELERATOR:-}" ]; then
+      echo "ERROR: _TPU_ACCELERATOR is required when _ACCELERATOR=tpu."; exit 1
+    fi
+    if ! [[ "${_TPU_TOPOLOGY:-}" =~ ^[1-9][0-9]*(x[1-9][0-9]*){1,2}$ ]]; then
+      echo "ERROR: _TPU_TOPOLOGY must match WxH or WxHxD positive integers when _ACCELERATOR=tpu (got '${_TPU_TOPOLOGY:-}')."; exit 1
+    fi
+    TPU_CHIPS_PER_NODE_VAL="${_TPU_CHIPS_PER_NODE:-4}"
+    if ! [[ "${TPU_CHIPS_PER_NODE_VAL}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: _TPU_CHIPS_PER_NODE must be a positive integer (got '${TPU_CHIPS_PER_NODE_VAL}')."; exit 1
+    fi
+    TPU_TOPO_CHIPS=1
+    IFS='x' read -ra TPU_TOPO_PARTS <<< "${_TPU_TOPOLOGY}"
+    for part in "${TPU_TOPO_PARTS[@]}"; do
+      TPU_TOPO_CHIPS=$(( TPU_TOPO_CHIPS * part ))
+    done
+    EXPECTED_TPU_CHIPS=$(( _NODES * TPU_CHIPS_PER_NODE_VAL ))
+    if [ "${TPU_TOPO_CHIPS}" -ne "${EXPECTED_TPU_CHIPS}" ]; then
+      echo "ERROR: _TPU_TOPOLOGY=${_TPU_TOPOLOGY} (${TPU_TOPO_CHIPS} chips) does not match _NODES * _TPU_CHIPS_PER_NODE (${_NODES} * ${TPU_CHIPS_PER_NODE_VAL} = ${EXPECTED_TPU_CHIPS})."; exit 1
+    fi
+    if [ "${_RANKS_PER_NODE}" -ne "${TPU_CHIPS_PER_NODE_VAL}" ] && [ "${_RANKS_PER_NODE}" -ne $(( TPU_CHIPS_PER_NODE_VAL * 2 )) ]; then
+      echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) must equal _TPU_CHIPS_PER_NODE (${TPU_CHIPS_PER_NODE_VAL}) or twice it ($(( TPU_CHIPS_PER_NODE_VAL * 2 ))) when _ACCELERATOR=tpu."; exit 1
+    fi
+    case "${_TRAINING_STRATEGY:-ddp}" in
+      ddp|fsdp_sharded) ;;
+      *)
+        echo "ERROR: _ACCELERATOR=tpu supports _TRAINING_STRATEGY ddp or fsdp_sharded (got '${_TRAINING_STRATEGY:-ddp}')."; exit 1
+        ;;
+    esac
+    if [ -n "${_GPU_RDMA_CLAIM_TEMPLATE:-}" ]; then
+      echo "ERROR: _GPU_RDMA_CLAIM_TEMPLATE must be empty when _ACCELERATOR=tpu (got '${_GPU_RDMA_CLAIM_TEMPLATE}')."; exit 1
+    fi
+    if [ -n "${_TPU_PRIORITY:-}" ] && ! [[ "${_TPU_PRIORITY}" =~ ${K8S_NAME_RE} ]]; then
+      echo "ERROR: _TPU_PRIORITY must be empty or a valid DNS label (got '${_TPU_PRIORITY}')."; exit 1
+    fi
   fi
   if [ "${_SEED_CHECKPOINT:-true}" = "true" ] && [ -z "${_CHECKPOINT_LOAD_PATH:-}" ]; then
     if [ -z "${_SEED_MACHINE_TYPE:-}" ]; then

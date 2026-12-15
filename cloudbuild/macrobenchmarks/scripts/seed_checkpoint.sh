@@ -52,7 +52,7 @@ helm install "$SEED_RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
 
 SEED_RESERVE=$(( ${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}} + 2700 ))
 if ! wait_for_jobset "$SEED_RUN_ID" seed-checkpoint "$SEED_RESERVE"; then
-  helm_uninstall_retry "$SEED_RUN_ID"
+  uninstall_release "$SEED_RUN_ID" || true
   exit 1
 fi
 
@@ -66,7 +66,7 @@ LS_OUTPUT=$(gcloud storage ls "$SEED_PREFIX" || true)
 CKPT_CANDIDATES=$(printf '%s\n' "$LS_OUTPUT" | grep -E '\.ckpt/?$' | sed 's#/$##' || true)
 if [ -z "$CKPT_CANDIDATES" ]; then
   echo "ERROR: no seed checkpoint found under $SEED_PREFIX."
-  helm_uninstall_retry "$SEED_RUN_ID"
+  uninstall_release "$SEED_RUN_ID" || true
   record_failure seed-checkpoint
   exit 1
 fi
@@ -88,7 +88,7 @@ while IFS= read -r candidate; do
   [[ -z "$candidate" ]] && continue
   if ! valid_seed_ckpt_path "$candidate"; then
     printf 'ERROR: invalid seed checkpoint path %q (expected under %s).\n' "$candidate" "$SEED_PREFIX"
-    helm_uninstall_retry "$SEED_RUN_ID"
+    uninstall_release "$SEED_RUN_ID" || true
     record_failure seed-checkpoint
     exit 1
   fi
@@ -102,7 +102,7 @@ while IFS= read -r candidate; do
     SEED_BASE="$stem"
   elif [[ "$stem" != "$SEED_BASE" ]]; then
     printf 'ERROR: multiple unrelated seed checkpoints found under %s (%q vs %q).\n' "$SEED_PREFIX" "$SEEDED_CKPT_PATH" "$candidate"
-    helm_uninstall_retry "$SEED_RUN_ID"
+    uninstall_release "$SEED_RUN_ID" || true
     record_failure seed-checkpoint
     exit 1
   fi
@@ -111,9 +111,8 @@ while IFS= read -r candidate; do
     SEEDED_CKPT_PATH="$candidate"
   fi
 done <<< "$CKPT_CANDIDATES"
-
 echo "Seed checkpoint: $SEEDED_CKPT_PATH"
 printf 'export SEEDED_CKPT_PATH=%q\n' "$SEEDED_CKPT_PATH" >> "${BUILD_VARS_FILE}"
 
 # Free the node pool so the benchmark run can schedule on all $_NODES nodes.
-helm_uninstall_retry --wait "$SEED_RUN_ID"
+uninstall_release "$SEED_RUN_ID" --wait || true
