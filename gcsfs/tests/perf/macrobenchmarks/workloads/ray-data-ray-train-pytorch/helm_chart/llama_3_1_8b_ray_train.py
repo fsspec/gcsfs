@@ -528,7 +528,9 @@ def _validate_train_batch(batch, *, config, device):
             raise ValueError(
                 f"{name} has shape {tuple(tensor.shape)}, expected {expected_shape}"
             )
-        if tensor.device != device:
+        if tensor.device.type != device.type or (
+            device.index is not None and tensor.device.index != device.index
+        ):
             raise ValueError(f"{name} is on {tensor.device}, expected {device}")
         result[name] = tensor if tensor.is_contiguous() else tensor.contiguous()
     return result
@@ -1188,18 +1190,20 @@ def validate_checkpoint_metadata(saved_metadata, expected_metadata):
             )
 
 
-def _capture_rng_state():
+def _capture_rng_state(*, use_cuda: bool | None = None):
+    capture_cuda = (use_cuda is not False) and torch.cuda.is_available()
     return {
         "torch": torch.get_rng_state(),
-        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+        "cuda": torch.cuda.get_rng_state_all() if capture_cuda else [],
         "numpy": pickle.dumps(numpy.random.get_state()),
         "python": pickle.dumps(random.getstate()),
     }
 
 
-def _restore_rng_state(state):
+def _restore_rng_state(state, *, use_cuda: bool | None = None):
+    restore_cuda = (use_cuda is not False) and torch.cuda.is_available()
     torch.set_rng_state(state["torch"].cpu())
-    if state["cuda"] and torch.cuda.is_available():
+    if state["cuda"] and restore_cuda:
         torch.cuda.set_rng_state_all(state["cuda"])
     numpy.random.set_state(pickle.loads(state["numpy"]))
     random.setstate(pickle.loads(state["python"]))
@@ -1258,6 +1262,7 @@ class CheckpointAppState:
         metadata,
         state_dict_options,
         checkpoint_keys=None,
+        use_cuda: bool | None = None,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -1268,6 +1273,7 @@ class CheckpointAppState:
         self.checkpoint_keys = (
             frozenset(checkpoint_keys) if checkpoint_keys is not None else None
         )
+        self.use_cuda = use_cuda
 
     def state_dict(self):
         from torch.distributed.checkpoint.state_dict import get_state_dict
@@ -1277,7 +1283,7 @@ class CheckpointAppState:
             self.optimizer,
             options=self.state_dict_options,
         )
-        local_rng = _capture_rng_state()
+        local_rng = _capture_rng_state(use_cuda=self.use_cuda)
         gathered_rng = [None] * torch.distributed.get_world_size()
         torch.distributed.all_gather_object(gathered_rng, local_rng)
         rng_by_rank = {}
@@ -1375,7 +1381,7 @@ class CheckpointAppState:
         if self.scaler is not None and state_dict["scaler"] is not None:
             self.scaler.load_state_dict(state_dict["scaler"])
         rank_rng = state_dict["rng_by_rank"][str(torch.distributed.get_rank())]
-        _restore_rng_state(rank_rng)
+        _restore_rng_state(rank_rng, use_cuda=self.use_cuda)
 
 
 def _register_checkpoint_app_state():
@@ -1498,6 +1504,7 @@ class CheckpointManager:
             metadata=self._metadata,
             state_dict_options=options,
             checkpoint_keys=checkpoint_keys,
+            use_cuda=self.config.use_gpu,
         )
 
     def save_local(self, *, step):

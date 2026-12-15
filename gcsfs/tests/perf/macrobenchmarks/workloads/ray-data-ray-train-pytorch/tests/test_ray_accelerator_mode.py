@@ -44,6 +44,9 @@ _TORCH_DEFS = (
     "select_precision",
     "_materialize_frozen_adamw_state",
     "build_optimizer",
+    "_validate_train_batch",
+    "_capture_rng_state",
+    "_restore_rng_state",
 )
 
 
@@ -400,3 +403,102 @@ def test_checkpoint_metadata_excludes_accelerator(tmp_path):
     meta_tpu = checkpoint_metadata(tpu_cfg)
     assert "accelerator" not in meta_cpu
     assert meta_cpu == meta_tpu
+
+
+def test_validate_train_batch_accepts_indexed_tpu_device():
+    torch = pytest.importorskip("torch")
+    ns = _extract_from_script(
+        _PURE_DEFS + _TORCH_DEFS,
+        constants=_PURE_CONSTANTS,
+        extra_ns={"torch": torch},
+    )
+    WorkloadConfig = ns["WorkloadConfig"]
+    _validate_train_batch = ns["_validate_train_batch"]
+
+    class _FakeDeviceTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data, fake_device):
+            obj = torch.Tensor._make_subclass(cls, data)
+            obj._fake_device = fake_device
+            return obj
+
+        @property
+        def device(self):
+            return self._fake_device
+
+    cfg = WorkloadConfig(
+        **_base_config_kwargs(
+            per_device_batch_size=2,
+            sequence_length=4,
+            accelerator="tpu",
+            tpu_topology="2x2x2",
+        )
+    )
+    tpu_unindexed = types.SimpleNamespace(type="tpu", index=None)
+    tpu_indexed = types.SimpleNamespace(type="tpu", index=0)
+
+    def _make_batch(fake_dev):
+        return {
+            name: _FakeDeviceTensor(torch.zeros((2, 4), dtype=torch.int64), fake_dev)
+            for name in ("input_ids", "attention_mask", "labels")
+        }
+
+    # TPU: ray.train.torch.get_device() returns unindexed tpu while
+    # iter_torch_batches delivers tensors on tpu:0.
+    validated = _validate_train_batch(
+        _make_batch(tpu_indexed), config=cfg, device=tpu_unindexed
+    )
+    assert set(validated.keys()) == {"input_ids", "attention_mask", "labels"}
+
+    # Wrong device type must still fail.
+    with pytest.raises(ValueError, match="expected"):
+        _validate_train_batch(
+            _make_batch(torch.device("cpu")), config=cfg, device=tpu_unindexed
+        )
+
+    # Indexed expected device (e.g. cuda:1) must still reject mismatched index (cuda:0).
+    with pytest.raises(ValueError, match="expected cuda:1"):
+        _validate_train_batch(
+            _make_batch(torch.device("cuda:0")),
+            config=cfg,
+            device=torch.device("cuda:1"),
+        )
+
+    # CPU exact match still passes.
+    cpu_batch = {
+        name: torch.zeros((2, 4), dtype=torch.int64)
+        for name in ("input_ids", "attention_mask", "labels")
+    }
+    _validate_train_batch(cpu_batch, config=cfg, device=torch.device("cpu"))
+
+
+def test_rng_state_skips_cuda_when_disabled(monkeypatch):
+    import pickle
+    import random
+
+    torch = pytest.importorskip("torch")
+    fake_numpy = types.SimpleNamespace(
+        random=types.SimpleNamespace(
+            get_state=lambda: ("MT19937",),
+            set_state=lambda _state: None,
+        )
+    )
+    ns = _extract_from_script(
+        ("_capture_rng_state", "_restore_rng_state"),
+        extra_ns={
+            "torch": torch,
+            "numpy": fake_numpy,
+            "pickle": pickle,
+            "random": random,
+        },
+    )
+    _capture_rng_state = ns["_capture_rng_state"]
+    _restore_rng_state = ns["_restore_rng_state"]
+
+    def _forbid_cuda():
+        raise AssertionError("torch.cuda.is_available must not be called on tpu")
+
+    monkeypatch.setattr(torch.cuda, "is_available", _forbid_cuda)
+    state = _capture_rng_state(use_cuda=False)
+    assert state["cuda"] == []
+    _restore_rng_state(state, use_cuda=False)

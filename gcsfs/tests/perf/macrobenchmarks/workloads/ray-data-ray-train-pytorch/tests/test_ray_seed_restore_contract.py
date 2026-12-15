@@ -183,6 +183,7 @@ def _build_sharded_components(
     config = types.SimpleNamespace(
         checkpoint_format=checkpoint_format,
         strategy=strategy,
+        use_gpu=use_gpu,
     )
     manager = ns["CheckpointManager"](
         model=model,
