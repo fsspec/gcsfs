@@ -7,6 +7,13 @@ releasing in step with fsspec.
 Unreleased
 ----------
 
+* Replace optional ``crcmod`` dependency with direct ``google-crc32c>=1.6.0``
+  for ``consistency="crc32c"`` (keeping the ``crc`` extra empty for backwards
+  compatibility), and raise ``NotImplementedError`` instead of ``KeyError``
+  when JSON metadata omits ``md5Hash`` or ``crc32c``, and instead of
+  ``ChecksumError`` when JSON metadata or ``X-Goog-Hash`` returns an empty
+  ``md5`` or ``crc32c`` digest. HTTP ``get_file()`` consistency checks now read
+  every ``X-Goog-Hash`` response header line instead of only the first (#1218).
 * ``get()`` / ``get_file()`` on Zonal/RCU buckets now raises ``ChecksumError``
   before downloading when consistency checking is enabled (``consistency`` other
   than ``"none"``) and a finalized object's metadata size disagrees with the
