@@ -303,7 +303,7 @@ shared_workload_helm_args() {
     --set gcsfs.rcuRapidWrite="${RCU_RAPID_WRITE}"
     --set workload.modelId="${_MODEL_ID}"
     --set-string workload.image="${_IMAGE}"
-    --set workload.hfToken="${_HF_TOKEN}"
+    --set-string workload.hfToken="${_HF_TOKEN}"
     --set workload.nodes="${_NODES}"
     --set workload.ranksPerNode="${_RANKS_PER_NODE}"
     --set-literal workload.requirements="${_REQUIREMENTS}"
@@ -323,6 +323,7 @@ shared_workload_helm_args() {
     # null values intact when overriding -f files without a chart values.yaml).
     SHARED_HELM_ARGS+=(
       --set accelerator="${_ACCELERATOR:-}"
+      --set gpu.gpusPerNode="${_GPUS_PER_NODE:-8}"
       --set-json 'nodeSelector={}'
       --set "nodeSelector.node\.kubernetes\.io/instance-type=${_MACHINE_TYPE}"
       --set "nodeSelector.topology\.kubernetes\.io/zone=${_ZONE}"
@@ -361,13 +362,35 @@ seed_workload_helm_args() {
   fi
 }
 
+# Retry helm uninstall up to 3 times on transient API/webhook errors while
+# treating an already-deleted release ("not found") as done.
+helm_uninstall_retry() {
+  local out rc attempt
+  for attempt in 1 2 3; do
+    if out=$(helm uninstall "$@" 2>&1); then
+      [[ -n "$out" ]] && printf '%s\n' "$out"
+      return 0
+    fi
+    rc=$?
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    if printf '%s\n' "$out" | grep -qiE 'release: not found|not found'; then
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      echo "helm uninstall $* failed (attempt ${attempt}/3, rc=${rc}); retrying in 5s..." >&2
+      sleep 5
+    fi
+  done
+  return 0
+}
+
 _fail_wait_jobset() {
   local jobset="$1" step="$2" msg="$3" uninstall="${4:-false}"
   echo "$msg"
   kubectl describe jobset "$jobset" || true
   kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
   if [[ "$uninstall" == "true" ]]; then
-    helm uninstall "$jobset" || true
+    helm_uninstall_retry "$jobset"
   fi
   record_failure "$step"
   return 1
@@ -425,16 +448,44 @@ wait_for_jobset() {
   local queue_deadline=$(( hard_deadline - timeout_seconds ))
   local max_evictions="${MAX_EVICTIONS:-5}"
   local evictions=0
+  local not_found_polls=0
+  local max_not_found_polls=3
+  local err_file
+  err_file=$(mktemp "${TMPDIR:-/tmp}/kubectl-err.XXXXXX")
   local suspend restarts start_epoch run_deadline effective_timeout evicted
+  local last_suspended_epoch poll_not_found window_start_epoch
   while true; do
+    last_suspended_epoch=""
     while true; do
-      if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null); then
+      if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>"$err_file"); then
+        not_found_polls=0
         if [[ "$suspend" != "true" ]]; then
           break
         fi
+        failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
+        if [ "$failed" = "True" ]; then
+          rm -f "$err_file"
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed while suspended." true
+          return 1
+        fi
+      elif grep -qiE 'notfound|not found' "$err_file"; then
+        not_found_polls=$(( not_found_polls + 1 ))
+        if (( not_found_polls >= max_not_found_polls )); then
+          rm -f "$err_file"
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was deleted (NotFound)." true
+          return 1
+        fi
+      else
+        not_found_polls=0
       fi
       now=$(date +%s)
+      if [[ "$suspend" == "true" ]]; then
+        last_suspended_epoch=$now
+      fi
       if (( now >= queue_deadline )); then
+        rm -f "$err_file"
         echo "JobSet $jobset evictions: ${evictions}"
         _fail_wait_jobset "$jobset" "$step" "Timed out waiting in the queue for JobSet $jobset" true
         return 1
@@ -444,7 +495,14 @@ wait_for_jobset() {
 
     start_epoch=$(date +%s)
     if [[ -n "$start_time_file" ]]; then
-      date -u -d "@${start_epoch}" +%Y-%m-%dT%H:%M:%SZ > "$start_time_file"
+      if [[ -n "$last_suspended_epoch" ]]; then
+        # Anchor to the last poll where the JobSet was still suspended so logs
+        # emitted in the up-to-30s gap after admission are never clipped.
+        window_start_epoch=$last_suspended_epoch
+        date -u -d "@${window_start_epoch}" +%Y-%m-%dT%H:%M:%SZ > "$start_time_file"
+      elif (( evictions > 0 )) || [[ ! -s "$start_time_file" ]]; then
+        date -u -d "@${start_epoch}" +%Y-%m-%dT%H:%M:%SZ > "$start_time_file"
+      fi
     fi
     run_deadline=$(( start_epoch + timeout_seconds ))
     if (( hard_deadline < run_deadline )); then
@@ -457,14 +515,41 @@ wait_for_jobset() {
     echo "Waiting for JobSet $jobset to complete (timeout: ${effective_timeout}s)..."
     evicted=false
     while true; do
-      complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
+      poll_not_found=false
+      if complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>"$err_file"); then
+        not_found_polls=0
+      else
+        complete=""
+        if grep -qiE 'notfound|not found' "$err_file"; then
+          poll_not_found=true
+        else
+          not_found_polls=0
+        fi
+      fi
+      if [[ "$poll_not_found" == "true" ]]; then
+        not_found_polls=$(( not_found_polls + 1 ))
+        if (( not_found_polls >= max_not_found_polls )); then
+          rm -f "$err_file"
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was deleted (NotFound)." true
+          return 1
+        fi
+        now=$(date +%s)
+        if (( now >= run_deadline )); then
+          break
+        fi
+        sleep 30
+        continue
+      fi
       failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
       if [ "$complete" = "True" ]; then
+        rm -f "$err_file"
         echo "JobSet $jobset completed."
         echo "JobSet $jobset evictions: ${evictions}"
         return 0
       fi
       if [ "$failed" = "True" ]; then
+        rm -f "$err_file"
         echo "JobSet $jobset evictions: ${evictions}"
         _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." true
         return 1
@@ -472,6 +557,7 @@ wait_for_jobset() {
       suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null || echo "")
       restarts=$(kubectl get jobset "$jobset" -o jsonpath='{.status.restarts}' 2>/dev/null || echo "")
       if [[ "$restarts" =~ ^[0-9]+$ && "$restarts" -gt 0 ]]; then
+        rm -f "$err_file"
         echo "JobSet $jobset evictions: ${evictions}"
         _fail_wait_jobset "$jobset" "$step" "JobSet $jobset restarted after admission (restarts=${restarts})." true
         return 1
@@ -479,6 +565,7 @@ wait_for_jobset() {
       if [[ "$suspend" == "true" ]]; then
         evictions=$(( evictions + 1 ))
         if (( evictions > max_evictions )); then
+          rm -f "$err_file"
           echo "JobSet $jobset evictions: ${evictions}"
           _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was evicted ${evictions} times (limit: ${max_evictions})." true
           return 1
@@ -497,6 +584,7 @@ wait_for_jobset() {
       sleep 30
       continue
     fi
+    rm -f "$err_file"
     echo "JobSet $jobset evictions: ${evictions}"
     _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${effective_timeout}s." true
     return 1

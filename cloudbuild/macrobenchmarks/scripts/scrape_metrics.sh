@@ -80,6 +80,9 @@ PARSER_SCOPE_ARGS=()
 MONITORING_SCOPE_ARGS=()
 if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
   PARSER_SCOPE_ARGS=(--cluster-name "$CLUSTER_NAME" --namespace "$K8S_NAMESPACE")
+  if [[ -z "${MEASURED_NODE_NAMES:-}" ]]; then
+    echo "Warning: MEASURED_NODE_NAMES is empty in shared-cluster mode; skipping node capacity query (utilization columns will be N/A)."
+  fi
   MONITORING_SCOPE_ARGS=(--node-names "${MEASURED_NODE_NAMES:-}")
 fi
 # Run the calculator over the current raw metrics into the summary file $1.

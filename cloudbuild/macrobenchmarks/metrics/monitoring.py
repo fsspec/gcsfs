@@ -244,7 +244,14 @@ def collect_node_capacity(
     Max over the cluster's nodes, so the (larger) benchmark pool wins over
     any small system node pool.
     """
-    node_names = list(node_names) if node_names is not None else None
+    if node_names is not None:
+        node_names = list(node_names)
+        if not node_names:
+            print(
+                "Warning: --node-names was provided but empty; skipping node "
+                "capacity query so utilization columns stay N/A."
+            )
+            return []
     rows = []
     for series in NODE_SERIES:
         try:
@@ -456,7 +463,7 @@ def main(argv=None) -> None:
         )
         node_names = (
             [n.strip() for n in args.node_names.split(",") if n.strip()]
-            if args.node_names
+            if args.node_names is not None
             else None
         )
         rows = assemble_rows(

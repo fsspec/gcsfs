@@ -37,7 +37,7 @@ if [[ -n "${_CLUSTER:-}" || "${SHARED_CLUSTER:-false}" == "true" ]]; then
       AGE=$((CURRENT_TIME - CREATED))
       if [ "$AGE" -gt "$THRESHOLD" ]; then
         echo "Uninstalling leaked Helm release $release (age: ${AGE}s)"
-        helm uninstall "$release" || true
+        helm_uninstall_retry "$release"
       fi
     done <<< "$JOBSETS"
   fi

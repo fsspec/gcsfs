@@ -123,6 +123,29 @@ def test_accelerator_blocked_time():
     assert dl.accelerator_blocked_percent == 4.2
 
 
+def test_accelerator_blocked_time_scientific_notation():
+    # Fast GPU runs emit scientific notation (<1e-4) from Lightning's
+    # SimpleProfiler {:.5g} formatter.
+    lines = [
+        "| [_TrainingEpochLoop].train_dataloader_next | 0.00021251 | 3 | 0.00063752 | 5.7042e-05 |",
+        "| [_TrainingEpochLoop].train_dataloader_next | 1.2e-05 | 3 | 3.6e-05 | 2.1E-06 |",
+    ]
+    parsed = _parse(lines)
+    assert len(parsed.data_loading_metrics) == 2
+    assert parsed.data_loading_metrics[0].accelerator_blocked_time == pytest.approx(
+        0.00063752
+    )
+    assert parsed.data_loading_metrics[0].accelerator_blocked_percent == pytest.approx(
+        5.7042e-05
+    )
+    assert parsed.data_loading_metrics[1].accelerator_blocked_time == pytest.approx(
+        3.6e-05
+    )
+    assert parsed.data_loading_metrics[1].accelerator_blocked_percent == pytest.approx(
+        2.1e-06
+    )
+
+
 DATA_WAIT_SETUP_LINE = (
     "Data Wait : Rank : 3 : Fetch : 1 : Action : setup_train_dataloader : "
     "Duration : 12.500000 seconds : Total : 12.500000 seconds"

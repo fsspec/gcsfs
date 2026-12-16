@@ -79,6 +79,8 @@ substitutions:
   _NAMESPACE: "default"
   _KUEUE_QUEUE: ""
   _GPU_RDMA_CLAIM_TEMPLATE: ""
+  # GPUs per node on the shared GPU pool (enforces full-node multi-node runs).
+  _GPUS_PER_NODE: "8"
   # Shared-cluster seed-checkpoint topology (runs on a CPU node pool).
   _SEED_MACHINE_TYPE: ""
   _SEED_NODES: ""
@@ -134,6 +136,7 @@ steps:
       - "_NAMESPACE=${_NAMESPACE}"
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
       - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
@@ -232,7 +235,9 @@ steps:
       - "_REQUIREMENTS=${_REQUIREMENTS}"
       - "_SEED_CHECKPOINT=${_SEED_CHECKPOINT}"
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
-      # Seed and measured runs must use identical shard order for restore.
+      # Seed and measured runs must use identical batch shape and shard order for restore.
+      - "_PER_DEVICE_BATCH=${_PER_DEVICE_BATCH}"
+      - "_GRAD_ACCUM=${_GRAD_ACCUM}"
       - "_EPOCHS=${_EPOCHS}"
       - "_SHUFFLE_BUFFER_SIZE=${_SHUFFLE_BUFFER_SIZE}"
       - "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS=${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}"
@@ -244,6 +249,7 @@ steps:
       - "_ACCELERATOR=${_ACCELERATOR}"
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
       - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
@@ -310,6 +316,7 @@ steps:
       - "_ACCELERATOR=${_ACCELERATOR}"
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
     waitFor: ["rcu-prepare-reads"]
 

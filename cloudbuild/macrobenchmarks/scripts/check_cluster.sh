@@ -15,8 +15,9 @@ fi
 
 connect_cluster
 
-if ! kubectl get crd jobsets.jobset.x-k8s.io >/dev/null; then
-  echo "ERROR: JobSet CRD jobsets.jobset.x-k8s.io not found or missing get crd permission on cluster ${CLUSTER_NAME}." >&2
+if ! JOBSET_API=$(kubectl get --raw /apis/jobset.x-k8s.io/v1alpha2 2>&1) \
+    || ! printf '%s\n' "${JOBSET_API}" | grep -q '"name"[[:space:]]*:[[:space:]]*"jobsets"'; then
+  echo "ERROR: JobSet API jobset.x-k8s.io/v1alpha2 (jobsets.jobset.x-k8s.io) is not available on cluster ${CLUSTER_NAME}." >&2
   record_failure check-cluster
   exit 1
 fi

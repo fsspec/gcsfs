@@ -10,8 +10,19 @@ SAFE_BRANCH=$(echo -n "${BRANCH_NAME:-unknown}" | tr -c 'a-zA-Z0-9_.-' '-')
 if [ "${SAFE_BRANCH}" = "unknown" ]; then
   echo "ERROR: BRANCH_NAME unset."; exit 1
 fi
-if [ -z "${_INFRA_PREFIX}" ] || [ -z "${_ZONE}" ] || [ -z "${_REQUIREMENTS}" ] || { [ -z "${_CLUSTER:-}" ] && [ -z "${_GKE_SERVICE_ACCOUNT}" ]; }; then
-  echo "ERROR: required substitution missing (_INFRA_PREFIX,_ZONE,_GKE_SERVICE_ACCOUNT,_REQUIREMENTS)."; exit 1
+if [ -z "${_INFRA_PREFIX}" ] || [ -z "${_ZONE}" ] || [ -z "${_MACHINE_TYPE:-}" ] || [ -z "${_REQUIREMENTS}" ] || { [ -z "${_CLUSTER:-}" ] && [ -z "${_GKE_SERVICE_ACCOUNT}" ]; }; then
+  echo "ERROR: required substitution missing (_INFRA_PREFIX,_ZONE,_MACHINE_TYPE,_GKE_SERVICE_ACCOUNT,_REQUIREMENTS)."; exit 1
+fi
+INFRA_PREFIX_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+if ! [[ "${_INFRA_PREFIX}" =~ ${INFRA_PREFIX_RE} ]]; then
+  echo "ERROR: _INFRA_PREFIX must be a lowercase DNS label (got '${_INFRA_PREFIX}')."; exit 1
+fi
+if [ -n "${_CLUSTER:-}" ]; then
+  if (( ${#_INFRA_PREFIX} > 25 )); then
+    echo "ERROR: _INFRA_PREFIX must be <= 25 chars in shared-cluster mode so bucket names stay <= 63 chars (got '${_INFRA_PREFIX}')."; exit 1
+  fi
+elif (( ${#_INFRA_PREFIX} > 27 )); then
+  echo "ERROR: _INFRA_PREFIX must be <= 27 chars so cluster/bucket names stay within GCP limits (got '${_INFRA_PREFIX}')."; exit 1
 fi
 ACCELERATOR="${_ACCELERATOR:-cpu}"
 if [ -z "${_CLUSTER:-}" ]; then
@@ -111,7 +122,7 @@ if ! echo "${_SIMULATED_STEP_COMPUTE_SECONDS:-1.0}" | grep -Eq '^[0-9]+(\.[0-9]+
   echo "ERROR: _SIMULATED_STEP_COMPUTE_SECONDS must be a non-negative number (got '${_SIMULATED_STEP_COMPUTE_SECONDS}')."; exit 1
 fi
 # Reject malformed zones before anything keys off them.
-if ! echo "${_ZONE}" | grep -Eq '^[a-z]+-[a-z]+[0-9]-[a-z]$'; then
+if ! echo "${_ZONE}" | grep -Eq '^[a-z]+-[a-z]+[0-9]+-[a-z]$'; then
   echo "ERROR: _ZONE must be a GCP zone like us-central1-a (got '${_ZONE}')."; exit 1
 fi
 # Derive the region from the zone so buckets and cluster co-locate; do NOT use
@@ -152,9 +163,12 @@ fi
 
 WORKLOAD_TIMEOUT_VAL="${_WORKLOAD_TIMEOUT_SECONDS:-14400}"
 if [ -n "${_CLUSTER:-}" ]; then
-  CLUSTER_RE='^[a-z][-a-z0-9]{4,28}[a-z0-9]/[a-z]+-[a-z]+[0-9](-[a-z])?/[a-z]([-a-z0-9]*[a-z0-9])?$'
+  CLUSTER_RE='^[a-z][-a-z0-9]{4,28}[a-z0-9]/[a-z]+-[a-z]+[0-9]+(-[a-z])?/[a-z]([-a-z0-9]*[a-z0-9])?$'
   if ! [[ "${_CLUSTER}" =~ ${CLUSTER_RE} ]]; then
     echo "ERROR: _CLUSTER must match <project>/<location>/<name> (got '${_CLUSTER}')."; exit 1
+  fi
+  if ! [[ "${_GPUS_PER_NODE:-8}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: _GPUS_PER_NODE must be a positive integer (got '${_GPUS_PER_NODE:-8}')."; exit 1
   fi
   if [ "${ACCELERATOR}" != "gpu" ]; then
     echo "ERROR: shared-cluster mode currently requires _ACCELERATOR=gpu (got '${ACCELERATOR}')."; exit 1

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from .test_rcu_scripts import HELM_STUB
+from .test_rcu_scripts import HELM_STUB, PINNED_HELM_VERSION
 
 REPO = Path(__file__).resolve().parents[4]
 STEPS = {
@@ -384,3 +384,79 @@ def test_rcu_prepare_reads_cold_shell_escapes_seeded_ckpt_path(
     assert not marker.exists()
     (install,) = _calls(calls, "helm install ")
     assert f"--set-string gcsfs.ckptLoadPath={expected_cold}" in install
+
+
+def test_seed_checkpoint_passes_per_device_batch_and_grad_accum(env):
+    ls_output = "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01.ckpt"
+    proc, calls = _run_step(
+        "seed-checkpoint",
+        env,
+        _PER_DEVICE_BATCH="2",
+        _GRAD_ACCUM="4",
+        STUB_LS=ls_output,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (install,) = _calls(calls, "helm install ")
+    assert "--set workload.perDeviceBatch=2" in install
+    assert "--set workload.gradAccum=4" in install
+
+
+def test_seed_checkpoint_selects_latest_version_after_eviction(env):
+    ls_output = "\n".join(
+        [
+            "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01-v1.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01-v10.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01-v2.ckpt",
+        ]
+    )
+    proc, _ = _run_step("seed-checkpoint", env, STUB_LS=ls_output)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+    assert _source_var(env["BUILD_VARS_FILE"], "SEEDED_CKPT_PATH") == (
+        "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01-v10.ckpt"
+    )
+
+
+def test_seed_checkpoint_rejects_multiple_unrelated_ckpts(env):
+    ls_output = "\n".join(
+        [
+            "gs://ckpt-bucket/seed/buildid-test-s/first.ckpt",
+            "gs://ckpt-bucket/seed/buildid-test-s/second.ckpt",
+        ]
+    )
+    proc, _ = _run_step("seed-checkpoint", env, STUB_LS=ls_output)
+    assert proc.returncode != 0
+    assert "multiple unrelated seed checkpoints" in proc.stdout + proc.stderr
+    assert _failures(env) == ["seed-checkpoint"]
+    assert _source_var(env["BUILD_VARS_FILE"], "SEEDED_CKPT_PATH") is None
+
+
+def test_seed_checkpoint_retries_transient_helm_uninstall_error(env, tmp_path):
+    bin_dir = Path(env["PATH"].split(":", 1)[0])
+    counter = tmp_path / "uninstall_attempts.txt"
+    counter.write_text("0")
+    (bin_dir / "helm").write_text(f"""#!/usr/bin/env bash
+echo "helm $*" >> "$STUB_LOG"
+[[ "$1" == version ]] && echo "{PINNED_HELM_VERSION}" && exit 0
+if [[ "$1" == "uninstall" ]]; then
+  n=$(cat "{counter}")
+  n=$((n + 1))
+  echo "$n" > "{counter}"
+  if (( n == 1 )); then
+    echo "Error: failed to delete release: transient webhook error" >&2
+    exit 1
+  fi
+fi
+exit 0
+""")
+    (bin_dir / "helm").chmod(0o755)
+    ls_output = "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01.ckpt"
+
+    proc, calls = _run_step("seed-checkpoint", env, STUB_LS=ls_output)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "helm uninstall --wait buildid-test-s") == [
+        "helm uninstall --wait buildid-test-s",
+        "helm uninstall --wait buildid-test-s",
+    ]
+    assert "sleep 5" in calls

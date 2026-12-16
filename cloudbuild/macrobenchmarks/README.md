@@ -280,12 +280,16 @@ these existing substitutions explicitly for a GPU run:
 | Substitution | Requirement in shared-cluster GPU mode |
 | :----------- | :------------------------------------- |
 | `_MACHINE_TYPE` | Accelerator node instance type (e.g. `a3-ultragpu-8g`), matched via `node.kubernetes.io/instance-type`. |
-| `_RANKS_PER_NODE` | Processes/GPUs per node (e.g. `8` on `a3-ultragpu-8g`). Multi-node runs with `_KUEUE_QUEUE` set must use full nodes (at least `gpu.gpusPerNode`, default `8`). |
+| `_RANKS_PER_NODE` | Processes/GPUs per node (e.g. `8` on `a3-ultragpu-8g`). Multi-node runs with `_KUEUE_QUEUE` set must use full nodes (at least `_GPUS_PER_NODE`, default `8`). |
+| `_GPUS_PER_NODE` | Optional (default `8`). Physical GPUs per node on the accelerator pool; set to e.g. `4` on 4-GPU node pools so multi-node `_KUEUE_QUEUE` validation matches the hardware. |
 | `_SIMULATED_STEP_COMPUTE_SECONDS` | Must be `0` (`init-variables` rejects non-zero values in shared-cluster mode). |
 | `_WORKLOAD_TIMEOUT_SECONDS` | At most `10800` (3 hours; `init-variables` rejects higher values). Also sets the pod label `declared-duration-minutes` (rounded up to whole minutes). |
 | `_ZONE` | Zone of the accelerator nodes (used for `topology.kubernetes.io/zone` and zonal bucket placement). |
 
-`_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set.
+`_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set. On shared
+clusters, prefer staging weights in GCS (`_MODEL_ID=gs://...`) over setting
+`_HF_TOKEN`, because Helm release values (stored in ConfigMaps) and JobSet pod
+specs are readable by any user with read access in `_NAMESPACE`.
 
 **Image and NCCL compatibility**: the workload image's `torch` must be
 compatible with the NCCL the cluster provides to GPU pods (a cluster-provided
@@ -326,7 +330,9 @@ checkpoint that the GPU run can restore.
 * Set `_SEED_MACHINE_TYPE` (e.g. `n2d-standard-64`), `_SEED_NODES`, and
   `_SEED_RANKS_PER_NODE`. The seed CPU node pool (`_SEED_MACHINE_TYPE`) must
   have nodes in `_ZONE` (the chart keeps the `topology.kubernetes.io/zone`
-  selector).
+  selector). When `_KUEUE_QUEUE` is set, the backing ClusterQueue must also
+  admit CPU pods on `_SEED_MACHINE_TYPE` (for GPU-only queues, pass
+  `_CHECKPOINT_LOAD_PATH` or set `_SEED_CHECKPOINT=false`).
 * The seed runs with the same `_IMAGE` and the same world size
   (`_SEED_NODES × _SEED_RANKS_PER_NODE` must equal
   `_NODES × _RANKS_PER_NODE`). For `model_parallel_*` strategies,
@@ -356,8 +362,8 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
     `update`, and `delete` on `configmaps` (Helm stores and updates release
     state in ConfigMaps via `HELM_DRIVER=configmap`, so no Secrets access is
     needed); plus `get`/`list` on `pods` and `get` on `pods/log`.
-  * Cluster-scoped `get` on `customresourcedefinitions` for
-    `jobsets.jobset.x-k8s.io` (checked by `check-cluster`).
+  * No cluster-scoped CRD RBAC is required (`check-cluster` verifies
+    `jobset.x-k8s.io/v1alpha2` via standard Kubernetes API discovery).
 * **Pod identity** (the `default` Kubernetes service account in `_NAMESPACE`,
   via Workload Identity or node SA):
   * `roles/storage.objectAdmin` on the build project's per-run dataset and

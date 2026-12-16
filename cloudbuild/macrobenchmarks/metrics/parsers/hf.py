@@ -53,9 +53,10 @@ CHECKPOINT_DELETE_PATTERN = (
     r"Finished deleting checkpoint (.*) in ([0-9.]+) seconds for "
     r"global_step ([0-9]+) from rank ([0-9]+)"
 )
+_PROFILER_NUM = r"[\d\.]+(?:[eE][+-]?\d+)?"
 ACCELERATOR_BLOCKED_TIME_PATTERN = (
     r"\[_TrainingEpochLoop\]\.train_dataloader_next\s+"
-    r"(?:\|\s+[\d\.]+\s+){2}\|\s+([\d\.]+)\s+\|\s+([\d\.]+)\s+\|"
+    rf"(?:\|\s+{_PROFILER_NUM}\s+){{2}}\|\s+({_PROFILER_NUM})\s+\|\s+({_PROFILER_NUM})\s+\|"
 )
 
 CHECKPOINT_SIZE_PATTERN = (

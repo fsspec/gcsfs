@@ -697,3 +697,69 @@ def test_main_passes_metrics_project_and_node_names_and_keeps_storage_project(
         for r in node_reqs
     )
     assert bucket_reqs and all(r["name"] == "projects/p" for r in bucket_reqs)
+
+
+def test_collect_node_capacity_empty_node_names_skips_query():
+    client = _FakeClient(
+        {
+            "kubernetes.io/node/cpu/allocatable_cores": [_bucket_series([223.0])],
+            "kubernetes.io/node/memory/allocatable_bytes": [_bucket_series([3000.0])],
+        }
+    )
+    rows = monitoring.collect_node_capacity(
+        client,
+        project="mp",
+        cluster="c1",
+        start_epoch=0,
+        end_epoch=600,
+        node_names=[],
+    )
+    assert rows == []
+    assert client.requests == []
+
+
+def test_main_empty_node_names_skips_node_capacity_query(monkeypatch, tmp_path):
+    fake_client = _FakeClient(
+        {
+            "kubernetes.io/node/cpu/allocatable_cores": [_bucket_series([223.0])],
+        }
+    )
+
+    class _FakeStorageClient:
+        def __init__(self, project):
+            pass
+
+        def list_blobs(self, *args, **kwargs):
+            return iter(())
+
+    monkeypatch.setattr(
+        "google.cloud.monitoring_v3.MetricServiceClient",
+        lambda: fake_client,
+    )
+    monkeypatch.setattr("google.cloud.storage.Client", _FakeStorageClient)
+
+    monitoring.main(
+        [
+            "--project",
+            "p",
+            "--metrics-project",
+            "mp",
+            "--run-id",
+            "run",
+            "--start-time",
+            "2026-01-01T00:00:00Z",
+            "--end-time",
+            "2026-01-01T01:00:00Z",
+            "--out-dir",
+            str(tmp_path),
+            "--cluster",
+            "c1",
+            "--node-names",
+            "",
+        ]
+    )
+
+    node_reqs = [
+        r for r in fake_client.requests if 'resource.type = "k8s_node"' in r["filter"]
+    ]
+    assert node_reqs == []
