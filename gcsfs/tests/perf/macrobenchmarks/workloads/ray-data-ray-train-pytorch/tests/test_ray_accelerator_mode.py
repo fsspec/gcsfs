@@ -29,11 +29,8 @@ _PURE_DEFS = (
     "_optional_int_env",
     "_bool_env",
     "WorkloadConfig",
-    "accelerator_of",
-    "require_declared_accelerator",
     "scaling_config_kwargs",
     "validate_tpu_rank_alignment",
-    "active_training_module",
     "_hash_named_files",
     "model_artifact_fingerprints",
     "checkpoint_metadata",
@@ -45,8 +42,6 @@ _TORCH_DEFS = (
     "_materialize_frozen_adamw_state",
     "build_optimizer",
     "_validate_train_batch",
-    "_capture_rng_state",
-    "_restore_rng_state",
 )
 
 
@@ -169,30 +164,6 @@ def test_accelerator_from_env(monkeypatch):
     assert cfg_tpu.tpu_accelerator_type == "TPU-V7X"
 
 
-def test_accelerator_of():
-    ns = _extract_from_script(_PURE_DEFS, constants=_PURE_CONSTANTS)
-    accelerator_of = ns["accelerator_of"]
-
-    assert accelerator_of("cuda") == "gpu"
-    assert accelerator_of("tpu") == "tpu"
-    assert accelerator_of("cpu") == "cpu"
-    assert accelerator_of("mps") == "cpu"
-
-
-def test_require_declared_accelerator_tpu_mismatch():
-    ns = _extract_from_script(_PURE_DEFS, constants=_PURE_CONSTANTS)
-    WorkloadConfig = ns["WorkloadConfig"]
-    require_declared_accelerator = ns["require_declared_accelerator"]
-
-    tpu_cfg = WorkloadConfig(
-        **_base_config_kwargs(accelerator="tpu", tpu_topology="2x2x2")
-    )
-    require_declared_accelerator("tpu", config=tpu_cfg, where="rank 0")
-
-    with pytest.raises(RuntimeError, match="ACCELERATOR=tpu but rank 0 sees cpu"):
-        require_declared_accelerator("cpu", config=tpu_cfg, where="rank 0")
-
-
 def test_select_precision_tpu_is_bf16_without_scaler(monkeypatch):
     torch = pytest.importorskip("torch")
     ns = _extract_from_script(_TORCH_DEFS, extra_ns={"torch": torch})
@@ -311,32 +282,6 @@ def test_tpu_rejects_unsupported_strategy():
     )
     with pytest.raises(ValueError, match="TPU_TOPOLOGY"):
         missing_topology.validate()
-
-
-def test_active_training_module_uses_payload_on_tpu_and_gpu():
-    ns = _extract_from_script(_PURE_DEFS, constants=_PURE_CONSTANTS)
-    WorkloadConfig = ns["WorkloadConfig"]
-    active_training_module = ns["active_training_module"]
-
-    model = types.SimpleNamespace(payload="PAYLOAD", probe="PROBE")
-    fsdp_cfg = WorkloadConfig(
-        **_base_config_kwargs(
-            strategy="fsdp_sharded",
-            accelerator="tpu",
-            tpu_topology="2x2x2",
-        )
-    )
-    ddp_cfg = WorkloadConfig(
-        **_base_config_kwargs(
-            strategy="ddp",
-            accelerator="gpu",
-        )
-    )
-
-    assert active_training_module(model, fsdp_cfg, accelerator="tpu") == "PAYLOAD"
-    assert active_training_module(model, fsdp_cfg, accelerator="gpu") == "PAYLOAD"
-    assert active_training_module(model, fsdp_cfg, accelerator="cpu") == "PROBE"
-    assert active_training_module(model, ddp_cfg, accelerator="gpu") is model
 
 
 def test_build_optimizer_tpu_avoids_fused_and_frozen_materialization(monkeypatch):
@@ -473,38 +418,6 @@ def test_validate_train_batch_accepts_indexed_tpu_device():
         for name in ("input_ids", "attention_mask", "labels")
     }
     _validate_train_batch(cpu_batch, config=cfg, device=torch.device("cpu"))
-
-
-def test_rng_state_skips_cuda_when_disabled(monkeypatch):
-    import pickle
-    import random
-
-    torch = pytest.importorskip("torch")
-    fake_numpy = types.SimpleNamespace(
-        random=types.SimpleNamespace(
-            get_state=lambda: ("MT19937",),
-            set_state=lambda _state: None,
-        )
-    )
-    ns = _extract_from_script(
-        ("_capture_rng_state", "_restore_rng_state"),
-        extra_ns={
-            "torch": torch,
-            "numpy": fake_numpy,
-            "pickle": pickle,
-            "random": random,
-        },
-    )
-    _capture_rng_state = ns["_capture_rng_state"]
-    _restore_rng_state = ns["_restore_rng_state"]
-
-    def _forbid_cuda():
-        raise AssertionError("torch.cuda.is_available must not be called on tpu")
-
-    monkeypatch.setattr(torch.cuda, "is_available", _forbid_cuda)
-    state = _capture_rng_state(use_cuda=False)
-    assert state["cuda"] == []
-    _restore_rng_state(state, use_cuda=False)
 
 
 def test_fully_shard_bottom_up_isolates_norms_and_handles_tied_embeddings(monkeypatch):

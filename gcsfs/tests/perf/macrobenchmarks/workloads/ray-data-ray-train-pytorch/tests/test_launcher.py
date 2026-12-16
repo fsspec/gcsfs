@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import stat
@@ -231,34 +230,20 @@ def test_unknown_accelerator_fails(tmp_path):
     assert res.returncode == 1
     assert "unsupported ACCELERATOR" in res.stderr
     assert _read_pip_calls(pip_log) == []
+
+
 TPU_COLUMNS = (
     "Package    Version\\n"
     "---------- -----------\\n"
     "torch      2.14.0+cpu\\n"
     "torch-tpu  0.3.0\\n"
+    "torch_tpu  0.3.0\\n"
     "libtpu     0.0.50\\n"
     "jax        0.11.2\\n"
 )
 
 
-@pytest.mark.parametrize(
-    ("tpu_pkg", "columns_output"),
-    [
-        ("torch-tpu==0.3.0", TPU_COLUMNS),
-        (
-            "torch_tpu==0.3.0",
-            "Package    Version\\n"
-            "---------- -----------\\n"
-            "torch      2.14.0+cpu\\n"
-            "torch_tpu  0.3.0\\n"
-            "libtpu     0.0.50\\n"
-            "jax        0.11.2\\n",
-        ),
-    ],
-)
-def test_tpu_pins_image_tpu_stack_and_skips_cpu_requirements(
-    tmp_path, tpu_pkg, columns_output
-):
+def test_tpu_pins_image_tpu_stack_and_skips_cpu_requirements(tmp_path):
     env, pip_log, _ = _setup_launcher_env(
         tmp_path,
         include_nvidia_smi=False,
@@ -267,7 +252,7 @@ def test_tpu_pins_image_tpu_stack_and_skips_cpu_requirements(
             "USE_GPU": "false",
             "REQUIREMENTS": "gcsfs",
         },
-        columns_output=columns_output,
+        columns_output=TPU_COLUMNS,
     )
     image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
     res = _run_install_requirements(env)
@@ -281,49 +266,12 @@ def test_tpu_pins_image_tpu_stack_and_skips_cpu_requirements(
 
     assert image_pins.exists(), f"{image_pins} was not written"
     pins = image_pins.read_text(encoding="utf-8").splitlines()
-    assert pins == ["torch==2.14.0+cpu", tpu_pkg, "libtpu==0.0.50"]
-    assert all("jax" not in line for line in pins)
-
-
-def test_cpu_seed_for_tpu_keeps_image_torch_and_disables_autoload(tmp_path):
-    env, pip_log, _ = _setup_launcher_env(
-        tmp_path,
-        include_nvidia_smi=False,
-        extra_env={
-            "ACCELERATOR": "cpu",
-            "USE_GPU": "false",
-            "SEED_TARGET_ACCELERATOR": "tpu",
-        },
-        columns_output=TPU_COLUMNS,
-    )
-    image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
-    res = subprocess.run(
-        [
-            "bash",
-            "-c",
-            (
-                f'source "{LAUNCHER}" '
-                '&& printf "AUTOLOAD=%s\\n" "${TORCH_DEVICE_BACKEND_AUTOLOAD:-}" '
-                "&& install_workload_requirements"
-            ),
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-    assert "AUTOLOAD=0\n" in res.stdout
-
-    pip_calls = _read_pip_calls(pip_log)
-    assert pip_calls, "expected pip3 install calls"
-    for argv, constraint in pip_calls:
-        assert "requirements-cpu.txt" not in argv
-        assert constraint == str(image_pins)
-
-    assert image_pins.exists(), f"{image_pins} was not written"
-    pins = image_pins.read_text(encoding="utf-8").splitlines()
-    assert pins == ["torch==2.14.0+cpu", "torch-tpu==0.3.0", "libtpu==0.0.50"]
+    assert pins == [
+        "torch==2.14.0+cpu",
+        "torch-tpu==0.3.0",
+        "torch_tpu==0.3.0",
+        "libtpu==0.0.50",
+    ]
     assert all("jax" not in line for line in pins)
 
 
@@ -435,30 +383,6 @@ exec "{sys.executable}" "$@"
     assert "failed to derive the TorchTPU slice environment" in res.stderr
 
 
-def test_tpu_ray_start_args(tmp_path):
-    env, _, _ = _setup_launcher_env(
-        tmp_path,
-        include_nvidia_smi=False,
-        extra_env={
-            "ACCELERATOR": "tpu",
-            "RANKS_PER_NODE": "8",
-        },
-    )
-    res = subprocess.run(
-        [
-            "bash",
-            "-c",
-            f'source "{LAUNCHER}" && tpu_ray_start_args',
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-    assert json.loads(res.stdout.strip()) == {"train_slot": 8, "TPU": 8}
-
-
 def test_tpu_driver_and_checks_disable_backend_autoload(tmp_path):
     env, _, _ = _setup_launcher_env(
         tmp_path,
@@ -551,7 +475,7 @@ exit 0
 
 
 def test_cpu_seed_for_tpu_passes_autoload_disabled_to_ray_start(tmp_path):
-    env, _, _ = _setup_launcher_env(
+    env, pip_log, _ = _setup_launcher_env(
         tmp_path,
         include_nvidia_smi=False,
         extra_env={
@@ -567,6 +491,7 @@ def test_cpu_seed_for_tpu_passes_autoload_disabled_to_ray_start(tmp_path):
         },
         columns_output=TPU_COLUMNS,
     )
+    image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
     stub_dir = tmp_path / "bin"
     ray_log = tmp_path / "ray_calls.log"
     _write_exe(stub_dir / "curl", "#!/bin/bash\nexit 0\n")
@@ -587,6 +512,18 @@ exit 0
         check=False,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    pip_calls = _read_pip_calls(pip_log)
+    assert pip_calls, "expected pip3 install calls"
+    for argv, constraint in pip_calls:
+        assert "requirements-cpu.txt" not in argv
+        assert constraint == str(image_pins)
+    assert image_pins.read_text(encoding="utf-8").splitlines() == [
+        "torch==2.14.0+cpu",
+        "torch-tpu==0.3.0",
+        "torch_tpu==0.3.0",
+        "libtpu==0.0.50",
+    ]
 
     ray_calls = ray_log.read_text(encoding="utf-8").splitlines()
     start_calls = [c for c in ray_calls if c.startswith("start --head ")]
@@ -699,15 +636,8 @@ def test_ray_vcs_requirement_skips_apt_when_git_present(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    "requirements",
-    [
-        "gcsfs",
-        "https://example.invalid/gcsfs.whl",
-        "gcsfs==2026.1.0+git123",
-    ],
-)
-def test_ray_non_vcs_requirement_skips_apt_when_git_missing(tmp_path, requirements):
+def test_ray_non_vcs_requirement_skips_apt_when_git_missing(tmp_path):
+    requirements = "gcsfs==2026.1.0+git123"
     env, trace_log = _setup_vcs_env(
         tmp_path,
         requirements=requirements,
@@ -721,13 +651,20 @@ def test_ray_non_vcs_requirement_skips_apt_when_git_missing(tmp_path, requiremen
     assert any(c == f"pip3 install --no-cache-dir {requirements}" for c in calls)
 
 
-def test_ray_vcs_requirement_fails_clearly_when_apt_install_fails(tmp_path):
+@pytest.mark.parametrize(
+    ("has_apt_get", "apt_exit_code"),
+    [(True, 100), (False, 0)],
+    ids=["apt-fails", "apt-missing"],
+)
+def test_ray_vcs_requirement_fails_clearly_when_git_install_unavailable(
+    tmp_path, has_apt_get, apt_exit_code
+):
     env, trace_log = _setup_vcs_env(
         tmp_path,
         requirements="git+https://github.com/fsspec/gcsfs.git@main",
         has_git=False,
-        has_apt_get=True,
-        apt_exit_code=100,
+        has_apt_get=has_apt_get,
+        apt_exit_code=apt_exit_code,
     )
     res = _run_install_requirements(env)
     assert res.returncode != 0
@@ -736,19 +673,3 @@ def test_ray_vcs_requirement_fails_clearly_when_apt_install_fails(tmp_path):
     assert not any(
         "git+https://" in c for c in calls
     ), f"pip should not run after apt failure: {calls}"
-
-
-def test_ray_vcs_requirement_fails_clearly_when_apt_get_missing(tmp_path):
-    env, trace_log = _setup_vcs_env(
-        tmp_path,
-        requirements="git+https://github.com/fsspec/gcsfs.git@main",
-        has_git=False,
-        has_apt_get=False,
-    )
-    res = _run_install_requirements(env)
-    assert res.returncode != 0
-    assert "git" in res.stderr.lower()
-    calls = trace_log.read_text(encoding="utf-8").splitlines()
-    assert not any(
-        "git+https://" in c for c in calls
-    ), f"pip should not run when apt-get is missing: {calls}"

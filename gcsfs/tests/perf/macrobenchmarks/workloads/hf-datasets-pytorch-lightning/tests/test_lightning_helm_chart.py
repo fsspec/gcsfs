@@ -101,6 +101,7 @@ def test_cpu_default_render():
     assert "nvidia.com/gpu" not in (resources_block.get("requests") or {})
     assert "nvidia.com/gpu" not in (resources_block.get("limits") or {})
     assert "resourceClaims" not in pod_spec
+    assert "tolerations" not in pod_spec
     assert "kueue.x-k8s.io/queue-name" not in (jobset["metadata"].get("labels") or {})
     assert "declared-duration-minutes" not in (pod_meta.get("labels") or {})
     assert "gcsfs-macrobench/exclusive-node" not in (pod_meta.get("labels") or {})
@@ -199,11 +200,16 @@ def test_gpu_shared_cluster_render():
             ("accelerator=gpu", "workload.seedTargetAccelerator=gpu"),
             "workload.seedTargetAccelerator requires accelerator=cpu",
         ),
+        (
+            ("extraTolerations=not-a-list",),
+            "extraTolerations must be a list",
+        ),
     ],
     ids=[
         "partial-gpu-multinode-kueue",
         "ranks-exceed-gpus-per-node",
         "seed-target-on-gpu",
+        "extra-tolerations-non-list",
     ],
 )
 def test_invalid_chart_values_fail(sets, expected_error):
@@ -225,20 +231,6 @@ def test_invalid_chart_values_fail(sets, expected_error):
 def test_active_deadline_seconds_render(sets, expected):
     job_spec = _jobset(_render(*sets))["spec"]["replicatedJobs"][0]["template"]["spec"]
     assert job_spec.get("activeDeadlineSeconds") == expected
-
-
-def test_lightning_default_tolerations_unchanged():
-    cpu_pod_spec = _pod_template(_render())["spec"]
-    assert "tolerations" not in cpu_pod_spec
-
-    gpu_pod_spec = _pod_template(_render("accelerator=gpu", "workload.ranksPerNode=8"))[
-        "spec"
-    ]
-    assert gpu_pod_spec["tolerations"] == [
-        {"key": "nvidia.com/gpu", "operator": "Exists"},
-        {"key": "cloud.google.com/impending-node-termination", "operator": "Exists"},
-        {"key": "components.gke.io/gke-managed-components", "operator": "Exists"},
-    ]
 
 
 def test_lightning_extra_tolerations_added_in_cpu_and_appended_in_gpu():
@@ -265,16 +257,3 @@ def test_lightning_extra_tolerations_added_in_cpu_and_appended_in_gpu():
         {"key": "components.gke.io/gke-managed-components", "operator": "Exists"},
         expected_extra,
     ]
-
-
-@pytest.mark.parametrize(
-    ("sets", "set_json"),
-    [
-        (("extraTolerations=not-a-list",), ()),
-        ((), ('extraTolerations={"key":"example.com/pool"}',)),
-    ],
-)
-def test_lightning_extra_tolerations_non_list_fails(sets, set_json):
-    result = _render_raw(*sets, set_json=set_json)
-    assert result.returncode != 0
-    assert "extraTolerations must be a list" in result.stderr

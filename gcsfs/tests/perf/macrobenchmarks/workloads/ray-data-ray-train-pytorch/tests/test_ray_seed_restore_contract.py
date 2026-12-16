@@ -420,7 +420,12 @@ def _load_prepare_checkpoint_ns() -> dict:
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "SUPPORTED_STRATEGIES"
+            and node.targets[0].id
+            in {
+                "SUPPORTED_STRATEGIES",
+                "SUPPORTED_ACCELERATORS",
+                "TPU_SUPPORTED_STRATEGIES",
+            }
         ):
             nodes.append(node)
     found = {

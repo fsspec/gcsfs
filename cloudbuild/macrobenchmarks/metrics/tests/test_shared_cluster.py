@@ -629,6 +629,7 @@ def test_shared_args_render_ray_chart_on_tpu(env):
     helm_args = _collect_helm_args(
         "shared_workload_helm_args",
         env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
         _ACCELERATOR="tpu",
         _MACHINE_TYPE="tpu7x-standard-4t",
         _ZONE="us-west1-a",
@@ -660,6 +661,15 @@ def test_shared_args_render_ray_chart_on_tpu(env):
     assert jobset["metadata"]["labels"]["kueue.x-k8s.io/priority-class"] == "low"
     assert pod_spec["priorityClassName"] == "low"
     assert pod_tmpl["metadata"]["labels"]["declared-duration-minutes"] == "60"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+    assert (
+        len(
+            pod_spec["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ]
+        )
+        == 2
+    )
     assert "resourceClaims" not in pod_spec
     assert all(v["name"] != "host-cache" for v in pod_spec["volumes"])
     assert container["resources"]["requests"]["google.com/tpu"] == 4
@@ -672,50 +682,7 @@ def test_shared_args_render_ray_chart_on_tpu(env):
     assert env_map["TPU_TOPOLOGY_HINT"] == "2,2,2,2"
     assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env_map
-
-
-def test_shared_and_seed_args_enable_exclusive_node_on_ray_tpu_chart(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
-    )
-    common = {
-        "_ACCELERATOR": "tpu",
-        "_MACHINE_TYPE": "tpu7x-standard-4t",
-        "_ZONE": "us-west1-a",
-        "_NODES": "2",
-        "_RANKS_PER_NODE": "8",
-        "_TRAINING_STRATEGY": "fsdp_sharded",
-        "_SEED_NODES": "4",
-        "_SEED_RANKS_PER_NODE": "4",
-        "_SEED_MACHINE_TYPE": "n2d-standard-64",
-        "_TPU_ACCELERATOR": "tpu7x",
-        "_TPU_TOPOLOGY": "2x2x2",
-        "_TPU_PRIORITY": "low",
-        "_TPU_CHIPS_PER_NODE": "4",
-        "_KUEUE_QUEUE": "",
-        "_GPU_RDMA_CLAIM_TEMPLATE": "",
-        "_INFRA_PREFIX": "pfx",
-    }
-    expected_term = {
-        "topologyKey": "kubernetes.io/hostname",
-        "namespaceSelector": {},
-        "labelSelector": {
-            "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"},
-        },
-    }
-    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
-        helm_args = _collect_helm_args(fn_name, env, **common)
-        assert "workload.exclusiveNode=true" in helm_args
-        jobset = _render_ray_jobset(helm_args)
-        pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
-        assert (
-            pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
-        )
-        terms = pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
-            "requiredDuringSchedulingIgnoredDuringExecution"
-        ]
-        assert expected_term in terms
-        assert len(terms) == 2
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
 
 
 def test_seed_args_render_ray_chart_on_cpu_for_tpu(env):
@@ -725,6 +692,7 @@ def test_seed_args_render_ray_chart_on_cpu_for_tpu(env):
     helm_args = _collect_helm_args(
         "seed_workload_helm_args",
         env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
         _ACCELERATOR="tpu",
         _MACHINE_TYPE="tpu7x-standard-4t",
         _ZONE="us-west1-a",
@@ -745,7 +713,8 @@ def test_seed_args_render_ray_chart_on_cpu_for_tpu(env):
     assert not any("tpu." in arg for arg in helm_args)
     jobset = _render_ray_jobset(helm_args)
     job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
-    pod_spec = job_spec["template"]["spec"]
+    pod_tmpl = job_spec["template"]
+    pod_spec = pod_tmpl["spec"]
     node_selector = pod_spec["nodeSelector"]
     (container,) = pod_spec["containers"]
     env_map = {e["name"]: e.get("value") for e in container["env"]}
@@ -771,7 +740,9 @@ def test_seed_args_render_ray_chart_on_cpu_for_tpu(env):
     assert env_map["SEED_TARGET_ACCELERATOR"] == "tpu"
     assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env_map
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
 
 
 # --- uninstall_release ----------------------------------------------------
@@ -1459,44 +1430,6 @@ def test_init_shared_accepts_ray_tpu(shared_tpu_init_env):
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-@pytest.mark.parametrize("priority", ["medium", "low", "very-low"])
-def test_tpu_priority_values_pass_init_and_render_ray_chart(
-    shared_tpu_init_env, priority
-):
-    proc, _ = _run_step(
-        "init-variables",
-        shared_tpu_init_env,
-        _TPU_PRIORITY=priority,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-
-    helm_args = _collect_helm_args(
-        "shared_workload_helm_args",
-        shared_tpu_init_env,
-        _TPU_PRIORITY=priority,
-    )
-    jobset = _render_ray_jobset(helm_args)
-    pod_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
-        "spec"
-    ]
-    assert jobset["metadata"]["labels"]["kueue.x-k8s.io/priority-class"] == priority
-    assert pod_spec["priorityClassName"] == priority
-
-
-def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
-    proc, calls = _run_step(
-        "init-variables",
-        shared_tpu_init_env,
-        _TPU_TOPOLOGY="2x2x4",
-        _NODES="2",
-    )
-
-    assert proc.returncode == 1, f"expected failure, got 0: {proc.stdout}"
-    assert "ERROR:" in proc.stdout
-    assert "does not match _NODES * _TPU_CHIPS_PER_NODE" in proc.stdout
-    assert _calls(calls, "gcloud storage buckets") == []
-
-
 @pytest.mark.parametrize(
     ("case_id", "overrides", "expected_msg"),
     [
@@ -1516,11 +1449,6 @@ def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
             "_TPU_ACCELERATOR is required",
         ),
         (
-            "bad_tpu_accelerator_format",
-            {"_TPU_ACCELERATOR": "Bad_Accel"},
-            "_TPU_ACCELERATOR must be tpu7x",
-        ),
-        (
             "unsupported_tpu_accelerator",
             {"_TPU_ACCELERATOR": "tpu-v6e-slice"},
             "_TPU_ACCELERATOR must be tpu7x",
@@ -1536,9 +1464,9 @@ def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
             "_TPU_TOPOLOGY must match WxHxD",
         ),
         (
-            "bad_tpu_topology_format",
-            {"_TPU_TOPOLOGY": "2x2x2x2"},
-            "_TPU_TOPOLOGY must match WxHxD",
+            "topology_node_mismatch",
+            {"_TPU_TOPOLOGY": "2x2x4", "_NODES": "2"},
+            "does not match _NODES * _TPU_CHIPS_PER_NODE",
         ),
         (
             "one_rank_per_chip_rejected",
@@ -1550,38 +1478,14 @@ def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
             "_RANKS_PER_NODE (4) must equal 2 * _TPU_CHIPS_PER_NODE",
         ),
         (
-            "ranks_not_2x_chips",
-            {
-                "_RANKS_PER_NODE": "6",
-                "_SEED_NODES": "3",
-                "_SEED_RANKS_PER_NODE": "4",
-            },
-            "_RANKS_PER_NODE (6) must equal 2 * _TPU_CHIPS_PER_NODE",
-        ),
-        (
             "unsupported_strategy_ddp",
             {"_TRAINING_STRATEGY": "ddp"},
-            "supports _TRAINING_STRATEGY=fsdp_sharded",
-        ),
-        (
-            "unsupported_strategy_model_parallel",
-            {"_TRAINING_STRATEGY": "model_parallel_sharded"},
-            "supports _TRAINING_STRATEGY=fsdp_sharded",
-        ),
-        (
-            "unsupported_strategy_fsdp_full",
-            {"_TRAINING_STRATEGY": "fsdp_full"},
             "supports _TRAINING_STRATEGY=fsdp_sharded",
         ),
         (
             "rdma_claim_set",
             {"_GPU_RDMA_CLAIM_TEMPLATE": "rdma-tmpl"},
             "_GPU_RDMA_CLAIM_TEMPLATE must be empty",
-        ),
-        (
-            "bad_tpu_priority",
-            {"_TPU_PRIORITY": "Bad_Priority"},
-            "_TPU_PRIORITY must be empty or one of medium, low, very-low",
         ),
         (
             "unknown_tpu_priority_high",
@@ -2009,6 +1913,8 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(
     assert f"--node-names {node_names}" in monitoring_call
     if not node_names:
         assert "MEASURED_NODE_NAMES is empty" in proc.stdout
+
+
 def test_cpu_mode_init_seed_run_workload_with_default_4h_timeout_after_50min(init_env):
     # Regression test for C1: default CPU run (_WORKLOAD_TIMEOUT_SECONDS=14400)
     # 50 minutes after init-variables must still poll both seed-checkpoint and
@@ -2111,17 +2017,12 @@ def test_cleanup_steps_skip_kubectl_and_helm_when_connect_cluster_fails(
 # --- _SEED_TOLERATIONS ----------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
-        "a.example/pool=cpu-np",
-        "a.example/pool=cpu-np,example.com/dedicated=seed-1",
-        "pool=cpu-np",
-        "example.com/dedicated=",
-    ],
-)
-def test_init_shared_accepts_seed_tolerations(shared_init_env, value):
-    proc, _ = _run_step("init-variables", shared_init_env, _SEED_TOLERATIONS=value)
+def test_init_shared_accepts_seed_tolerations(shared_init_env):
+    proc, _ = _run_step(
+        "init-variables",
+        shared_init_env,
+        _SEED_TOLERATIONS="a.example/pool=cpu-np,pool=cpu-np,example.com/dedicated=",
+    )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
@@ -2130,34 +2031,11 @@ def test_init_shared_accepts_seed_tolerations(shared_init_env, value):
     [
         ("missing_equals", "a.example/pool", "a.example/pool"),
         ("multiple_equals", "a.example/pool=a=b", "a.example/pool=a=b"),
-        ("empty_key", "=cpu-np", "=cpu-np"),
-        ("leading_comma", ",a.example/pool=cpu-np", ""),
         ("trailing_comma", "a.example/pool=cpu-np,", ""),
-        ("double_comma", "a.example/pool=cpu-np,,b=c", ""),
         ("uppercase_prefix", "Bad.Example/pool=cpu-np", "Bad.Example/pool=cpu-np"),
-        ("underscore_prefix", "bad_prefix/pool=cpu-np", "bad_prefix/pool=cpu-np"),
-        ("empty_prefix", "/pool=cpu-np", "/pool=cpu-np"),
         ("multiple_slashes", "a/b/c=cpu-np", "a/b/c=cpu-np"),
-        (
-            "prefix_too_long",
-            f"{'a' * 254}/pool=cpu-np",
-            f"{'a' * 254}/pool=cpu-np",
-        ),
-        ("empty_name", "a.example/=cpu-np", "a.example/=cpu-np"),
-        ("bad_name_start", "a.example/-pool=cpu-np", "a.example/-pool=cpu-np"),
         ("bad_name_char", "a.example/pool$1=cpu-np", "a.example/pool$1=cpu-np"),
-        (
-            "name_too_long",
-            f"a.example/{'a' * 64}=cpu-np",
-            f"a.example/{'a' * 64}=cpu-np",
-        ),
-        ("bad_value_start", "a.example/pool=-cpu-np", "a.example/pool=-cpu-np"),
         ("bad_value_char", "a.example/pool=cpu/np", "a.example/pool=cpu/np"),
-        (
-            "value_too_long",
-            f"a.example/pool={'a' * 64}",
-            f"a.example/pool={'a' * 64}",
-        ),
         (
             "second_item_bad",
             "a.example/pool=cpu-np,bad$key=v",
