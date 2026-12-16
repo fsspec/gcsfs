@@ -205,8 +205,9 @@ def _job(env):
 
 
 def test_rcu_steps_run_after_provisioning_and_seeding_and_before_the_clock():
+    assert STEPS["check-cluster"]["waitFor"] == ["init-variables"]
+    assert STEPS["create-buckets"]["waitFor"] == ["check-cluster"]
     assert sorted(STEPS["rcu-stage"]["waitFor"]) == ["create-buckets", "create-cluster"]
-    assert STEPS["check-cluster"]["waitFor"] == ["create-cluster"]
     assert sorted(STEPS["seed-checkpoint"]["waitFor"]) == ["check-cluster", "rcu-stage"]
     assert STEPS["rcu-prepare-reads"]["waitFor"] == ["seed-checkpoint"]
     assert STEPS["run-workload"]["waitFor"] == ["rcu-prepare-reads"]

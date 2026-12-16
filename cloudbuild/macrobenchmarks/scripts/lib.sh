@@ -370,8 +370,9 @@ helm_uninstall_retry() {
     if out=$(helm uninstall "$@" 2>&1); then
       [[ -n "$out" ]] && printf '%s\n' "$out"
       return 0
+    else
+      rc=$?
     fi
-    rc=$?
     [[ -n "$out" ]] && printf '%s\n' "$out" >&2
     if printf '%s\n' "$out" | grep -qiE 'release: not found|not found'; then
       return 0
@@ -453,9 +454,8 @@ wait_for_jobset() {
   local err_file
   err_file=$(mktemp "${TMPDIR:-/tmp}/kubectl-err.XXXXXX")
   local suspend restarts start_epoch run_deadline effective_timeout evicted
-  local last_suspended_epoch poll_not_found window_start_epoch
+  local last_suspended_epoch="" poll_not_found window_start_epoch
   while true; do
-    last_suspended_epoch=""
     while true; do
       if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>"$err_file"); then
         not_found_polls=0
@@ -504,6 +504,7 @@ wait_for_jobset() {
         date -u -d "@${start_epoch}" +%Y-%m-%dT%H:%M:%SZ > "$start_time_file"
       fi
     fi
+    last_suspended_epoch=""
     run_deadline=$(( start_epoch + timeout_seconds ))
     if (( hard_deadline < run_deadline )); then
       run_deadline=$hard_deadline
@@ -571,6 +572,7 @@ wait_for_jobset() {
           return 1
         fi
         echo "JobSet $jobset was evicted (${evictions}/${max_evictions}); returning to queue to wait for re-admission..."
+        last_suspended_epoch=$(date +%s)
         evicted=true
         break
       fi

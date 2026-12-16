@@ -286,8 +286,10 @@ local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
 num_nodes = max(1, world_size // local_world_size)
 
 
-def require_declared_accelerator(declared: str, cuda_available: bool) -> None:
-    """Fail fast when ACCELERATOR disagrees with torch.cuda.is_available()."""
+def require_declared_accelerator(declared: str | None, cuda_available: bool) -> None:
+    """Fail fast when an explicit ACCELERATOR disagrees with torch.cuda.is_available()."""
+    if not declared:
+        return
     normalized = declared.lower()
     if normalized not in ("cpu", "gpu"):
         raise SystemExit(
@@ -310,7 +312,7 @@ def seed_compatible_state_dict(state_dict: dict, seed_target: str) -> dict:
 # See module docstring. Read as a bare module-level global everywhere below,
 # same as model_id, checkpoints_to_keep, etc.
 use_gpu = torch.cuda.is_available()
-require_declared_accelerator(os.getenv("ACCELERATOR", "cpu"), use_gpu)
+require_declared_accelerator(os.getenv("ACCELERATOR"), use_gpu)
 seed_target_accelerator = os.getenv("SEED_TARGET_ACCELERATOR", "")
 logging.info("use_gpu: %s", use_gpu)
 process_group_backend = "nccl" if use_gpu else "gloo"

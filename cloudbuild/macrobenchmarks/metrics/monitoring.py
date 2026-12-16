@@ -130,7 +130,16 @@ def reduce_points(values: list) -> tuple:
 
 
 def _build_request(
-    project, series, target, start_epoch, end_epoch, period, *, node_names=None
+    project,
+    series,
+    target,
+    start_epoch,
+    end_epoch,
+    period,
+    *,
+    node_names=None,
+    cluster=None,
+    namespace=None,
 ):
     """Build a list_time_series request.
 
@@ -163,6 +172,10 @@ def _build_request(
             f'AND resource.type = "{series.resource_type}" '
             f'AND resource.labels.pod_name = starts_with("{target}-workload-0-")'
         )
+        if cluster:
+            filter_ += f' AND resource.labels.cluster_name = "{cluster}"'
+        if namespace:
+            filter_ += f' AND resource.labels.namespace_name = "{namespace}"'
     return {
         "name": f"projects/{project}",
         "filter": filter_,
@@ -177,13 +190,30 @@ def _build_request(
     }
 
 
-def collect(client, *, project, run_id, start_epoch, end_epoch, period=60) -> list:
+def collect(
+    client,
+    *,
+    project,
+    run_id,
+    start_epoch,
+    end_epoch,
+    period=60,
+    cluster=None,
+    namespace=None,
+) -> list:
     """Collect SystemMetric rows for all per-pod SERIES; a failed series is skipped."""
     rows = []
     for series in SERIES:
         try:
             request = _build_request(
-                project, series, run_id, start_epoch, end_epoch, period
+                project,
+                series,
+                run_id,
+                start_epoch,
+                end_epoch,
+                period,
+                cluster=cluster,
+                namespace=namespace,
             )
             for ts in client.list_time_series(request):
                 pod_name = ts.resource.labels.get("pod_name", "")
@@ -341,6 +371,7 @@ def assemble_rows(
     cluster=None,
     metrics_project=None,
     node_names=None,
+    namespace=None,
     period=60,
 ) -> list:
     """Pod gauges + node capacity + per-bucket totals + du sizes, as one row list."""
@@ -356,6 +387,8 @@ def assemble_rows(
         start_epoch=start_epoch,
         end_epoch=end_epoch,
         period=period,
+        cluster=cluster,
+        namespace=namespace,
     )
     if cluster:
         rows += collect_node_capacity(
@@ -426,6 +459,10 @@ def main(argv=None) -> None:
         "--node-names",
         help="Comma-separated GKE node names; scopes node allocatable-capacity queries.",
     )
+    parser.add_argument(
+        "--namespace",
+        help="Kubernetes namespace; scopes pod Cloud Monitoring series.",
+    )
     parser.add_argument("--period", type=int, default=60)
     args = parser.parse_args(argv)
 
@@ -481,6 +518,7 @@ def main(argv=None) -> None:
             cluster=args.cluster,
             metrics_project=args.metrics_project,
             node_names=node_names,
+            namespace=args.namespace,
             period=args.period,
         )
         raw_store.write_system_metrics(rows, args.out_dir)

@@ -123,6 +123,9 @@ def test_require_declared_accelerator_mismatch():
 
     assert require_declared_accelerator("gpu", True) is None
     assert require_declared_accelerator("cpu", False) is None
+    # Standalone `torchrun` on a GPU host omits ACCELERATOR and auto-detects CUDA.
+    assert require_declared_accelerator(None, True) is None
+    assert require_declared_accelerator("", True) is None
 
 
 @pytest.mark.parametrize(

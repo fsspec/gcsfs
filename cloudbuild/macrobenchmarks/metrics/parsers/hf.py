@@ -146,11 +146,12 @@ def parse_entries(
         if m:
             rank = int(m.group(1))
             step = int(m.group(2))
-            if (step, rank) not in checkpoint_starts:
-                checkpoint_starts[(step, rank)] = {
-                    "start_time": float(m.group(3)),
-                    "path": m.group(4),
-                }
+            # Overwrite any prior unpaired start so an evicted attempt's
+            # straggler log never pairs with the re-admitted attempt's finish.
+            checkpoint_starts[(step, rank)] = {
+                "start_time": float(m.group(3)),
+                "path": m.group(4),
+            }
 
         m = re.search(CHECKPOINT_END_PATTERN, message)
         if m:
@@ -195,11 +196,11 @@ def parse_entries(
         m = re.search(CHECKPOINT_RESTORE_START_PATTERN, message)
         if m:
             rank = int(m.group(1))
-            if rank not in restore_starts:
-                restore_starts[rank] = {
-                    "start_time": float(m.group(2)),
-                    "path": m.group(3),
-                }
+            # Overwrite any prior unpaired start (see checkpoint_starts above).
+            restore_starts[rank] = {
+                "start_time": float(m.group(2)),
+                "path": m.group(3),
+            }
 
         m = re.search(CHECKPOINT_RESTORE_END_PATTERN, message)
         if m:

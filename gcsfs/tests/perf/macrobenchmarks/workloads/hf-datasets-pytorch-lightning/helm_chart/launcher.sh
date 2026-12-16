@@ -11,7 +11,7 @@ set -euo pipefail
 export PYTHONUNBUFFERED=1
 
 WORKLOAD_CONFIG_DIR="${WORKLOAD_CONFIG_DIR:-/workload/configs}"
-ACCELERATOR="${ACCELERATOR:-cpu}"
+export ACCELERATOR="${ACCELERATOR:-cpu}"
 SEED_TARGET_ACCELERATOR="${SEED_TARGET_ACCELERATOR:-}"
 
 # Fail fast on GPU pods if no NVIDIA device is visible, before any downloads or

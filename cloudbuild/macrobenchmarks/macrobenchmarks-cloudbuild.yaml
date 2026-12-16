@@ -113,6 +113,7 @@ steps:
       - "_CKPT_TO_KEEP=${_CKPT_TO_KEEP}"
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
       - "_MODEL_ID=${_MODEL_ID}"
+      - "_HF_TOKEN=${_HF_TOKEN}"
       - "_TRAINING_STRATEGY=${_TRAINING_STRATEGY}"
       - "_TENSOR_PARALLEL_SIZE=${_TENSOR_PARALLEL_SIZE}"
       - "_DATA_PARALLEL_SIZE=${_DATA_PARALLEL_SIZE}"
@@ -168,7 +169,7 @@ steps:
       - "_WORKLOAD=${_WORKLOAD}"
       - "_DATASET_PATH=${_DATASET_PATH}"
     args: ["cloudbuild/macrobenchmarks/scripts/create_buckets.sh"]
-    waitFor: ["init-variables"]
+    waitFor: ["check-cluster"]
 
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "create-cluster"
@@ -195,7 +196,7 @@ steps:
       - "_ZONE=${_ZONE}"
       - "_CLUSTER=${_CLUSTER}"
     args: ["cloudbuild/macrobenchmarks/scripts/check_cluster.sh"]
-    waitFor: ["create-cluster"]
+    waitFor: ["init-variables"]
 
   # *_rcu_* only: stage the dataset in the state the bucket type measures.
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"

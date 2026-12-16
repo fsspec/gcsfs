@@ -51,7 +51,8 @@ printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
     _write_exe(
         stub_dir / "torchrun",
         f"""#!/bin/bash
-printf 'NCCL_DEBUG=%s\\n' "${{NCCL_DEBUG:-}}" > "{torchrun_env_log}"
+printf 'ACCELERATOR=%s\\n' "${{ACCELERATOR:-}}" > "{torchrun_env_log}"
+printf 'NCCL_DEBUG=%s\\n' "${{NCCL_DEBUG:-}}" >> "{torchrun_env_log}"
 printf 'LOCAL_MODEL_PATH=%s\\n' "${{LOCAL_MODEL_PATH:-}}" >> "{torchrun_env_log}"
 printf 'ARGS=%s\\n' "$*" >> "{torchrun_env_log}"
 """,
@@ -154,10 +155,9 @@ def test_launcher_pins_image_torch_and_skips_cpu_index(
 
 def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
     image_pins = tmp_path / "image-pins.txt"
-    env, pip_log, _ = _setup_launcher_env(
+    env, pip_log, torchrun_env_log = _setup_launcher_env(
         tmp_path,
         include_nvidia_smi=False,
-        extra_env={"ACCELERATOR": "cpu"},
     )
     res = subprocess.run(
         ["bash", str(LAUNCHER)],
@@ -168,6 +168,7 @@ def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
         timeout=60,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "ACCELERATOR=cpu" in torchrun_env_log.read_text(encoding="utf-8")
 
     pip_calls = _read_pip_calls(pip_log)
     assert pip_calls[0] == (

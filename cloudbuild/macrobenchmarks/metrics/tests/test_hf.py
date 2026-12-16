@@ -319,3 +319,32 @@ def test_build_filter_adds_cluster_and_namespace_when_given():
         'resource.labels.cluster_name="c1" resource.labels.namespace_name="ns1"'
         in scoped_filter
     )
+
+
+def test_parse_entries_overwrites_orphaned_start_on_reattempt():
+    # An evicted attempt's unpaired start line must not poison the later
+    # attempt's save or restore duration when both fall in the log window.
+    stale_save_start = (
+        "Checkpoint Save : Rank: 0 : Step: 25 : Start time: 10.0 "
+        "seconds: Path: gs://b/ckpt/r/llama-00-25.ckpt"
+    )
+    stale_restore_start = (
+        "Checkpoint Restore Start : Rank : 0 : Start time: 5.0 "
+        "seconds : Path: gs://b/ckpt/r/llama-00-25.ckpt"
+    )
+    parsed = _parse(
+        [
+            stale_restore_start,
+            RESTORE_START,
+            RESTORE_END,
+            stale_save_start,
+            SAVE_START,
+            SAVE_END,
+        ]
+    )
+    assert len(parsed.restore_metrics[0]) == 1
+    assert parsed.restore_metrics[0][0].start_time == 50.0
+    assert parsed.restore_metrics[0][0].end_time == 58.0
+    assert len(parsed.write_metrics[0]) == 1
+    assert parsed.write_metrics[0][0].start_time == 100.0
+    assert parsed.write_metrics[0][0].end_time == 112.5

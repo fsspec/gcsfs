@@ -181,6 +181,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `_NAMESPACE` | `default` | Kubernetes namespace on the shared cluster (DNS label). |
 | `_KUEUE_QUEUE` | `""` | Kueue `LocalQueue` name for shared-cluster scheduling (empty disables Kueue). |
 | `_GPU_RDMA_CLAIM_TEMPLATE` | `""` | DRA `ResourceClaimTemplate` name for GPU RDMA NICs (empty disables DRA). |
+| `_GPUS_PER_NODE` | `8` | Physical GPUs per node on the shared GPU pool (enforces `_RANKS_PER_NODE <= _GPUS_PER_NODE` and full-node multi-node Kueue runs). |
 | `_SEED_MACHINE_TYPE` | `""` | Shared-cluster mode with seeding enabled: GCE instance type of the CPU node pool in `_ZONE` that runs `seed-checkpoint` (e.g. `n2d-standard-64`). |
 | `_SEED_NODES` | `""` | Shared-cluster mode with seeding enabled: node count for `seed-checkpoint`. |
 | `_SEED_RANKS_PER_NODE` | `""` | Shared-cluster mode with seeding enabled: ranks per node for `seed-checkpoint`. `_SEED_NODES × _SEED_RANKS_PER_NODE` must equal `_NODES × _RANKS_PER_NODE`. |
@@ -267,9 +268,9 @@ ephemeral CPU mode to **shared-cluster mode**, targeting an existing GKE cluster
   nodes.
 * **Cross-project metric scraping**: `scrape-metrics` queries Cloud Logging
   (scoped to the cluster name and `_NAMESPACE`) and pod/node Cloud Monitoring
-  series (node capacity scoped to the measured pods' node names) in the
-  cluster's project, while per-run GCS bucket metrics and sizes remain in the
-  build project.
+  series (pods scoped to the cluster name and `_NAMESPACE`; node capacity
+  scoped to the measured pods' node names) in the cluster's project, while
+  per-run GCS bucket metrics and sizes remain in the build project.
 
 ### Substitutions for a shared-cluster GPU run
 
@@ -286,10 +287,11 @@ these existing substitutions explicitly for a GPU run:
 | `_WORKLOAD_TIMEOUT_SECONDS` | At most `10800` (3 hours; `init-variables` rejects higher values). Also sets the pod label `declared-duration-minutes` (rounded up to whole minutes). |
 | `_ZONE` | Zone of the accelerator nodes (used for `topology.kubernetes.io/zone` and zonal bucket placement). |
 
-`_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set. On shared
-clusters, prefer staging weights in GCS (`_MODEL_ID=gs://...`) over setting
-`_HF_TOKEN`, because Helm release values (stored in ConfigMaps) and JobSet pod
-specs are readable by any user with read access in `_NAMESPACE`.
+`_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set. `_HF_TOKEN` is
+disallowed in shared-cluster mode (`init-variables` rejects non-empty values),
+because Helm release values (stored in ConfigMaps) and JobSet pod specs are
+readable by any user with read access in `_NAMESPACE`; stage weights in GCS and
+set `_MODEL_ID=gs://...` instead.
 
 **Image and NCCL compatibility**: the workload image's `torch` must be
 compatible with the NCCL the cluster provides to GPU pods (a cluster-provided

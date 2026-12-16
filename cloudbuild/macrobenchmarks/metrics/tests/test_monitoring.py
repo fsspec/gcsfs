@@ -589,7 +589,7 @@ def test_main_cross_project_and_node_name_scoping(monkeypatch, tmp_path):
 
     # Explicit node names scope k8s_node queries; pod/node use metrics_project,
     # while buckets and storage sizes stay on --project.
-    reqs = _run_main("--node-names", "n1,n2")
+    reqs = _run_main("--namespace", "ns1", "--node-names", "n1,n2")
     assert storage_projects == ["p"]
     pod_reqs = [
         r
@@ -599,7 +599,12 @@ def test_main_cross_project_and_node_name_scoping(monkeypatch, tmp_path):
     ]
     node_reqs = [r for r in reqs if 'resource.type = "k8s_node"' in r["filter"]]
     bucket_reqs = [r for r in reqs if 'resource.type = "gcs_bucket"' in r["filter"]]
-    assert pod_reqs and all(r["name"] == "projects/mp" for r in pod_reqs)
+    assert pod_reqs and all(
+        r["name"] == "projects/mp"
+        and 'resource.labels.cluster_name = "c1"' in r["filter"]
+        and 'resource.labels.namespace_name = "ns1"' in r["filter"]
+        for r in pod_reqs
+    )
     assert node_reqs and all(
         r["name"] == "projects/mp"
         and 'resource.labels.cluster_name = "c1"' in r["filter"]

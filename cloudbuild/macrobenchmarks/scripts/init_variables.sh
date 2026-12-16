@@ -167,8 +167,22 @@ if [ -n "${_CLUSTER:-}" ]; then
   if ! [[ "${_CLUSTER}" =~ ${CLUSTER_RE} ]]; then
     echo "ERROR: _CLUSTER must match <project>/<location>/<name> (got '${_CLUSTER}')."; exit 1
   fi
-  if ! [[ "${_GPUS_PER_NODE:-8}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: _GPUS_PER_NODE must be a positive integer (got '${_GPUS_PER_NODE:-8}')."; exit 1
+  IFS='/' read -r CLUSTER_PROJECT CLUSTER_LOCATION CLUSTER_NAME <<< "${_CLUSTER}"
+  if [[ "${CLUSTER_LOCATION}" != "${REGION}" && "${CLUSTER_LOCATION}" != "${REGION}-"* ]]; then
+    echo "ERROR: _CLUSTER location '${CLUSTER_LOCATION}' does not match _ZONE region '${REGION}' (got _CLUSTER='${_CLUSTER}', _ZONE='${_ZONE}')."; exit 1
+  fi
+  if [ -n "${_HF_TOKEN:-}" ]; then
+    echo "ERROR: _HF_TOKEN is not supported in shared-cluster mode (Helm ConfigMaps and JobSet specs are readable across the namespace); stage weights in GCS and set _MODEL_ID=gs://... instead."; exit 1
+  fi
+  GPUS_PER_NODE_VAL="${_GPUS_PER_NODE:-8}"
+  if ! [[ "${GPUS_PER_NODE_VAL}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: _GPUS_PER_NODE must be a positive integer (got '${GPUS_PER_NODE_VAL}')."; exit 1
+  fi
+  if (( _RANKS_PER_NODE > GPUS_PER_NODE_VAL )); then
+    echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) exceeds _GPUS_PER_NODE (${GPUS_PER_NODE_VAL})."; exit 1
+  fi
+  if [ -n "${_KUEUE_QUEUE:-}" ] && (( _NODES > 1 && _RANKS_PER_NODE < GPUS_PER_NODE_VAL )); then
+    echo "ERROR: _KUEUE_QUEUE with _NODES > 1 requires full nodes (_RANKS_PER_NODE=${_RANKS_PER_NODE} is below _GPUS_PER_NODE=${GPUS_PER_NODE_VAL})."; exit 1
   fi
   if [ "${ACCELERATOR}" != "gpu" ]; then
     echo "ERROR: shared-cluster mode currently requires _ACCELERATOR=gpu (got '${ACCELERATOR}')."; exit 1
@@ -269,7 +283,6 @@ printf 'export BRANCH_NAME=%q\n' "${SAFE_BRANCH}" >> "${BUILD_VARS_FILE}"
 printf 'export RUN_ID=%q\n' "${RUN_ID}" >> "${BUILD_VARS_FILE}"
 printf 'export SEED_RELEASE=%q\n' "${SEED_RELEASE}" >> "${BUILD_VARS_FILE}"
 if [ -n "${_CLUSTER:-}" ]; then
-  IFS='/' read -r CLUSTER_PROJECT CLUSTER_LOCATION CLUSTER_NAME <<< "${_CLUSTER}"
   DECLARED_DURATION_MINUTES=$(( (WORKLOAD_TIMEOUT_VAL + 59) / 60 ))
   BUILD_BUDGET="${BUILD_TIMEOUT_SECONDS:-86400}"
   BUILD_DEADLINE_EPOCH=$(( NOW_EPOCH + BUILD_BUDGET - 1800 ))

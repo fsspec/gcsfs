@@ -197,6 +197,14 @@ def test_cpu_seed_target_and_exclusive_node_without_single_pod_per_node():
             "needs full nodes",
         ),
         (
+            (
+                "accelerator=gpu",
+                "gpu.gpusPerNode=4",
+                "workload.ranksPerNode=8",
+            ),
+            "exceeds gpu.gpusPerNode=4",
+        ),
+        (
             ("accelerator=gpu", "workload.seedTargetAccelerator=gpu"),
             "workload.seedTargetAccelerator requires accelerator=cpu",
         ),
@@ -208,6 +216,7 @@ def test_cpu_seed_target_and_exclusive_node_without_single_pod_per_node():
     ids=[
         "invalid-accelerator",
         "partial-gpu-multinode-kueue",
+        "ranks-exceed-gpus-per-node",
         "seed-target-on-gpu",
         "seed-target-tpu",
     ],

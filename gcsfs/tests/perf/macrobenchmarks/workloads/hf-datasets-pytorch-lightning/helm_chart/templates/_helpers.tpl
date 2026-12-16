@@ -6,6 +6,9 @@
 {{- if eq $acc "gpu" -}}
   {{- $ranks := int (default 4 .Values.workload.ranksPerNode) -}}
   {{- $gpusPerNode := int .Values.gpu.gpusPerNode -}}
+  {{- if gt $ranks $gpusPerNode -}}
+    {{- fail (printf "workload.ranksPerNode=%d exceeds gpu.gpusPerNode=%d" $ranks $gpusPerNode) -}}
+  {{- end -}}
   {{- if and .Values.kueueQueue (gt (int .Values.workload.nodes) 1) (lt $ranks $gpusPerNode) -}}
     {{- fail (printf "kueueQueue with workload.nodes > 1 needs full nodes (workload.ranksPerNode=%d is below gpu.gpusPerNode=%d)" $ranks $gpusPerNode) -}}
   {{- end -}}

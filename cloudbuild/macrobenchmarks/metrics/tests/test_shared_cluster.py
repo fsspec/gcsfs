@@ -676,12 +676,13 @@ def test_wait_for_jobset_tolerates_transient_kubectl_errors(env):
 def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
     env, tmp_path
 ):
-    # Shared-cluster run-workload: admitted at epoch 1700000000, evicted,
-    # queued for 2 polls (1700000030, 1700000060), re-admitted before the
-    # 1700000090 poll, then completes. start_time.txt is anchored to the last
-    # suspended poll (1700000060 -> 2023-11-14T22:14:20Z) so logs emitted in
-    # the up-to-30s gap after admission are never clipped while evicted attempt
-    # 1 remains excluded, and MEASURED_NODE_NAMES is captured after completion.
+    # Shared-cluster run-workload: admitted at epoch 1700000000, evicted at
+    # 1700000030, queued for 2 polls (1700000060, 1700000090), re-admitted
+    # before the 1700000120 poll, then completes. start_time.txt is anchored to
+    # the last suspended poll (1700000090 -> 2023-11-14T22:14:50Z) so logs
+    # emitted in the up-to-30s gap after admission are never clipped while
+    # evicted attempt 1 remains excluded, and MEASURED_NODE_NAMES is captured
+    # after completion.
     Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export RUN_ID=buildid-test\n"
@@ -714,7 +715,7 @@ def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _failures(env) == []
     assert "JobSet buildid-test evictions: 1" in proc.stdout
-    expected_start = datetime.fromtimestamp(1700000060, tz=timezone.utc).strftime(
+    expected_start = datetime.fromtimestamp(1700000090, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
     assert (tmp_path / "start_time.txt").read_text().strip() == expected_start
@@ -731,6 +732,56 @@ def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
         and "nodeName" in c
     )
     assert node_query_idx > last_completed_idx
+
+
+def test_wait_for_jobset_fast_readmission_anchors_to_eviction_poll(env, tmp_path):
+    # Admitted at 1700000000, evicted at 1700000030, then re-admitted during the
+    # 30s sleep before Phase 1 polls again (1700000060). start_time.txt must
+    # stay anchored at 1700000030 rather than jumping to post-admission 1700000060.
+    start_file = tmp_path / "start_time.txt"
+    start_file.write_text("2023-11-14T22:13:00Z\n")
+    Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=1700020000\n"
+    )
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:false\n"
+        "completed:\nfailed:\nsuspend:true\nrestarts:0\n"
+        "suspend:false\n"
+        "completed:True\n"
+    )
+    proc, _ = _run_lib(
+        f"wait_for_jobset j run-workload 0 {start_file}",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="600",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "JobSet j evictions: 1" in proc.stdout
+    expected_start = datetime.fromtimestamp(1700000030, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    assert start_file.read_text().strip() == expected_start
+
+
+def test_helm_uninstall_retry_logs_actual_exit_code(env, tmp_path):
+    bin_dir = Path(env["PATH"].split(":", 1)[0])
+    counter = tmp_path / "helm_attempts.txt"
+    counter.write_text("0\n")
+    (bin_dir / "helm").write_text(
+        "#!/usr/bin/env bash\n"
+        f'n=$(cat "{counter}")\n'
+        "n=$((n + 1))\n"
+        f'echo "$n" > "{counter}"\n'
+        'if (( n == 1 )); then echo "Error: transient webhook" >&2; exit 42; fi\n'
+        "exit 0\n"
+    )
+    (bin_dir / "helm").chmod(0o755)
+    proc, _ = _run_lib("helm_uninstall_retry rel-1", env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "rc=42" in proc.stderr
+    assert "rc=0" not in proc.stderr
 
 
 # --- pipeline steps (shared cluster + CPU regression) ---------------------
@@ -824,6 +875,7 @@ def init_env(env):
 def shared_init_env(init_env):
     return {
         **init_env,
+        "_ZONE": "us-east1-b",
         "_CLUSTER": "cluster-proj/us-east1/c1",
         "_ACCELERATOR": "gpu",
         "_NAMESPACE": "ns1",
@@ -929,6 +981,28 @@ def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
         ("bad_kueue_queue", {"_KUEUE_QUEUE": "Bad_Queue"}),
         ("bad_rdma_template", {"_GPU_RDMA_CLAIM_TEMPLATE": "Bad_RDMA"}),
         ("bad_gpus_per_node", {"_GPUS_PER_NODE": "0"}),
+        (
+            "cluster_zone_region_mismatch",
+            {"_ZONE": "us-central1-a", "_CLUSTER": "cluster-proj/europe-west1/c1"},
+        ),
+        (
+            "ranks_exceed_gpus_per_node",
+            {"_GPUS_PER_NODE": "4", "_RANKS_PER_NODE": "8"},
+        ),
+        (
+            "partial_node_multinode_kueue",
+            {
+                "_NODES": "2",
+                "_RANKS_PER_NODE": "4",
+                "_GPUS_PER_NODE": "8",
+                "_KUEUE_QUEUE": "default",
+                "_SEED_NODES": "2",
+                "_SEED_RANKS_PER_NODE": "4",
+                "_TENSOR_PARALLEL_SIZE": "4",
+                "_DATA_PARALLEL_SIZE": "2",
+            },
+        ),
+        ("hf_token_disallowed_shared", {"_HF_TOKEN": "hf_super_secret_token"}),
         ("bad_infra_prefix", {"_INFRA_PREFIX": "bad.pfx"}),
         ("infra_prefix_too_long_shared", {"_INFRA_PREFIX": "a" * 26}),
         ("missing_machine_type", {"_MACHINE_TYPE": ""}),
@@ -951,6 +1025,7 @@ def test_init_shared_rejects(shared_init_env, case_id, overrides):
 
     assert proc.returncode == 1, f"{case_id}: expected failure, got 0: {proc.stdout}"
     assert "ERROR:" in proc.stdout
+    assert "hf_super_secret_token" not in (proc.stdout + proc.stderr)
     assert _calls(calls, "gcloud storage buckets") == []
 
 
@@ -1106,6 +1181,7 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path, node_n
     assert "--project test-project" in monitoring_call
     assert "--metrics-project cp" in monitoring_call
     assert "--cluster c" in monitoring_call
+    assert "--namespace ns" in monitoring_call
     assert f"--node-names {node_names}" in monitoring_call
     if not node_names:
         assert "MEASURED_NODE_NAMES is empty" in proc.stdout

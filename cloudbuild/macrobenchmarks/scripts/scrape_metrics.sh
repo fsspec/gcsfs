@@ -83,7 +83,7 @@ if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
   if [[ -z "${MEASURED_NODE_NAMES:-}" ]]; then
     echo "Warning: MEASURED_NODE_NAMES is empty in shared-cluster mode; skipping node capacity query (utilization columns will be N/A)."
   fi
-  MONITORING_SCOPE_ARGS=(--node-names "${MEASURED_NODE_NAMES:-}")
+  MONITORING_SCOPE_ARGS=(--namespace "$K8S_NAMESPACE" --node-names "${MEASURED_NODE_NAMES:-}")
 fi
 # Run the calculator over the current raw metrics into the summary file $1.
 run_calculate() {
