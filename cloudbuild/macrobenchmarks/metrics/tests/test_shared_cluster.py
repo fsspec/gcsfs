@@ -95,6 +95,9 @@ case "$*" in
     if [[ -n "${STUB_CAN_I_DENY:-}" && "$3 $4" =~ $STUB_CAN_I_DENY ]]; then
       ans="no"
     fi
+    if [[ -n "${STUB_CAN_I_WARN:-}" ]]; then
+      echo "Warning: the client version is newer than the server version" >&2
+    fi
     echo "$ans"
     [[ "$ans" == "yes" ]] || exit 1 ;;
   "get localqueues.kueue.x-k8s.io "*)
@@ -102,9 +105,13 @@ case "$*" in
       echo "Error from server (NotFound): localqueues.kueue.x-k8s.io \"$3\" not found" >&2
       exit 1
     fi
+    if [[ "${STUB_LOCALQUEUE:-}" == "error" ]]; then
+      echo "Error from server (InternalError): an error on the server" >&2
+      exit 1
+    fi
     echo "localqueue.kueue.x-k8s.io/$3" ;;
   "get pods "*"nodeName"*)
-    # $STUB_PODS holds one "<node>\t<startTime>" line per pod.
+    # $STUB_PODS holds one "<node>|<startTime>" line per pod.
     if [[ -n "${STUB_PODS_FAIL:-}" ]]; then
       echo 'Error from server (Forbidden): pods is forbidden' >&2
       exit 1
@@ -714,9 +721,9 @@ def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
         _SEED_CHECKPOINT="false",
         _WORKLOAD_TIMEOUT_SECONDS="600",
         STUB_PODS=(
-            f"node-final-1\t{_utc(1700000097)}\n"
-            f"node-final-2\t{_utc(1700000095)}\n"
-            f"node-final-1\t{_utc(1700000099)}"
+            f"node-final-1|{_utc(1700000097)}\n"
+            f"node-final-2|{_utc(1700000095)}\n"
+            f"node-final-1|{_utc(1700000099)}"
         ),
     )
 
@@ -773,7 +780,11 @@ def test_run_workload_window_starts_at_final_pods_when_eviction_is_never_polled(
         env,
         _SEED_CHECKPOINT="false",
         _WORKLOAD_TIMEOUT_SECONDS="600",
-        STUB_PODS=(f"node-a\t{_utc(1700001205)}\n" f"node-b\t{_utc(1700001200)}"),
+        STUB_PODS=(
+            f"node-a|{_utc(1700001205)}\n"
+            f"node-b|{_utc(1700001203)}\n"
+            f"|{_utc(1700001200)}"
+        ),
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -784,7 +795,7 @@ def test_run_workload_window_starts_at_final_pods_when_eviction_is_never_polled(
 
 @pytest.mark.parametrize(
     "pod_stub",
-    [{"STUB_PODS_FAIL": "1"}, {"STUB_PODS": ""}, {"STUB_PODS": "node-a\t"}],
+    [{"STUB_PODS_FAIL": "1"}, {"STUB_PODS": ""}, {"STUB_PODS": "node-a|"}],
     ids=["list-forbidden", "no-pods", "no-start-time"],
 )
 def test_run_workload_warns_and_keeps_poll_window_without_final_pod_times(
@@ -1126,6 +1137,16 @@ SHARED_CHECK_VARS = (
 )
 
 
+def test_check_cluster_accepts_yes_despite_kubectl_warnings(env):
+    # kubectl prints version-skew and deprecation warnings on stderr; they must
+    # not turn every "yes" into a missing permission.
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_CHECK_VARS)
+    proc, _ = _run_step("check-cluster", env, STUB_CAN_I_WARN="1", _KUEUE_QUEUE="q")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+
+
 def test_check_cluster_names_every_missing_permission_the_pipeline_needs(env):
     # create jobsets alone is not enough: Helm keeps its release in ConfigMaps,
     # the wait loop reads the JobSet, and run-workload lists the pods. Without
@@ -1157,9 +1178,16 @@ def test_check_cluster_names_every_missing_permission_the_pipeline_needs(env):
         ("q", {"STUB_LOCALQUEUE": "missing"}, 1, 1, "LocalQueue 'q'"),
         # Reading LocalQueues is optional RBAC: skip the lookup, do not fail.
         ("q", {"STUB_CAN_I_DENY": "localqueues"}, 0, 0, "skipping"),
+        ("q", {"STUB_LOCALQUEUE": "error"}, 0, 1, "WARNING"),
         ("", {"STUB_LOCALQUEUE": "missing"}, 0, 0, ""),
     ],
-    ids=["queue-exists", "queue-missing", "cannot-read-queues", "no-queue"],
+    ids=[
+        "queue-exists",
+        "queue-missing",
+        "cannot-read-queues",
+        "lookup-error",
+        "no-queue",
+    ],
 )
 def test_check_cluster_rejects_a_kueue_queue_that_does_not_exist(
     env, queue, stub, returncode, queue_lookups, message

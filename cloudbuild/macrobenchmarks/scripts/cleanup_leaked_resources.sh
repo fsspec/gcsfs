@@ -50,6 +50,8 @@ fi
 # whose build is still QUEUED or WORKING is kept too. Resource names end in the
 # first 8 characters of the owning build's ID. If the running builds cannot be
 # listed, only an age past the pipeline timeout proves the build has ended.
+# The list covers this build's Cloud Build region only, which is where every
+# build that uses this pipeline's worker pool runs.
 THRESHOLD=21600
 ONGOING_BUILD_IDS=""
 if [[ -z "${LOCATION:-}" ]] || ! ONGOING_BUILD_IDS=$(gcloud builds list --ongoing --limit=unlimited \

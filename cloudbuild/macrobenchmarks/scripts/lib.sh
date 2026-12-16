@@ -420,7 +420,7 @@ capture_final_attempt_pods() {
   MEASURED_NODE_NAMES=""
   for attempt in 1 2 3; do
     if pods=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" \
-        -o jsonpath='{range .items[*]}{.spec.nodeName}{"\t"}{.status.startTime}{"\n"}{end}') \
+        -o jsonpath='{range .items[*]}{.spec.nodeName}{"|"}{.status.startTime}{"\n"}{end}') \
         && [[ -n "$pods" ]]; then
       break
     fi
@@ -433,8 +433,8 @@ capture_final_attempt_pods() {
     echo "WARNING: could not list the pods of JobSet ${jobset} after 3 attempts; node names are unknown (utilization columns will be N/A) and the metrics window keeps its poll-based start." >&2
     return 0
   fi
-  MEASURED_NODE_NAMES=$(printf '%s\n' "$pods" | cut -f1 | awk 'NF && !seen[$0]++' | paste -sd, -)
-  while IFS=$'\t' read -r node started; do
+  MEASURED_NODE_NAMES=$(printf '%s\n' "$pods" | cut -d'|' -f1 | awk 'NF && !seen[$0]++' | paste -sd, -)
+  while IFS='|' read -r node started; do
     # RFC 3339 UTC timestamps of equal length order as plain strings.
     if [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
         && [[ -z "$earliest" || "$started" < "$earliest" ]]; then

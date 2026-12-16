@@ -41,7 +41,9 @@ for permission in "${REQUIRED_PERMISSIONS[@]}"; do
   # Unquoted on purpose: "<verb> <resource>" is two arguments.
   # shellcheck disable=SC2086
   answer=$(kubectl auth can-i ${permission} 2>&1 || true)
-  if [[ "${answer}" != "yes" ]]; then
+  # Allowed only when one output line is exactly "yes": kubectl may add
+  # warnings on stderr, and a denial can carry a reason after "no".
+  if ! grep -qx "yes" <<< "${answer}"; then
     MISSING_PERMISSIONS+=("${permission} (kubectl auth can-i returned: '${answer}')")
   fi
 done
