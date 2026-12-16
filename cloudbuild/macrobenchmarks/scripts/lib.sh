@@ -373,20 +373,30 @@ _fail_wait_jobset() {
   return 1
 }
 
-# Poll a JobSet until it reports Completed (return 0) or Failed/evicted/timeout
-# (record the failure in the ledger, dump diagnostics, return 1). Shared by the
-# seed-checkpoint and run-workload steps so the polling loop lives in one place.
+# Maximum number of Kueue evictions tolerated per JobSet in shared-cluster mode
+# before failing the step. Overridable via environment for tests.
+MAX_EVICTIONS="${MAX_EVICTIONS:-5}"
+
+# Poll a JobSet until it reports Completed (return 0) or Failed/timeout/too many
+# evictions (record the failure in the ledger, dump diagnostics, return 1).
+# Shared by the seed-checkpoint and run-workload steps so the polling loop lives
+# in one place.
 # In CPU mode (SHARED_CLUSTER != true), runs the single-phase poll loop (no
-# queue phase, no eviction check, no helm uninstall, ignoring reserve_seconds),
-# also stopping once date +%s reaches BUILD_DEADLINE_EPOCH when set.
-# In shared-cluster mode with BUILD_DEADLINE_EPOCH set, runs a two-phase wait:
-# phase 1 waits for Kueue admission (.spec.suspend != true) up to
-# BUILD_DEADLINE_EPOCH - reserve - run_timeout; phase 2 runs up to
-# min(run_timeout, BUILD_DEADLINE_EPOCH - reserve) and detects post-admission
-# eviction, uninstalling on failure.
-# Usage: wait_for_jobset <jobset-name> <step-id> [<reserve-seconds>]
+# queue phase, no eviction check, no helm uninstall, ignoring reserve_seconds
+# and start_time_file), also stopping once date +%s reaches BUILD_DEADLINE_EPOCH
+# when set.
+# In shared-cluster mode with BUILD_DEADLINE_EPOCH set, loops over:
+#   phase 1: wait for Kueue admission (.spec.suspend != true) up to
+#            BUILD_DEADLINE_EPOCH - reserve - run_timeout;
+#   phase 2: run up to min(run_timeout, BUILD_DEADLINE_EPOCH - reserve).
+# If Kueue evicts an admitted JobSet (.spec.suspend == true), returns to phase 1
+# up to MAX_EVICTIONS times; the next eviction (or any .status.restarts > 0 or
+# Failed condition) fails and uninstalls the release. When start_time_file is
+# given, stamps each admission's UTC time there so metrics cover only the final
+# attempt.
+# Usage: wait_for_jobset <jobset-name> <step-id> [<reserve-seconds>] [<start-time-file>]
 wait_for_jobset() {
-  local jobset="$1" step="$2" reserve_seconds="${3:-0}" complete failed i now
+  local jobset="$1" step="$2" reserve_seconds="${3:-0}" start_time_file="${4:-}" complete failed i now
   local timeout_seconds="${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}}"
   if [[ "${SHARED_CLUSTER:-false}" != "true" || -z "${BUILD_DEADLINE_EPOCH:-}" ]]; then
     local max_iterations=$(( (timeout_seconds + 29) / 30 ))
@@ -413,52 +423,82 @@ wait_for_jobset() {
 
   local hard_deadline=$(( BUILD_DEADLINE_EPOCH - reserve_seconds ))
   local queue_deadline=$(( hard_deadline - timeout_seconds ))
-  local suspend restarts
+  local max_evictions="${MAX_EVICTIONS:-5}"
+  local evictions=0
+  local suspend restarts start_epoch run_deadline effective_timeout evicted
   while true; do
-    if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null); then
-      if [[ "$suspend" != "true" ]]; then
+    while true; do
+      if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null); then
+        if [[ "$suspend" != "true" ]]; then
+          break
+        fi
+      fi
+      now=$(date +%s)
+      if (( now >= queue_deadline )); then
+        echo "JobSet $jobset evictions: ${evictions}"
+        _fail_wait_jobset "$jobset" "$step" "Timed out waiting in the queue for JobSet $jobset" true
+        return 1
+      fi
+      sleep 30
+    done
+
+    start_epoch=$(date +%s)
+    if [[ -n "$start_time_file" ]]; then
+      date -u -d "@${start_epoch}" +%Y-%m-%dT%H:%M:%SZ > "$start_time_file"
+    fi
+    run_deadline=$(( start_epoch + timeout_seconds ))
+    if (( hard_deadline < run_deadline )); then
+      run_deadline=$hard_deadline
+    fi
+    effective_timeout=$(( run_deadline - start_epoch ))
+    if (( effective_timeout < 0 )); then
+      effective_timeout=0
+    fi
+    echo "Waiting for JobSet $jobset to complete (timeout: ${effective_timeout}s)..."
+    evicted=false
+    while true; do
+      complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
+      failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
+      if [ "$complete" = "True" ]; then
+        echo "JobSet $jobset completed."
+        echo "JobSet $jobset evictions: ${evictions}"
+        return 0
+      fi
+      if [ "$failed" = "True" ]; then
+        echo "JobSet $jobset evictions: ${evictions}"
+        _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." true
+        return 1
+      fi
+      suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null || echo "")
+      restarts=$(kubectl get jobset "$jobset" -o jsonpath='{.status.restarts}' 2>/dev/null || echo "")
+      if [[ "$restarts" =~ ^[0-9]+$ && "$restarts" -gt 0 ]]; then
+        echo "JobSet $jobset evictions: ${evictions}"
+        _fail_wait_jobset "$jobset" "$step" "JobSet $jobset restarted after admission (restarts=${restarts})." true
+        return 1
+      fi
+      if [[ "$suspend" == "true" ]]; then
+        evictions=$(( evictions + 1 ))
+        if (( evictions > max_evictions )); then
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was evicted ${evictions} times (limit: ${max_evictions})." true
+          return 1
+        fi
+        echo "JobSet $jobset was evicted (${evictions}/${max_evictions}); returning to queue to wait for re-admission..."
+        evicted=true
         break
       fi
+      now=$(date +%s)
+      if (( now >= run_deadline )); then
+        break
+      fi
+      sleep 30
+    done
+    if [[ "$evicted" == "true" ]]; then
+      sleep 30
+      continue
     fi
-    now=$(date +%s)
-    if (( now >= queue_deadline )); then
-      _fail_wait_jobset "$jobset" "$step" "Timed out waiting in the queue for JobSet $jobset" true
-      return 1
-    fi
-    sleep 30
+    echo "JobSet $jobset evictions: ${evictions}"
+    _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${effective_timeout}s." true
+    return 1
   done
-
-  local start_epoch run_deadline effective_timeout
-  start_epoch=$(date +%s)
-  run_deadline=$(( start_epoch + timeout_seconds ))
-  if (( hard_deadline < run_deadline )); then
-    run_deadline=$hard_deadline
-  fi
-  effective_timeout=$(( run_deadline - start_epoch ))
-  if (( effective_timeout < 0 )); then
-    effective_timeout=0
-  fi
-  echo "Waiting for JobSet $jobset to complete (timeout: ${effective_timeout}s)..."
-  while true; do
-    complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
-    failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
-    if [ "$complete" = "True" ]; then echo "JobSet $jobset completed."; return 0; fi
-    if [ "$failed" = "True" ]; then
-      _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." true
-      return 1
-    fi
-    suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null || echo "")
-    restarts=$(kubectl get jobset "$jobset" -o jsonpath='{.status.restarts}' 2>/dev/null || echo "")
-    if [[ "$suspend" == "true" ]] || [[ "$restarts" =~ ^[0-9]+$ && "$restarts" -gt 0 ]]; then
-      _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was evicted after admission" true
-      return 1
-    fi
-    now=$(date +%s)
-    if (( now >= run_deadline )); then
-      break
-    fi
-    sleep 30
-  done
-  _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${effective_timeout}s." true
-  return 1
 }

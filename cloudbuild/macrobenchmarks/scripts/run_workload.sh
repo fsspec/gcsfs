@@ -44,7 +44,7 @@ helm install "$RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   --set workload.gradAccum="${_GRAD_ACCUM}" \
   --set workload.simulatedStepComputeSeconds="${_SIMULATED_STEP_COMPUTE_SECONDS}" \
   --set-string workload.scenario="${_SCENARIO:-}"
-if ! wait_for_jobset "$RUN_ID" run-workload 2700; then
+if ! wait_for_jobset "$RUN_ID" run-workload 2700 "${WORKSPACE_DIR}/start_time.txt"; then
   exit 1
 fi
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${WORKSPACE_DIR}/end_time.txt"

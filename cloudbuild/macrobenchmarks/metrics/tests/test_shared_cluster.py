@@ -553,25 +553,88 @@ def test_wait_for_jobset_long_queue_then_success(env):
     assert len([c for c in calls if c == "sleep 30"]) == 100
 
 
-def test_wait_for_jobset_fails_on_eviction(env):
+def test_wait_for_jobset_requeues_on_eviction_and_succeeds(env):
+    # Evicted once after running 60s (2 polls), then re-admitted with a fresh
+    # 90s run timeout, runs another 60s (2 polls), and completes. Total run
+    # time exceeds 90s, verifying the fresh run timeout after re-admission.
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
     )
-    # Phase 1: admitted (suspend:false). Phase 2: re-suspended (suspend:true).
-    Path(env["STUB_SEQ"]).write_text("suspend:false\nsuspend:true\n")
+    Path(env["STUB_SEQ"]).write_text(
+        # Attempt 1: admitted, 2 running polls (suspend:false), then evicted (suspend:true).
+        "suspend:false\n"
+        "completed:\nfailed:\nsuspend:false\nrestarts:0\n"
+        "completed:\nfailed:\nsuspend:false\nrestarts:0\n"
+        "completed:\nfailed:\nsuspend:true\nrestarts:0\n"
+        # Re-queued: 1 suspended poll, then re-admitted.
+        "suspend:true\n"
+        "suspend:false\n"
+        # Attempt 2: 2 running polls, then completed.
+        "completed:\nfailed:\nsuspend:false\nrestarts:0\n"
+        "completed:\nfailed:\nsuspend:false\nrestarts:0\n"
+        "completed:True\n"
+    )
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="90",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "evicted (1/5)" in proc.stdout
+    assert "JobSet j completed." in proc.stdout
+    assert "JobSet j evictions: 1" in proc.stdout
+    assert _failures(env) == []
+    assert "helm uninstall j" not in calls
+
+
+def test_wait_for_jobset_succeeds_at_eviction_cap_and_fails_above_cap(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
+    )
+    # Exactly at cap (MAX_EVICTIONS=2): 2 evictions then completes -> success.
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:false\ncompleted:\nsuspend:true\n"
+        "suspend:false\ncompleted:\nsuspend:true\n"
+        "suspend:false\ncompleted:True\n"
+    )
     proc, calls = _run_lib(
         "wait_for_jobset j run-workload",
         env,
         WORKLOAD_TIMEOUT_SECONDS="600",
+        MAX_EVICTIONS="2",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "evicted (1/2)" in proc.stdout
+    assert "evicted (2/2)" in proc.stdout
+    assert "JobSet j completed." in proc.stdout
+    assert "JobSet j evictions: 2" in proc.stdout
+    assert _failures(env) == []
+    assert "helm uninstall j" not in calls
+
+    # Exceeding cap (3rd eviction when MAX_EVICTIONS=2) -> fail + uninstall.
+    Path(env["STUB_LOG"]).unlink(missing_ok=True)
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:false\nsuspend:true\n"
+        "suspend:false\nsuspend:true\n"
+        "suspend:false\nsuspend:true\n"
+    )
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="600",
+        MAX_EVICTIONS="2",
     )
 
     assert proc.returncode == 1
-    assert "JobSet j was evicted after admission" in proc.stdout
+    assert "evicted 3 times (limit: 2)" in proc.stdout
+    assert "JobSet j evictions: 3" in proc.stdout
     assert _failures(env) == ["run-workload"]
     assert "helm uninstall j" in calls
 
 
-def test_wait_for_jobset_fails_on_restarts_eviction(env):
+def test_wait_for_jobset_fails_on_restarts(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
     )
@@ -584,9 +647,155 @@ def test_wait_for_jobset_fails_on_restarts_eviction(env):
     )
 
     assert proc.returncode == 1
-    assert "JobSet j was evicted after admission" in proc.stdout
+    assert "restarts=1" in proc.stdout
     assert _failures(env) == ["run-workload"]
     assert "helm uninstall j" in calls
+
+
+def test_wait_for_jobset_queue_deadline_during_requeue_fails(env):
+    # t0=10000, deadline=10900, run_timeout=600, reserve=0 -> queue_deadline=10300.
+    # Admitted immediately, then evicted, then stays suspended past queue_deadline.
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=10900\n"
+    )
+    Path(env["STUB_SEQ"]).write_text("suspend:false\nsuspend:true\n")
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="600",
+        STUB_SUSPEND_DEFAULT="true",
+    )
+
+    assert proc.returncode == 1
+    assert "evicted (1/5)" in proc.stdout
+    assert "Timed out waiting in the queue for JobSet j" in proc.stdout
+    assert "JobSet j evictions: 1" in proc.stdout
+    assert _failures(env) == ["run-workload"]
+    assert "helm uninstall j" in calls
+
+
+def test_wait_for_jobset_transient_kubectl_errors_during_run_phase(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
+    )
+    # Admitted, then 2 polls where all kubectl calls fail transiently, then completes.
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:false\n"
+        "completed:__FAIL__\nfailed:__FAIL__\nsuspend:__FAIL__\nrestarts:__FAIL__\n"
+        "completed:__FAIL__\nfailed:__FAIL__\nsuspend:__FAIL__\nrestarts:__FAIL__\n"
+        "completed:True\n"
+    )
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="600",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "JobSet j completed." in proc.stdout
+    assert "JobSet j evictions: 0" in proc.stdout
+    assert "was evicted" not in proc.stdout
+    assert _failures(env) == []
+    assert "helm uninstall j" not in calls
+
+
+def test_wait_for_jobset_completed_wins_over_concurrent_suspend(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
+    )
+    # Admitted, then JobSet completes even though suspend is concurrently true.
+    Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:True\nsuspend:true\n")
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="600",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "JobSet j completed." in proc.stdout
+    assert "JobSet j evictions: 0" in proc.stdout
+    assert "was evicted" not in proc.stdout
+    assert _failures(env) == []
+    assert "helm uninstall j" not in calls
+
+
+def test_wait_for_jobset_seed_evicted_without_start_time_file(env, tmp_path):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
+    )
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:false\ncompleted:\nsuspend:true\nsuspend:false\ncompleted:True\n"
+    )
+    proc, calls = _run_lib(
+        "wait_for_jobset seed-j seed-checkpoint 300",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="600",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "JobSet seed-j completed." in proc.stdout
+    assert "JobSet seed-j evictions: 1" in proc.stdout
+    assert not (tmp_path / "start_time.txt").exists()
+    assert "helm uninstall seed-j" not in calls
+
+
+def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
+    env, tmp_path
+):
+    # Shared-cluster run-workload: admitted at epoch 1700000000, evicted,
+    # queued for 2 polls (1700000030, 1700000060), re-admitted at 1700000090,
+    # then completes. start_time.txt must equal the final admission timestamp
+    # (1700000090 -> 2023-11-14T22:14:50Z) and MEASURED_NODE_NAMES must be
+    # captured after the final completion.
+    Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cp\n"
+        "export CLUSTER_LOCATION=us-east1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export DATASET_BUCKET=dataset-bucket\n"
+        "export RESULTS_BUCKET=results-bucket\n"
+        "export REGION=us-east1\n"
+        "export BUILD_DEADLINE_EPOCH=1700020000\n"
+    )
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:false\n"
+        "completed:\nfailed:\nsuspend:true\nrestarts:0\n"
+        "suspend:true\nsuspend:true\n"
+        "suspend:false\n"
+        "completed:True\n"
+    )
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _SEED_CHECKPOINT="false",
+        _WORKLOAD_TIMEOUT_SECONDS="600",
+        STUB_POD_NODES="node-final-1 node-final-2 node-final-1",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+    assert "JobSet buildid-test evictions: 1" in proc.stdout
+    expected_start = datetime.fromtimestamp(1700000090, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    assert (tmp_path / "start_time.txt").read_text().strip() == expected_start
+    assert (tmp_path / "end_time.txt").exists()
+    assert _build_var(env, "MEASURED_NODE_NAMES") == "node-final-1,node-final-2"
+    # Node capture must occur after the final Completed check (not before eviction).
+    last_completed_idx = max(
+        i for i, c in enumerate(calls) if 'Completed")].status}' in c
+    )
+    node_query_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if "kubectl get pods -l jobset.sigs.k8s.io/jobset-name=buildid-test" in c
+        and "nodeName" in c
+    )
+    assert node_query_idx > last_completed_idx
 
 
 def test_wait_for_jobset_transient_kubectl_error_during_queue_wait(env):

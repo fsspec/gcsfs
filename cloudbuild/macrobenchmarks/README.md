@@ -305,9 +305,16 @@ mismatch fails at `import torch` with an undefined NCCL symbol.
   (`.spec.suspend != true`).
 * **Queue timeout and eviction**: if a JobSet is never admitted in time to
   finish before the build deadline (leaving margin for scrape/cleanup, and for
-  the measured run when waiting on the seed), or if it is evicted after
-  admission (`.spec.suspend == true` or `.status.restarts > 0`), the step fails
-  and immediately uninstalls the Helm release.
+  the measured run when waiting on the seed), or if it fails or restarts
+  (`.status.restarts > 0`), the step fails and immediately uninstalls the Helm
+  release. If Kueue evicts an admitted JobSet (`.spec.suspend == true`), the
+  step leaves the suspended JobSet, per-run buckets, and generated seed
+  checkpoint in place and returns to the queue to wait for re-admission with a
+  fresh run timeout (still capped by the build deadline), up to 5 evictions;
+  the next eviction fails the step and uninstalls the release. The seed
+  checkpoint is reused on re-admission, the measurement window start is moved
+  to the final admission, and `MEASURED_NODE_NAMES` is captured after
+  completion so the metrics scrape covers only the final, completed attempt.
 
 ### Seeding on a CPU node pool
 
