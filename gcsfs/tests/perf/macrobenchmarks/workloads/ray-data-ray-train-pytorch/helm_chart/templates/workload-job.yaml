@@ -5,6 +5,7 @@
 {{- $useGpu := eq $acc "gpu" -}}
 {{- $useDra := and $useGpu (not (empty .Values.gpu.rdmaClaimTemplate)) -}}
 {{- $jobsetLabels := deepCopy (.Values.jobsetLabels | default dict) -}}
+{{- $deadline := int (.Values.activeDeadlineSeconds | default 0) -}}
 {{- if .Values.kueueQueue -}}
 {{- $_ := set $jobsetLabels "kueue.x-k8s.io/queue-name" (toString .Values.kueueQueue) -}}
 {{- end -}}
@@ -36,6 +37,9 @@ spec:
         completions: {{ $nodes }}
         backoffLimit: 0
         completionMode: Indexed
+        {{- if gt $deadline 0 }}
+        activeDeadlineSeconds: {{ $deadline }}
+        {{- end }}
         ttlSecondsAfterFinished: 43200
         template:
           metadata:

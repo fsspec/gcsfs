@@ -411,10 +411,19 @@ def test_shared_args_cap_job_runtime_above_the_run_timeout(env):
         _SEED_MACHINE_TYPE="n2d-standard-64",
         _KUEUE_QUEUE="q",
     )
-    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
-        jobset = _render_lightning_jobset(_collect_helm_args(fn_name, env, **overrides))
-        job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
-        assert job_spec["activeDeadlineSeconds"] == 5400 + 600, fn_name
+    charts = (
+        (_render_lightning_jobset, "hf-datasets-pytorch-lightning"),
+        (_render_ray_jobset, "ray-data-ray-train-pytorch"),
+    )
+    for render, workload in charts:
+        for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
+            helm_args = _collect_helm_args(
+                fn_name, env, _WORKLOAD=workload, **overrides
+            )
+            job_spec = render(helm_args)["spec"]["replicatedJobs"][0]["template"][
+                "spec"
+            ]
+            assert job_spec["activeDeadlineSeconds"] == 5400 + 600, (workload, fn_name)
 
 
 def test_cpu_args_leave_job_runtime_uncapped(env):
