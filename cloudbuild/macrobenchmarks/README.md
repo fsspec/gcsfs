@@ -265,7 +265,8 @@ ephemeral CPU mode to **shared-cluster mode**, targeting an existing GKE cluster
   Secrets access is needed), disables `workload.hostCachePath`, and labels every
   JobSet with `gcsfs-macrobench/infra-prefix=<infra-prefix>`. In shared-cluster
   mode, every release uninstall (`cleanup-helm`, `seed-checkpoint`,
-  `wait_for_jobset` on failure/timeout/eviction, and `cleanup-leaked-resources`)
+  `wait_for_jobset` on failure/timeout/eviction-limit, and
+  `cleanup-leaked-resources`)
   uses `helm uninstall --cascade=foreground --wait --timeout 10m` so accelerator
   pods terminate cleanly instead of being orphaned or force-deleted (TPU pods
   must never be force-deleted). `cleanup-leaked-resources` only reaps this
