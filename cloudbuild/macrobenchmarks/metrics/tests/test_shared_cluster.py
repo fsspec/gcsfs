@@ -495,6 +495,7 @@ def test_shared_args_render_ray_chart(env):
     helm_args = _collect_helm_args(
         "shared_workload_helm_args",
         env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
         _ACCELERATOR="gpu",
         _MACHINE_TYPE="a3-ultragpu-8g",
         _ZONE="us-central1-a",
@@ -528,13 +529,37 @@ def test_shared_args_render_ray_chart(env):
     assert env_map["USE_GPU"] == "true"
     assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env_map
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
+
+    lightning_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        _WORKLOAD="hf-datasets-pytorch-lightning",
+        _ACCELERATOR="gpu",
+        _MACHINE_TYPE="a3-ultragpu-8g",
+        _ZONE="us-central1-a",
+        _NODES="2",
+        _RANKS_PER_NODE="8",
+        _KUEUE_QUEUE="q",
+        _GPU_RDMA_CLAIM_TEMPLATE="rdma-tmpl",
+        _INFRA_PREFIX="pfx",
+    )
+    assert not any("overwriteExistingRun" in arg for arg in lightning_args)
 
 
 def test_shared_and_seed_args_enable_exclusive_node_on_ray_chart(env):
-    cpu_args = _collect_helm_args("shared_workload_helm_args", env)
+    cpu_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
+    )
     cpu_pod_tmpl = _render_ray_jobset(cpu_args)["spec"]["replicatedJobs"][0][
         "template"
     ]["spec"]["template"]
+    cpu_env_map = {
+        e["name"]: e.get("value") for e in cpu_pod_tmpl["spec"]["containers"][0]["env"]
+    }
+    assert cpu_env_map["OVERWRITE_EXISTING_RUN"] == "false"
     assert "gcsfs-macrobench/exclusive-node" not in (
         cpu_pod_tmpl["metadata"].get("labels") or {}
     )
@@ -592,6 +617,7 @@ def test_seed_args_render_ray_chart_on_cpu(env):
     helm_args = _collect_helm_args(
         "seed_workload_helm_args",
         env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
         _ACCELERATOR="gpu",
         _MACHINE_TYPE="a3-ultragpu-8g",
         _ZONE="us-central1-a",
@@ -628,6 +654,7 @@ def test_seed_args_render_ray_chart_on_cpu(env):
     assert env_map["SEED_TARGET_ACCELERATOR"] == "gpu"
     assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env_map
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
 
 

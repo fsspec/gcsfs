@@ -37,8 +37,12 @@ def _setup_launcher_env(
     _write_exe(
         stub_dir / "pip3",
         f"""#!/bin/bash
-if [[ "$1" == "list" && "$2" == "--format=freeze" ]]; then
-  printf 'torch==2.99.0a0+nv\\nnvidia-nccl-cu13==2.30.7\\nrequests==2.0\\n'
+if [[ "$1" == "list" && "$2" == "--format=columns" ]]; then
+  printf 'Package            Version      Editable project location\\n'
+  printf '------------------ ------------ -------------------------\\n'
+  printf 'torch              2.99.0a0+nv  /opt/pytorch/pytorch\\n'
+  printf 'nvidia-nccl-cu13   2.30.7\\n'
+  printf 'requests           2.0\\n'
   exit 0
 fi
 printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
@@ -170,9 +174,7 @@ def test_gpu_skips_cpu_requirements_and_pins_image_torch(tmp_path):
 
     assert image_pins.exists(), f"{image_pins} was not written"
     pins = image_pins.read_text(encoding="utf-8").splitlines()
-    assert "torch==2.99.0a0+nv" in pins
-    assert "nvidia-nccl-cu13==2.30.7" in pins
-    assert all("requests" not in line for line in pins)
+    assert pins == ["torch==2.99.0a0+nv", "nvidia-nccl-cu13==2.30.7"]
 
 
 def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
@@ -197,9 +199,7 @@ def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
 
     assert image_pins.exists(), f"{image_pins} was not written"
     pins = image_pins.read_text(encoding="utf-8").splitlines()
-    assert "torch==2.99.0a0+nv" in pins
-    assert "nvidia-nccl-cu13==2.30.7" in pins
-    assert all("requests" not in line for line in pins)
+    assert pins == ["torch==2.99.0a0+nv", "nvidia-nccl-cu13==2.30.7"]
 
 
 def test_use_gpu_standalone_pins_image_torch(tmp_path):
@@ -376,10 +376,46 @@ def test_gcs_model_prefers_host_cache_over_model_staging_root(tmp_path):
     assert f"LOCAL_MODEL_PATH={expected_model_dir}\n" in train_env
 
 
-def test_model_root_falls_back_to_workload_when_unset():
-    code = [
-        line.strip()
-        for line in LAUNCHER.read_text(encoding="utf-8").splitlines()
-        if not line.lstrip().startswith("#")
-    ]
-    assert 'model_root="${CACHE_ROOT:-${MODEL_STAGING_ROOT:-/workload}}/models"' in code
+def test_model_root_falls_back_to_workload_when_unset(tmp_path):
+    env, _, _ = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=False,
+        extra_env={
+            "ACCELERATOR": "cpu",
+            "USE_GPU": "false",
+            "JOB_COMPLETION_INDEX": "0",
+            "NNODES": "1",
+            "RANKS_PER_NODE": "1",
+            "PYTHON_MAIN": "x.py",
+            "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
+        },
+    )
+    stub_dir = tmp_path / "bin"
+    real_mkdir = shutil.which("mkdir")
+    assert real_mkdir is not None
+    model_root_log = tmp_path / "model_root.log"
+    _write_exe(stub_dir / "curl", "#!/bin/bash\nexit 0\n")
+    _write_exe(stub_dir / "gcloud", "#!/bin/bash\nexit 0\n")
+    _write_exe(stub_dir / "python3", "#!/bin/bash\nexit 0\n")
+    _write_exe(
+        stub_dir / "mkdir",
+        f"""#!/bin/bash
+for arg in "$@"; do
+  if [[ "$arg" == /workload/* ]]; then
+    printf '%s\\n' "$arg" > "{model_root_log}"
+    exit 42
+  fi
+done
+exec "{real_mkdir}" "$@"
+""",
+    )
+
+    res = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 42, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert model_root_log.read_text(encoding="utf-8").strip() == "/workload/models"

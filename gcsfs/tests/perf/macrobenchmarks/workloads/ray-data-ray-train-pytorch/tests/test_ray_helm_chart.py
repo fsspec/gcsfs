@@ -158,20 +158,25 @@ def test_declared_duration_is_a_pod_template_label():
 
 
 def test_jobset_labels_rendered():
-    resources = _render("jobsetLabels.gcsfs-macrobench/infra-prefix=pfx")
-    jobset = _jobset(resources)
+    resources = _render(
+        "jobsetLabels.gcsfs-macrobench/infra-prefix=pfx",
+        "jobsetLabels.123=num",
+        "jobsetLabels.true=val",
+    )
+    labels = _jobset(resources)["metadata"]["labels"]
 
-    assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert labels["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert labels["123"] == "num"
+    assert labels["true"] == "val"
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items())
 
 
 def test_release_namespace_is_used():
     resources = _render(namespace="ns1")
-    jobset = _jobset(resources)
-    service = _service(resources)
     env = _container_env(resources)
 
-    assert jobset["metadata"]["namespace"] == "ns1"
-    assert service["metadata"]["namespace"] == "ns1"
+    assert len(resources) >= 4
+    assert all(r["metadata"]["namespace"] == "ns1" for r in resources)
     assert ".ns1.svc." in env["RAY_HEAD_ADDRESS"]
 
 
@@ -214,6 +219,16 @@ def test_multinode_queue_requires_full_gpu_nodes():
         )
         assert result.returncode != 0
         assert "needs full nodes" in result.stderr
+
+    zero_ranks = _render_raw(
+        "accelerator=gpu",
+        "kueueQueue=q",
+        "workload.nodes=2",
+        "workload.ranksPerNode=0",
+        "gpu.gpusPerNode=4",
+    )
+    assert zero_ranks.returncode != 0
+    assert "workload.ranksPerNode=0 is below gpu.gpusPerNode=4" in zero_ranks.stderr
 
 
 def test_seed_target_only_on_cpu():

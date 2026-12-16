@@ -1014,19 +1014,61 @@ def _checkpoint_run_path(checkpoint_root, run_id):
     return target
 
 
+def _normalize_checkpoint_uri(uri: str) -> tuple[str, str]:
+    raw = uri.strip()
+    if "://" in raw:
+        scheme, rest = raw.split("://", 1)
+        scheme = scheme.lower()
+        if scheme == "gcs":
+            scheme = "gs"
+        if scheme == "file":
+            return "", posixpath.normpath(rest)
+        bucket, sep, path = rest.partition("/")
+        normalized = posixpath.normpath(f"{bucket}/{path}") if sep and path else bucket
+        return scheme, normalized.rstrip("/")
+    return "", posixpath.normpath(raw)
+
+
+def _checkpoint_load_overlaps_run_target(
+    checkpoint_write_path: str | None,
+    run_id: str,
+    checkpoint_load_path: str | None,
+) -> bool:
+    if not checkpoint_write_path or not checkpoint_load_path or not run_id:
+        return False
+    write_scheme, write_root = _normalize_checkpoint_uri(checkpoint_write_path)
+    load_scheme, load_path = _normalize_checkpoint_uri(checkpoint_load_path)
+    if write_scheme != load_scheme:
+        return False
+    target = _checkpoint_run_path(write_root, run_id)
+    return (
+        load_path == target
+        or load_path.startswith(f"{target}/")
+        or target.startswith(f"{load_path}/")
+    )
+
+
 def prepare_checkpoint_run(config):
     if config.checkpoint_load_path and config.overwrite_existing_run:
-        raise ValueError(
-            "OVERWRITE_EXISTING_RUN cannot be enabled for a checkpoint load"
-        )
+        if _checkpoint_load_overlaps_run_target(
+            config.checkpoint_write_path,
+            config.run_id,
+            config.checkpoint_load_path,
+        ):
+            raise ValueError(
+                "OVERWRITE_EXISTING_RUN cannot be enabled when CKPT_LOAD_PATH "
+                "overlaps the checkpoint write run directory"
+            )
     if not config.checkpoint_write_path:
         return
 
     filesystem, _, checkpoint_root = _checkpoint_storage(config.checkpoint_write_path)
     target = _checkpoint_run_path(checkpoint_root, config.run_id)
-    if config.checkpoint_load_path or not filesystem.exists(target):
+    if not filesystem.exists(target):
         return
     if not config.overwrite_existing_run:
+        if config.checkpoint_load_path:
+            return
         raise FileExistsError(
             f"checkpoint run already exists: {target}; set "
             "OVERWRITE_EXISTING_RUN=true to replace it"
@@ -1942,9 +1984,18 @@ class WorkloadConfig:
             raise ValueError("READ_CONCURRENCY must be unset or a positive integer")
         if self.checkpoint_upload_timeout_seconds <= 0:
             raise ValueError("CHECKPOINT_UPLOAD_TIMEOUT_SECONDS must be positive")
-        if self.checkpoint_load_path and self.overwrite_existing_run:
+        if (
+            self.checkpoint_load_path
+            and self.overwrite_existing_run
+            and _checkpoint_load_overlaps_run_target(
+                self.checkpoint_write_path,
+                self.run_id,
+                self.checkpoint_load_path,
+            )
+        ):
             raise ValueError(
-                "OVERWRITE_EXISTING_RUN cannot be enabled for a checkpoint load"
+                "OVERWRITE_EXISTING_RUN cannot be enabled when CKPT_LOAD_PATH "
+                "overlaps the checkpoint write run directory"
             )
         if self.torch_distributed_timeout_seconds <= 0:
             raise ValueError("TORCH_DISTRIBUTED_TIMEOUT_SECONDS must be positive")

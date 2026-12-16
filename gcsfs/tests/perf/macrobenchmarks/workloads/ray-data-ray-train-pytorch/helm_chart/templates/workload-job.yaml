@@ -21,7 +21,7 @@ metadata:
   {{- if $jobsetLabels }}
   labels:
     {{- range $k, $v := $jobsetLabels }}
-    {{ $k }}: {{ $v | toString | quote }}
+    {{ $k | toString | quote }}: {{ $v | toString | quote }}
     {{- end }}
   {{- end }}
 spec:

@@ -79,10 +79,11 @@ install_workload_requirements() {
   if [[ "$keep_image_torch" == "true" ]]; then
     # Keep the container image's torch + CUDA/NCCL stack intact (e.g. NGC
     # PyTorch) so requirements.txt and REQUIREMENTS cannot downgrade or replace it
-    # with an incompatible wheel.
+    # with an incompatible wheel. Emit `pkg==version` via `--format=columns` so
+    # direct-URL / editable entries (`pkg @ file:///...`) never break PIP_CONSTRAINT.
     local image_pins_file="${TMPDIR%/}/image-pins.txt"
-    pip3 list --format=freeze \
-      | awk '/^(torch|torchvision|torchaudio|triton|nvidia-[A-Za-z0-9_.-]+)(==| @ )/' \
+    pip3 list --format=columns \
+      | awk '$1 ~ /^(torch|torchvision|torchaudio|triton|nvidia-[A-Za-z0-9_.-]+)$/ && $2 != "" { print $1 "==" $2 }' \
       > "$image_pins_file"
     export PIP_CONSTRAINT="$image_pins_file"
   else

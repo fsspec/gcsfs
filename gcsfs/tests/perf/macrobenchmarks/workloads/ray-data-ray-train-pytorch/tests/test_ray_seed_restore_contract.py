@@ -5,11 +5,14 @@ from __future__ import annotations
 import ast
 import contextlib
 import dataclasses
+import datetime
 import os
 import pickle
+import posixpath
 import random
 import shutil
 import socket
+import sys
 import tempfile
 import types
 from pathlib import Path
@@ -538,14 +541,243 @@ def _load_clip_grad_norm():
     return ns["_clip_grad_norm"]
 
 
-def _mixed_mesh_clip_worker(rank: int, world_size: int, port: int) -> None:
+def _load_prepare_checkpoint_ns() -> dict:
+    source = TRAIN_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(TRAIN_SCRIPT))
+    wanted_defs = {
+        "_checkpoint_run_path",
+        "_normalize_checkpoint_uri",
+        "_checkpoint_load_overlaps_run_target",
+        "prepare_checkpoint_run",
+        "WorkloadConfig",
+    }
+    nodes = []
+    for node in tree.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            and node.name in wanted_defs
+        ):
+            nodes.append(node)
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "SUPPORTED_STRATEGIES"
+        ):
+            nodes.append(node)
+    found = {
+        node.name for node in nodes if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+    }
+    missing = wanted_defs - found
+    assert not missing, f"nodes not found in {TRAIN_SCRIPT.name}: {sorted(missing)}"
+
+    ns: dict = {
+        "dataclasses": dataclasses,
+        "os": os,
+        "posixpath": posixpath,
+    }
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), str(TRAIN_SCRIPT), "exec"), ns
+    )
+    return ns
+
+
+def test_restore_optimizer_runtime_flags_moves_step_to_parameter_device(monkeypatch):
+    ns = _load_sharded_checkpoint_ns(monkeypatch)
+    target_device = torch.device("meta")
+    moved_devices: list[torch.device] = []
+
+    class _FakeParam:
+        device = target_device
+
+    class _FakeStepTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls):
+            return torch.tensor(1.0).as_subclass(cls)
+
+        def to(self, device, *args, **kwargs):
+            moved_devices.append(device)
+            return torch.tensor(1.0, device=device)
+
+    param = _FakeParam()
+    step_tensor = _FakeStepTensor()
+    optimizer = types.SimpleNamespace(
+        param_groups=[
+            {"fused": None, "foreach": None, "capturable": False, "params": [param]}
+        ],
+        state={param: {"step": step_tensor}},
+    )
+    app_state = ns["CheckpointAppState"](
+        model=None,
+        optimizer=optimizer,
+        scheduler=None,
+        scaler=None,
+        metadata={},
+        state_dict_options=None,
+    )
+
+    # fused=False must restore flags without moving step.
+    app_state._restore_optimizer_runtime_flags(
+        [{"fused": False, "foreach": False, "capturable": True}]
+    )
+    assert optimizer.param_groups[0]["fused"] is False
+    assert optimizer.param_groups[0]["foreach"] is False
+    assert optimizer.param_groups[0]["capturable"] is True
+    assert moved_devices == []
+    assert optimizer.state[param]["step"] is step_tensor
+
+    # fused=True must restore flags and move step onto parameter.device.
+    app_state._restore_optimizer_runtime_flags(
+        [{"fused": True, "foreach": False, "capturable": False}]
+    )
+    assert optimizer.param_groups[0]["fused"] is True
+    assert moved_devices == [target_device]
+    assert optimizer.state[param]["step"].device == target_device
+
+
+def _make_workload_config(ns, **overrides):
+    defaults = dict(
+        run_id="buildid-1234",
+        dataset_path="gs://bucket/dataset",
+        model_id="gs://bucket/model",
+        local_model_path="/dev/shm/models/model",
+        checkpoint_write_path="gs://bucket/checkpoints",
+        checkpoint_load_path=None,
+        strategy="ddp",
+        nodes=1,
+        ranks_per_node=1,
+        max_steps=10,
+        epochs=1,
+        checkpoint_interval=5,
+        checkpoints_to_keep=1,
+        per_device_batch_size=2,
+        gradient_accumulation_steps=1,
+        dataloader_workers=1,
+        dataloader_prefetch_factor=1,
+        shuffle_buffer_size=0,
+        tensor_parallel_size=1,
+        data_parallel_size=1,
+        simulated_step_compute_seconds=0.0,
+        overwrite_existing_run=False,
+    )
+    defaults.update(overrides)
+    return ns["WorkloadConfig"](**defaults)
+
+
+def test_prepare_checkpoint_run_overwrites_stale_run_dir_with_external_seed():
+    ns = _load_prepare_checkpoint_ns()
+    existing = {
+        "bucket/checkpoints/buildid-1234",
+        "bucket/seed/buildid-1234-s/step-1.ckpt",
+    }
+    removed: list[tuple[str, bool]] = []
+
+    class _FakeFS:
+        def exists(self, path):
+            return path in existing
+
+        def rm(self, path, recursive=False):
+            removed.append((path, recursive))
+            existing.discard(path)
+
+    ns["_checkpoint_storage"] = lambda uri: (
+        _FakeFS(),
+        None,
+        uri.removeprefix("gs://").removeprefix("gcs://").rstrip("/"),
+    )
+
+    cfg = _make_workload_config(
+        ns,
+        checkpoint_write_path="gs://bucket/checkpoints",
+        checkpoint_load_path="gs://bucket/seed/buildid-1234-s/step-1.ckpt",
+        overwrite_existing_run=True,
+    )
+    cfg.validate()
+    ns["prepare_checkpoint_run"](cfg)
+
+    assert removed == [("bucket/checkpoints/buildid-1234", True)]
+    assert "bucket/seed/buildid-1234-s/step-1.ckpt" in existing
+
+
+@pytest.mark.parametrize(
+    "load_path",
+    [
+        "gs://bucket/checkpoints/buildid-1234/step-25.ckpt",
+        "gcs://bucket/checkpoints/buildid-1234/step-25.ckpt",
+        "gs://bucket/checkpoints/buildid-1234",
+        "gs://bucket/checkpoints",
+    ],
+)
+def test_overwrite_existing_run_rejects_overlapping_checkpoint_load_path(load_path):
+    ns = _load_prepare_checkpoint_ns()
+    removed: list[str] = []
+
+    class _FakeFS:
+        def exists(self, path):
+            return True
+
+        def rm(self, path, recursive=False):
+            removed.append(path)
+
+    ns["_checkpoint_storage"] = lambda uri: (_FakeFS(), None, "bucket/checkpoints")
+
+    cfg = _make_workload_config(
+        ns,
+        checkpoint_write_path="gs://bucket/checkpoints",
+        checkpoint_load_path=load_path,
+        overwrite_existing_run=True,
+    )
+    with pytest.raises(ValueError, match="OVERWRITE_EXISTING_RUN"):
+        cfg.validate()
+    with pytest.raises(ValueError, match="OVERWRITE_EXISTING_RUN"):
+        ns["prepare_checkpoint_run"](cfg)
+    assert removed == []
+
+
+def test_prepare_checkpoint_run_preserves_default_no_overwrite_semantics():
+    ns = _load_prepare_checkpoint_ns()
+    existing = {"bucket/checkpoints/buildid-1234"}
+
+    class _FakeFS:
+        def exists(self, path):
+            return path in existing
+
+        def rm(self, path, recursive=False):
+            existing.discard(path)
+
+    ns["_checkpoint_storage"] = lambda uri: (_FakeFS(), None, "bucket/checkpoints")
+
+    fresh_cfg = _make_workload_config(
+        ns,
+        checkpoint_load_path=None,
+        overwrite_existing_run=False,
+    )
+    with pytest.raises(FileExistsError, match="checkpoint run already exists"):
+        ns["prepare_checkpoint_run"](fresh_cfg)
+
+    resume_cfg = _make_workload_config(
+        ns,
+        checkpoint_load_path="gs://bucket/seed/buildid-1234-s/step-1.ckpt",
+        overwrite_existing_run=False,
+    )
+    ns["prepare_checkpoint_run"](resume_cfg)
+    assert "bucket/checkpoints/buildid-1234" in existing
+
+
+def _mixed_mesh_clip_worker(rank: int, world_size: int, store_path: str) -> None:
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Shard, distribute_tensor
 
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    if sys.platform == "linux":
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=60),
+    )
     try:
         mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "tp"))
         dp_mesh = mesh["dp"]
@@ -585,17 +817,18 @@ def _mixed_mesh_clip_worker(rank: int, world_size: int, port: int) -> None:
             atol=1e-4,
             rtol=1e-4,
         )
+        # Synchronize all ranks before tearing down Gloo subgroups so no rank
+        # destroys ProcessGroupGloo while another is finishing full_tensor().
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-def test_clip_grad_norm_handles_mixed_2d_and_1d_dtensor_meshes():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+def test_clip_grad_norm_handles_mixed_2d_and_1d_dtensor_meshes(tmp_path):
+    store_path = str(tmp_path / "dist_store")
     torch.multiprocessing.spawn(
         _mixed_mesh_clip_worker,
-        args=(4, port),
+        args=(4, store_path),
         nprocs=4,
         join=True,
     )

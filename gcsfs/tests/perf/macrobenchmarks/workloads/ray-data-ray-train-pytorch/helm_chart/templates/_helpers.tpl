@@ -14,7 +14,7 @@ gpu
 {{- end -}}
 {{- $acc := include "ray.accelerator" . -}}
 {{- if eq $acc "gpu" -}}
-  {{- $ranks := int (default 4 .Values.workload.ranksPerNode) -}}
+  {{- $ranks := int .Values.workload.ranksPerNode -}}
   {{- $gpusPerNode := int .Values.gpu.gpusPerNode -}}
   {{- if and .Values.kueueQueue (gt (int .Values.workload.nodes) 1) (lt $ranks $gpusPerNode) -}}
     {{- fail (printf "kueueQueue with workload.nodes > 1 needs full nodes (workload.ranksPerNode=%d is below gpu.gpusPerNode=%d)" $ranks $gpusPerNode) -}}
