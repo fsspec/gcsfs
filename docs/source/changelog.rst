@@ -39,10 +39,11 @@ Unreleased
   read timeout (with no limit on total transfer time) so stalled requests fail
   and retry automatically instead of hanging. Active transfers that keep
   receiving data continue uninterrupted. Passing
-  ``requests_timeout=aiohttp.ClientTimeout()`` restores unbounded waits (a
-  numeric ``requests_timeout`` sets a non-retried total timeout) (#1202).
-* When ``gcsfs`` checks a bucket's type, transient errors and rejected
-  credentials now raise an error after retries. Previously, ``gcsfs`` fell
+  ``requests_timeout=aiohttp.ClientTimeout()`` to ``GCSFileSystem()`` restores
+  unbounded waits (a numeric ``requests_timeout`` sets a non-retried total
+  timeout) (#1202).
+* When ``gcsfs`` checks a bucket's type, transient errors (after retries) and
+  rejected credentials now raise an error. Previously, ``gcsfs`` fell
   back to standard-bucket behavior on any failure, which broke Hierarchical
   Namespace (HNS) folder operations and slowed down local emulators.
   ``http://`` endpoints now skip this check, missing buckets fall back without
@@ -52,8 +53,8 @@ Unreleased
 * Folder renames on HNS buckets now time out after 300 seconds by default
   (``poll_timeout``), raising ``TimeoutError`` (``FSTimeoutError`` on sync
   calls) where renames previously waited without a limit. Passing
-  ``poll_timeout=None`` (or ``fast_lro_polling=False``) restores unbounded
-  waits (#1096).
+  ``poll_timeout=None`` to ``mv()`` (or ``fast_lro_polling=False`` to
+  ``GCSFileSystem()``) restores unbounded waits (#1096).
 * Calling ``sign()`` anonymously (without credentials) now raises
   ``ValueError`` instead of falling back to Application Default Credentials
   (#1192).
@@ -108,9 +109,9 @@ Unreleased
   ``pipe_file`` and Rapid Storage writes across standard, HNS, and Rapid
   Storage buckets (#1171).
 * Added a filesystem-level ``cache_type`` default on ``GCSFileSystem`` for
-  ``open()`` calls, and restored ``USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING=false``
-  (and ``use_experimental_adaptive_prefetching=False``) opt-out to
-  ``readahead`` (#1172, #1173).
+  ``open()`` calls, and restored opting out to ``readahead`` via
+  ``USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING=false`` or
+  ``open(..., use_experimental_adaptive_prefetching=False)`` (#1172, #1173).
 * Enforced TLS on anonymous gRPC connections to HTTPS endpoints (#1230).
 * Stripped auth tokens from error messages (#1189).
 * Fixed binary ``with`` blocks on Rapid Storage buckets to skip the closing
