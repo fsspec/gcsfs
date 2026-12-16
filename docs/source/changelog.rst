@@ -7,6 +7,11 @@ releasing in step with fsspec.
 Unreleased
 ----------
 
+* ``get()`` / ``get_file()`` on Zonal/RCU buckets with ``consistency="crc32c"``
+  now validates grown unfinalized downloads, and downloads whose metadata omits
+  ``crc32c``, against the MRD stream's ``crc32c`` when
+  ``object_metadata.checksums.crc32c`` is available instead of downgrading to
+  ``"size"`` or raising ``NotImplementedError``.
 * Replace optional ``crcmod`` dependency with direct ``google-crc32c>=1.6.0``
   for ``consistency="crc32c"`` (keeping the ``crc`` extra empty for backwards
   compatibility), and raise ``NotImplementedError`` instead of ``KeyError``

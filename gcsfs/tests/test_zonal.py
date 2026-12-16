@@ -5,6 +5,7 @@ These tests exercise gRPC rapid plane features (MRD, AAOW) and require a live Zo
 import asyncio
 import contextlib
 import io
+import logging
 import multiprocessing
 import os
 import pickle
@@ -27,6 +28,7 @@ from google.cloud.storage.asyncio.async_multi_range_downloader import (
 )
 from google.cloud.storage.exceptions import DataCorruption
 
+import gcsfs.checkers
 from gcsfs import caching, zb_hns_utils
 from gcsfs.extended_gcsfs import (
     ExtendedGcsFileSystem,
@@ -110,6 +112,7 @@ def gcs_bucket_mocks(request):
             side_effect=download_side_effect
         )
         mock_downloader.persisted_size = None
+        mock_downloader.object_metadata = None
         mock_downloader.bucket_name = "mock_bucket"
         mock_downloader.object_name = "mock_object"
 
@@ -1235,6 +1238,7 @@ async def create_mrd_side_effect(
     downloader = mock.Mock(spec=AsyncMultiRangeDownloader)
     downloader.download_ranges = mock.AsyncMock(side_effect=download_side_effect)
     downloader.persisted_size = len(file_data)
+    downloader.object_metadata = None
     downloader.close = mock.AsyncMock()
     downloader.bucket_name = "bucket"
     downloader.object_name = object_name
@@ -1899,6 +1903,74 @@ def test_generation_pinned_reads_after_overwrite_zb(extended_gcsfs, tmp_path):
     finally:
         with contextlib.suppress(FileNotFoundError):
             extended_gcsfs.rm_file(target)
+
+
+@requires_real_gcs
+@pytest.mark.skipif(
+    not hasattr(AsyncMultiRangeDownloader, "object_metadata"),
+    reason="Requires google-cloud-storage with AsyncMultiRangeDownloader.object_metadata",
+)
+@pytest.mark.parametrize(
+    "initial_size,append_size,checker_target",
+    [
+        pytest.param(
+            16 * 1024,
+            32 * 1024,
+            "gcsfs.extended_gcsfs.get_consistency_checker",
+            id="sequential_below_5mib",
+        ),
+        pytest.param(
+            2 * 1024 * 1024,
+            4 * 1024 * 1024,
+            "gcsfs.core.get_consistency_checker",
+            id="concurrent_above_5mib",
+        ),
+    ],
+)
+def test_get_file_grown_unfinalized_validates_stream_crc32c_live(
+    extended_gcsfs,
+    gcs_factory,
+    caplog,
+    tmp_path,
+    request,
+    initial_size,
+    append_size,
+    checker_target,
+):
+    """Test grown unfinalized downloads keep crc32c verification on a live RAPID bucket."""
+    _require_live_non_rcu_zonal(extended_gcsfs, request)
+    prefix = f"{TEST_ZONAL_BUCKET}/zonal/test/unfinalized_crc32c_{uuid.uuid4().hex}"
+    target = f"{prefix}/obj.bin"
+    initial = os.urandom(initial_size)
+    appended = os.urandom(append_size)
+    lpath = tmp_path / "downloaded.bin"
+    reader = gcs_factory(skip_instance_cache=True)
+
+    try:
+        with extended_gcsfs.open(target, "wb", finalize_on_close=False) as f:
+            f.write(initial)
+        reader.ls(prefix, detail=True)
+        cached = reader.info(target)
+        assert cached.get("timeFinalized") is None
+        assert cached["size"] < len(initial) + len(appended)
+        with extended_gcsfs.open(target, "ab", finalize_on_close=False) as f:
+            f.write(appended)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            mock.patch(
+                checker_target, wraps=gcsfs.checkers.get_consistency_checker
+            ) as spy_checker,
+        ):
+            reader.get_file(target, str(lpath), consistency="crc32c")
+
+        spy_checker.assert_called_with("crc32c")
+        assert all(c.args == ("crc32c",) for c in spy_checker.call_args_list)
+        assert "checking 'size' instead of 'crc32c'" not in caplog.text
+        assert lpath.read_bytes() == initial + appended
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            extended_gcsfs.rm(prefix, recursive=True)
 
 
 @pytest.mark.asyncio
