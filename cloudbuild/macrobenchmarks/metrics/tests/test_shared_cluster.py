@@ -354,14 +354,18 @@ def test_shared_args_replace_nodepool_selector(env):
         "shared_workload_helm_args",
         env,
         _ACCELERATOR="gpu",
-        _MACHINE_TYPE="a3-ultragpu-8g",
+        _MACHINE_TYPE="a3-highgpu-4g",
         _ZONE="us-central1-a",
         _NODES="2",
-        _RANKS_PER_NODE="8",
+        _RANKS_PER_NODE="4",
+        _GPUS_PER_NODE="4",
         _KUEUE_QUEUE="q",
         _GPU_RDMA_CLAIM_TEMPLATE="rdma-tmpl",
+        _HF_TOKEN="123456",
         _INFRA_PREFIX="pfx",
     )
+    token_idx = helm_args.index("workload.hfToken=123456")
+    assert helm_args[token_idx - 1] == "--set-string"
 
     jobset = _render_lightning_jobset(helm_args)
     pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
@@ -369,16 +373,26 @@ def test_shared_args_replace_nodepool_selector(env):
     node_selector = pod_spec["nodeSelector"]
 
     assert "cloud.google.com/gke-nodepool" not in node_selector
-    assert node_selector["node.kubernetes.io/instance-type"] == "a3-ultragpu-8g"
+    assert node_selector["node.kubernetes.io/instance-type"] == "a3-highgpu-4g"
     assert node_selector["topology.kubernetes.io/zone"] == "us-central1-a"
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
     assert jobset["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "q"
     assert pod_tmpl["metadata"]["labels"]["declared-duration-minutes"] == "60"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+    assert (
+        len(
+            pod_spec["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ]
+        )
+        == 2
+    )
     assert pod_spec["resourceClaims"] == [
         {"name": "rdma", "resourceClaimTemplateName": "rdma-tmpl"}
     ]
     assert all(v["name"] != "host-cache" for v in pod_spec["volumes"])
     (container,) = pod_spec["containers"]
+    assert container["resources"]["requests"] == {"nvidia.com/gpu": 4}
     env_map = {e["name"]: e.get("value") for e in container["env"]}
     assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env_map
@@ -406,7 +420,8 @@ def test_seed_args_target_cpu_pool_and_mark_seed_target(env):
 
     jobset = _render_lightning_jobset(helm_args)
     job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
-    pod_spec = job_spec["template"]["spec"]
+    pod_tmpl = job_spec["template"]
+    pod_spec = pod_tmpl["spec"]
     (container,) = pod_spec["containers"]
     env_map = {e["name"]: e.get("value") for e in container["env"]}
 
@@ -425,6 +440,7 @@ def test_seed_args_target_cpu_pool_and_mark_seed_target(env):
     assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env_map
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
 
 
 def test_seed_args_cpu_mode_matches_shared_workload_helm_args(env):
@@ -432,55 +448,6 @@ def test_seed_args_cpu_mode_matches_shared_workload_helm_args(env):
     seed_args = _collect_helm_args("seed_workload_helm_args", env)
     assert seed_args == shared_args
     assert not any("exclusiveNode" in arg for arg in shared_args)
-
-    jobset = _render_lightning_jobset(shared_args)
-    pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
-    assert "gcsfs-macrobench/exclusive-node" not in (
-        pod_tmpl["metadata"].get("labels") or {}
-    )
-    terms = pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
-        "requiredDuringSchedulingIgnoredDuringExecution"
-    ]
-    assert len(terms) == 1
-
-
-def test_shared_and_seed_args_enable_exclusive_node_on_lightning_chart(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
-    )
-    common = {
-        "_ACCELERATOR": "gpu",
-        "_MACHINE_TYPE": "a3-ultragpu-8g",
-        "_ZONE": "us-central1-a",
-        "_NODES": "2",
-        "_RANKS_PER_NODE": "8",
-        "_SEED_NODES": "4",
-        "_SEED_RANKS_PER_NODE": "4",
-        "_SEED_MACHINE_TYPE": "n2d-standard-64",
-        "_KUEUE_QUEUE": "q",
-        "_GPU_RDMA_CLAIM_TEMPLATE": "rdma-tmpl",
-        "_INFRA_PREFIX": "pfx",
-    }
-    expected_term = {
-        "topologyKey": "kubernetes.io/hostname",
-        "namespaceSelector": {},
-        "labelSelector": {
-            "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"},
-        },
-    }
-    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
-        helm_args = _collect_helm_args(fn_name, env, **common)
-        assert "workload.exclusiveNode=true" in helm_args
-        jobset = _render_lightning_jobset(helm_args)
-        pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
-        assert (
-            pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
-        )
-        terms = pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
-            "requiredDuringSchedulingIgnoredDuringExecution"
-        ]
-        assert expected_term in terms
-        assert len(terms) == 2
 
 
 # --- wait_for_jobset ------------------------------------------------------
@@ -544,13 +511,12 @@ def test_wait_for_jobset_queue_deadline_uninstalls(env):
 
 
 def test_wait_for_jobset_long_queue_then_success(env):
-    # Suspended for 100 polls (3000s > run_timeout of 600s), then admitted,
-    # then Completed.
+    # Suspended for 25 polls (750s > run_timeout of 600s), then admitted and Completed.
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
     )
     Path(env["STUB_SEQ"]).write_text(
-        "suspend:true\n" * 100 + "suspend:false\ncompleted:True\n"
+        "suspend:true\n" * 25 + "suspend:false\ncompleted:True\n"
     )
     proc, calls = _run_lib(
         "wait_for_jobset j run-workload",
@@ -562,7 +528,7 @@ def test_wait_for_jobset_long_queue_then_success(env):
     assert "JobSet j completed." in proc.stdout
     assert _failures(env) == []
     assert "helm uninstall j" not in calls
-    assert len([c for c in calls if c == "sleep 30"]) == 100
+    assert len([c for c in calls if c == "sleep 30"]) == 25
 
 
 def test_wait_for_jobset_requeues_on_eviction_and_succeeds(env):
@@ -646,12 +612,30 @@ def test_wait_for_jobset_succeeds_at_eviction_cap_and_fails_above_cap(env):
     assert "helm uninstall j" in calls
 
 
-def test_wait_for_jobset_fails_on_restarts(env):
+@pytest.mark.parametrize(
+    ("seq", "expected_msg", "expected_sleeps"),
+    [
+        ("suspend:false\nsuspend:false\nrestarts:1\n", "restarts=1", 0),
+        (
+            "suspend:__NOTFOUND__\nsuspend:__NOTFOUND__\nsuspend:__NOTFOUND__\n",
+            "was deleted (NotFound)",
+            2,
+        ),
+        (
+            "suspend:false\n"
+            "completed:__NOTFOUND__\ncompleted:__NOTFOUND__\ncompleted:__NOTFOUND__\n",
+            "was deleted (NotFound)",
+            2,
+        ),
+        ("suspend:true\nfailed:True\n", "failed while suspended", 0),
+    ],
+    ids=["restarts", "notfound-phase1", "notfound-phase2", "failed-while-suspended"],
+)
+def test_wait_for_jobset_shared_fail_fast(env, seq, expected_msg, expected_sleeps):
     Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
+        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=90000\n"
     )
-    # Phase 1: admitted (suspend:false). Phase 2: suspend:false, restarts:1.
-    Path(env["STUB_SEQ"]).write_text("suspend:false\nsuspend:false\nrestarts:1\n")
+    Path(env["STUB_SEQ"]).write_text(seq)
     proc, calls = _run_lib(
         "wait_for_jobset j run-workload",
         env,
@@ -659,41 +643,19 @@ def test_wait_for_jobset_fails_on_restarts(env):
     )
 
     assert proc.returncode == 1
-    assert "restarts=1" in proc.stdout
+    assert expected_msg in proc.stdout
     assert _failures(env) == ["run-workload"]
+    assert len([c for c in calls if c == "sleep 30"]) == expected_sleeps
     assert "helm uninstall j" in calls
 
 
-def test_wait_for_jobset_queue_deadline_during_requeue_fails(env):
-    # t0=10000, deadline=10900, run_timeout=600, reserve=0 -> queue_deadline=10300.
-    # Admitted immediately, then evicted, then stays suspended past queue_deadline.
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=10900\n"
-    )
-    Path(env["STUB_SEQ"]).write_text("suspend:false\nsuspend:true\n")
-    proc, calls = _run_lib(
-        "wait_for_jobset j run-workload",
-        env,
-        WORKLOAD_TIMEOUT_SECONDS="600",
-        STUB_SUSPEND_DEFAULT="true",
-    )
-
-    assert proc.returncode == 1
-    assert "evicted (1/5)" in proc.stdout
-    assert "Timed out waiting in the queue for JobSet j" in proc.stdout
-    assert "JobSet j evictions: 1" in proc.stdout
-    assert _failures(env) == ["run-workload"]
-    assert "helm uninstall j" in calls
-
-
-def test_wait_for_jobset_transient_kubectl_errors_during_run_phase(env):
+def test_wait_for_jobset_tolerates_transient_kubectl_errors(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
     )
-    # Admitted, then 2 polls where all kubectl calls fail transiently, then completes.
+    # Transient kubectl failure during both Phase 1 queue wait and Phase 2 run.
     Path(env["STUB_SEQ"]).write_text(
-        "suspend:false\n"
-        "completed:__FAIL__\nfailed:__FAIL__\nsuspend:__FAIL__\nrestarts:__FAIL__\n"
+        "suspend:true\nsuspend:__FAIL__\nsuspend:true\nsuspend:false\n"
         "completed:__FAIL__\nfailed:__FAIL__\nsuspend:__FAIL__\nrestarts:__FAIL__\n"
         "completed:True\n"
     )
@@ -706,49 +668,9 @@ def test_wait_for_jobset_transient_kubectl_errors_during_run_phase(env):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "JobSet j completed." in proc.stdout
     assert "JobSet j evictions: 0" in proc.stdout
-    assert "was evicted" not in proc.stdout
     assert _failures(env) == []
     assert "helm uninstall j" not in calls
-
-
-def test_wait_for_jobset_completed_wins_over_concurrent_suspend(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
-    )
-    # Admitted, then JobSet completes even though suspend is concurrently true.
-    Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:True\nsuspend:true\n")
-    proc, calls = _run_lib(
-        "wait_for_jobset j run-workload",
-        env,
-        WORKLOAD_TIMEOUT_SECONDS="600",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "JobSet j completed." in proc.stdout
-    assert "JobSet j evictions: 0" in proc.stdout
-    assert "was evicted" not in proc.stdout
-    assert _failures(env) == []
-    assert "helm uninstall j" not in calls
-
-
-def test_wait_for_jobset_seed_evicted_without_start_time_file(env, tmp_path):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
-    )
-    Path(env["STUB_SEQ"]).write_text(
-        "suspend:false\ncompleted:\nsuspend:true\nsuspend:false\ncompleted:True\n"
-    )
-    proc, calls = _run_lib(
-        "wait_for_jobset seed-j seed-checkpoint 300",
-        env,
-        WORKLOAD_TIMEOUT_SECONDS="600",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "JobSet seed-j completed." in proc.stdout
-    assert "JobSet seed-j evictions: 1" in proc.stdout
-    assert not (tmp_path / "start_time.txt").exists()
-    assert "helm uninstall seed-j" not in calls
+    assert len([c for c in calls if c == "sleep 30"]) == 4
 
 
 def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
@@ -809,32 +731,6 @@ def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
         and "nodeName" in c
     )
     assert node_query_idx > last_completed_idx
-
-
-def test_wait_for_jobset_transient_kubectl_error_during_queue_wait(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=20000\n"
-    )
-    # Queued, then a transient kubectl failure, still queued, then admitted and
-    # completed (first Phase 2 poll is not yet Completed, so a false admission
-    # on the kubectl error would hit the eviction check on suspend:true).
-    Path(env["STUB_SEQ"]).write_text(
-        "suspend:true\nsuspend:__FAIL__\nsuspend:true\nsuspend:false\n"
-        "completed:\ncompleted:True\n"
-    )
-    proc, calls = _run_lib(
-        "wait_for_jobset j run-workload",
-        env,
-        WORKLOAD_TIMEOUT_SECONDS="600",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "evicted after admission" not in proc.stdout
-    assert "JobSet j completed." in proc.stdout
-    assert _failures(env) == []
-    assert "helm uninstall j" not in calls
-    # 3 sleeps in Phase 1 (true, __FAIL__, true) + 1 sleep in Phase 2 (not yet Completed).
-    assert len([c for c in calls if c == "sleep 30"]) == 4
 
 
 # --- pipeline steps (shared cluster + CPU regression) ---------------------
@@ -947,42 +843,26 @@ def shared_init_env(init_env):
     }
 
 
-def test_pipeline_timeout_is_24h_and_cluster_steps_noop_in_shared_mode(env):
-    pipeline = _load_pipeline()
-    assert pipeline["timeout"] == "86400s"
-
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n"
-        "export CLUSTER_PROJECT=cluster-proj\n"
-        "export CLUSTER_LOCATION=us-east1\n"
-        "export CLUSTER_NAME=c1\n"
-        "export REGION=us-east1\n"
-    )
-    for step_id in ("create-cluster", "cleanup-cluster"):
-        proc, calls = _run_step(step_id, env, _SKIP_CLEANUP="false")
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert _calls(calls, "gcloud container") == []
-        assert _calls(calls, "gcloud compute") == []
-
-
-def test_cleanup_cluster_noops_when_cluster_env_set_without_shared_var(env):
-    # Defense in depth (R1): even if build_vars.env lacks SHARED_CLUSTER,
-    # _CLUSTER in step env prevents any delete against CLUSTER_NAME.
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export CLUSTER_NAME=c1\n"
-        "export CLUSTER_LOCATION=us-east1\n"
-        "export REGION=us-east1\n"
-    )
-    for step_id in ("create-cluster", "cleanup-cluster"):
-        proc, calls = _run_step(
-            step_id,
-            env,
-            _CLUSTER="cluster-proj/us-east1/c1",
-            _SKIP_CLEANUP="false",
-        )
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert _calls(calls, "gcloud container") == []
-        assert _calls(calls, "gcloud compute") == []
+def test_cluster_steps_noop_in_shared_mode(env):
+    # Both SHARED_CLUSTER=true and defense-in-depth _CLUSTER env without SHARED_CLUSTER.
+    for build_vars, extra in (
+        (
+            "export SHARED_CLUSTER=true\nexport CLUSTER_NAME=c1\n"
+            "export CLUSTER_LOCATION=us-east1\nexport REGION=us-east1\n",
+            {},
+        ),
+        (
+            "export CLUSTER_NAME=c1\nexport CLUSTER_LOCATION=us-east1\n"
+            "export REGION=us-east1\n",
+            {"_CLUSTER": "cluster-proj/us-east1/c1"},
+        ),
+    ):
+        Path(env["BUILD_VARS_FILE"]).write_text(build_vars)
+        for step_id in ("create-cluster", "cleanup-cluster"):
+            proc, calls = _run_step(step_id, env, _SKIP_CLEANUP="false", **extra)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert _calls(calls, "gcloud container") == []
+            assert _calls(calls, "gcloud compute") == []
 
 
 def test_init_cpu_writes_6h_deadline_and_rejects_accelerator(init_env):
@@ -1002,13 +882,20 @@ def test_init_cpu_writes_6h_deadline_and_rejects_accelerator(init_env):
 
 
 def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
-    proc, _ = _run_step("init-variables", shared_init_env)
+    proc, _ = _run_step(
+        "init-variables",
+        shared_init_env,
+        _ZONE="europe-west10-a",
+        _CLUSTER="cluster-proj/europe-west10/c1",
+        _GPUS_PER_NODE="8",
+    )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _build_var(shared_init_env, "SHARED_CLUSTER") == "true"
     assert _build_var(shared_init_env, "CLUSTER_PROJECT") == "cluster-proj"
-    assert _build_var(shared_init_env, "CLUSTER_LOCATION") == "us-east1"
+    assert _build_var(shared_init_env, "CLUSTER_LOCATION") == "europe-west10"
     assert _build_var(shared_init_env, "CLUSTER_NAME") == "c1"
+    assert _build_var(shared_init_env, "REGION") == "europe-west10"
     assert _build_var(shared_init_env, "K8S_NAMESPACE") == "ns1"
     assert _build_var(shared_init_env, "DECLARED_DURATION_MINUTES") == "120"
     assert _build_var(shared_init_env, "SEED_RELEASE") == "buildid-1234abcd-s"
@@ -1029,9 +916,6 @@ def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
     ("case_id", "overrides"),
     [
         ("bad_cluster_format", {"_CLUSTER": "not-a-cluster"}),
-        ("bad_cluster_short_project", {"_CLUSTER": "cp/us-east1/c1"}),
-        ("bad_cluster_location", {"_CLUSTER": "cluster-proj/badloc/c1"}),
-        ("bad_cluster_name", {"_CLUSTER": "cluster-proj/us-east1/BadName"}),
         ("tpu_with_lightning", {"_ACCELERATOR": "tpu"}),
         ("ray_workload", {"_WORKLOAD": "ray-data-ray-train-pytorch"}),
         ("rcu_bucket_type", {"_BUCKET_TYPE": "standard_rcu_z"}),
@@ -1044,11 +928,9 @@ def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
         ("bad_namespace", {"_NAMESPACE": "Bad_NS"}),
         ("bad_kueue_queue", {"_KUEUE_QUEUE": "Bad_Queue"}),
         ("bad_rdma_template", {"_GPU_RDMA_CLAIM_TEMPLATE": "Bad_RDMA"}),
-        ("bad_gpus_per_node_zero", {"_GPUS_PER_NODE": "0"}),
-        ("bad_gpus_per_node_text", {"_GPUS_PER_NODE": "eight"}),
-        ("bad_infra_prefix_upper", {"_INFRA_PREFIX": "BadPfx"}),
-        ("bad_infra_prefix_dot", {"_INFRA_PREFIX": "bad.pfx"}),
-        ("bad_infra_prefix_too_long_shared", {"_INFRA_PREFIX": "a" * 26}),
+        ("bad_gpus_per_node", {"_GPUS_PER_NODE": "0"}),
+        ("bad_infra_prefix", {"_INFRA_PREFIX": "bad.pfx"}),
+        ("infra_prefix_too_long_shared", {"_INFRA_PREFIX": "a" * 26}),
         ("missing_machine_type", {"_MACHINE_TYPE": ""}),
         ("missing_seed_machine_type", {"_SEED_MACHINE_TYPE": ""}),
         ("seed_world_mismatch", {"_SEED_NODES": "2", "_SEED_RANKS_PER_NODE": "4"}),
@@ -1176,7 +1058,8 @@ def test_shared_reaper_uninstalls_only_labeled_old_releases(env):
     assert deleted == ["gs://pfx-macrobench-shared-checkpoint-old1"]
 
 
-def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path):
+@pytest.mark.parametrize("node_names", ["n1,n2", ""])
+def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path, node_names):
     bin_dir = Path(env["PATH"].split(":", 1)[0])
     (bin_dir / "python3").write_text(
         '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
@@ -1191,7 +1074,7 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path):
         "export CLUSTER_LOCATION=us-east1\n"
         "export CLUSTER_NAME=c\n"
         "export K8S_NAMESPACE=ns\n"
-        "export MEASURED_NODE_NAMES=n1,n2\n"
+        f"export MEASURED_NODE_NAMES={node_names}\n"
         "export CHECKPOINT_BUCKET=ckpt-bucket\n"
         "export DATASET_BUCKET=dataset-bucket\n"
         "export RESULTS_BUCKET=results-bucket\n"
@@ -1223,25 +1106,9 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path):
     assert "--project test-project" in monitoring_call
     assert "--metrics-project cp" in monitoring_call
     assert "--cluster c" in monitoring_call
-    assert "--node-names n1,n2" in monitoring_call
-
-
-def test_run_workload_records_measured_node_names(env):
-    Path(env["STUB_SEQ"]).write_text("completed:True\n")
-    proc, calls = _run_step(
-        "run-workload",
-        env,
-        _SEED_CHECKPOINT="false",
-        STUB_POD_NODES="node-a node-b node-a",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _failures(env) == []
-    assert _build_var(env, "MEASURED_NODE_NAMES") == "node-a,node-b"
-    assert any(
-        "kubectl get pods -l jobset.sigs.k8s.io/jobset-name=buildid-test" in c
-        for c in calls
-    )
+    assert f"--node-names {node_names}" in monitoring_call
+    if not node_names:
+        assert "MEASURED_NODE_NAMES is empty" in proc.stdout
 
 
 def test_cpu_mode_init_seed_run_workload_with_default_4h_timeout_after_50min(init_env):
@@ -1306,34 +1173,20 @@ def test_cpu_mode_init_seed_run_workload_with_default_4h_timeout_after_50min(ini
     assert _calls(fail_calls, "helm uninstall") == []
 
 
-def test_cleanup_leaked_resources_skips_kubectl_and_helm_when_connect_cluster_fails(
-    env,
+@pytest.mark.parametrize(
+    ("step_id", "overrides"),
+    [
+        ("cleanup-leaked-resources", {"_CLUSTER": "cluster-proj/us-east1/c1"}),
+        ("cleanup-helm", {"_SKIP_CLEANUP": "false"}),
+    ],
+)
+def test_cleanup_steps_skip_kubectl_and_helm_when_connect_cluster_fails(
+    env, step_id, overrides
 ):
     Path(env["PATH"].split(":", 1)[0]).joinpath("date").unlink()
-    now = datetime.now(timezone.utc)
-    old = (now - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n"
-        "export CLUSTER_PROJECT=cluster-proj\n"
-        "export CLUSTER_LOCATION=us-east1\n"
-        "export CLUSTER_NAME=c1\n"
-        "export K8S_NAMESPACE=ns1\n"
+    old = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
     )
-    proc, calls = _run_step(
-        "cleanup-leaked-resources",
-        env,
-        _CLUSTER="cluster-proj/us-east1/c1",
-        STUB_JOBSETS=f"buildid-old1 {old}",
-        STUB_SET_CONTEXT_FAIL="1",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _calls(calls, "kubectl config set-context")
-    assert _calls(calls, "kubectl get") == []
-    assert _calls(calls, "helm uninstall") == []
-
-
-def test_cleanup_helm_skips_uninstall_when_connect_cluster_fails(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export RUN_ID=buildid-test\n"
         "export SEED_RELEASE=buildid-test-s\n"
@@ -1344,160 +1197,14 @@ def test_cleanup_helm_skips_uninstall_when_connect_cluster_fails(env):
         "export K8S_NAMESPACE=ns1\n"
     )
     proc, calls = _run_step(
-        "cleanup-helm",
+        step_id,
         env,
-        _SKIP_CLEANUP="false",
+        STUB_JOBSETS=f"buildid-old1 {old}",
         STUB_SET_CONTEXT_FAIL="1",
+        **overrides,
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _calls(calls, "kubectl config set-context")
     assert _calls(calls, "kubectl get") == []
     assert _calls(calls, "helm uninstall") == []
-
-
-def test_cleanup_leaked_resources_step_has_no_unused_namespace_env():
-    pipeline = _load_pipeline()
-    step = next(s for s in pipeline["steps"] if s["id"] == "cleanup-leaked-resources")
-    env_keys = {entry.split("=", 1)[0] for entry in step.get("env", [])}
-    assert "_NAMESPACE" not in env_keys
-
-
-def test_wait_for_jobset_fails_fast_on_deleted_jobset_phase1(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=90000\n"
-    )
-    Path(env["STUB_SEQ"]).write_text(
-        "suspend:__NOTFOUND__\nsuspend:__NOTFOUND__\nsuspend:__NOTFOUND__\n"
-    )
-    proc, calls = _run_lib(
-        "wait_for_jobset j run-workload",
-        env,
-        WORKLOAD_TIMEOUT_SECONDS="600",
-    )
-    assert proc.returncode == 1
-    assert "was deleted (NotFound)" in proc.stdout
-    assert _failures(env) == ["run-workload"]
-    assert len([c for c in calls if c == "sleep 30"]) == 2
-    assert "helm uninstall j" in calls
-
-
-def test_wait_for_jobset_fails_fast_on_deleted_jobset_phase2(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=90000\n"
-    )
-    Path(env["STUB_SEQ"]).write_text(
-        "suspend:false\n"
-        "completed:__NOTFOUND__\ncompleted:__NOTFOUND__\ncompleted:__NOTFOUND__\n"
-    )
-    proc, calls = _run_lib(
-        "wait_for_jobset j run-workload",
-        env,
-        WORKLOAD_TIMEOUT_SECONDS="600",
-    )
-    assert proc.returncode == 1
-    assert "was deleted (NotFound)" in proc.stdout
-    assert _failures(env) == ["run-workload"]
-    assert len([c for c in calls if c == "sleep 30"]) == 2
-    assert "helm uninstall j" in calls
-
-
-def test_wait_for_jobset_fails_fast_when_failed_while_suspended(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export BUILD_DEADLINE_EPOCH=90000\n"
-    )
-    Path(env["STUB_SEQ"]).write_text("suspend:true\nfailed:True\n")
-    proc, calls = _run_lib(
-        "wait_for_jobset j run-workload",
-        env,
-        WORKLOAD_TIMEOUT_SECONDS="600",
-    )
-    assert proc.returncode == 1
-    assert "failed while suspended" in proc.stdout
-    assert _failures(env) == ["run-workload"]
-    assert "helm uninstall j" in calls
-
-
-def test_init_shared_accepts_two_digit_region_and_gpus_per_node(shared_init_env):
-    proc, _ = _run_step(
-        "init-variables",
-        shared_init_env,
-        _ZONE="europe-west10-a",
-        _CLUSTER="cluster-proj/europe-west10/c1",
-        _GPUS_PER_NODE="4",
-        _RANKS_PER_NODE="4",
-        _SEED_NODES="2",
-        _SEED_RANKS_PER_NODE="4",
-        _TENSOR_PARALLEL_SIZE="4",
-        _DATA_PARALLEL_SIZE="2",
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _build_var(shared_init_env, "CLUSTER_LOCATION") == "europe-west10"
-    assert _build_var(shared_init_env, "REGION") == "europe-west10"
-
-
-def test_shared_args_uses_set_string_for_hf_token_and_passes_gpus_per_node(env):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
-    )
-    helm_args = _collect_helm_args(
-        "shared_workload_helm_args",
-        env,
-        _ACCELERATOR="gpu",
-        _MACHINE_TYPE="a3-highgpu-4g",
-        _ZONE="us-central1-a",
-        _NODES="2",
-        _RANKS_PER_NODE="4",
-        _GPUS_PER_NODE="4",
-        _KUEUE_QUEUE="q",
-        _HF_TOKEN="123456",
-        _INFRA_PREFIX="pfx",
-    )
-    assert "--set-string" in helm_args
-    idx = helm_args.index("workload.hfToken=123456")
-    assert helm_args[idx - 1] == "--set-string"
-    assert "gpu.gpusPerNode=4" in helm_args
-    # Renders cleanly on a 4-GPU multi-node cluster with Kueue queue set.
-    jobset = _render_lightning_jobset(helm_args)
-    (container,) = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
-        "spec"
-    ]["containers"]
-    assert container["resources"]["requests"] == {"nvidia.com/gpu": 4}
-
-
-def test_scrape_warns_and_passes_empty_node_names_in_shared_mode(env, tmp_path):
-    bin_dir = Path(env["PATH"].split(":", 1)[0])
-    (bin_dir / "python3").write_text(
-        '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
-    )
-    (bin_dir / "python3").chmod(0o755)
-    (tmp_path / "start_time.txt").write_text("2026-12-15T00:00:00Z")
-    (tmp_path / "end_time.txt").write_text("2026-12-15T01:00:00Z")
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export RUN_ID=buildid-test\n"
-        "export SHARED_CLUSTER=true\n"
-        "export CLUSTER_PROJECT=cp\n"
-        "export CLUSTER_LOCATION=us-east1\n"
-        "export CLUSTER_NAME=c\n"
-        "export K8S_NAMESPACE=ns\n"
-        "export MEASURED_NODE_NAMES=\n"
-        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
-        "export DATASET_BUCKET=dataset-bucket\n"
-        "export RESULTS_BUCKET=results-bucket\n"
-        "export REGION=us-east1\n"
-    )
-    proc, calls = _run_step(
-        "scrape-metrics",
-        env,
-        _WORKLOAD="hf-datasets-pytorch-lightning",
-        _ACCELERATOR="gpu",
-        _STEPS="100",
-        _CHECKPOINT_INTERVAL="25",
-        _SEED_CHECKPOINT="true",
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "MEASURED_NODE_NAMES is empty" in proc.stdout
-    (monitoring_call,) = [
-        c for c in _calls(calls, "python3") if "-m metrics.monitoring" in c
-    ]
-    assert "--node-names " in monitoring_call

@@ -223,6 +223,11 @@ def _bash_printf_q(value):
         ("wrong_run_prefix", "gs://ckpt-bucket/seed/other-run-s/model.ckpt"),
         ("non_ascii", "gs://ckpt-bucket/seed/buildid-test-s/café.ckpt"),
         ("bare_dot_ckpt", "gs://ckpt-bucket/seed/buildid-test-s/.ckpt"),
+        (
+            "multiple_unrelated_ckpts",
+            "gs://ckpt-bucket/seed/buildid-test-s/first.ckpt\n"
+            "gs://ckpt-bucket/seed/buildid-test-s/second.ckpt",
+        ),
     ],
 )
 def test_seed_checkpoint_rejects_crafted_or_invalid_ckpt_paths(
@@ -318,6 +323,9 @@ def test_seed_checkpoint_valid_ddp_and_fsdp_round_trip(
     assert _failures(env) == []
     assert build_vars.read_text().endswith(_bash_printf_q(expected_seed))
     assert _source_var(build_vars, "SEEDED_CKPT_PATH") == expected_seed
+    (seed_install,) = _calls(calls, "helm install ")
+    assert "--set workload.perDeviceBatch=8" in seed_install
+    assert "--set workload.gradAccum=1" in seed_install
     assert _calls(calls, "helm uninstall --wait buildid-test-s")
 
     proc, _ = _run_step(
@@ -386,21 +394,6 @@ def test_rcu_prepare_reads_cold_shell_escapes_seeded_ckpt_path(
     assert f"--set-string gcsfs.ckptLoadPath={expected_cold}" in install
 
 
-def test_seed_checkpoint_passes_per_device_batch_and_grad_accum(env):
-    ls_output = "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01.ckpt"
-    proc, calls = _run_step(
-        "seed-checkpoint",
-        env,
-        _PER_DEVICE_BATCH="2",
-        _GRAD_ACCUM="4",
-        STUB_LS=ls_output,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    (install,) = _calls(calls, "helm install ")
-    assert "--set workload.perDeviceBatch=2" in install
-    assert "--set workload.gradAccum=4" in install
-
-
 def test_seed_checkpoint_selects_latest_version_after_eviction(env):
     ls_output = "\n".join(
         [
@@ -416,20 +409,6 @@ def test_seed_checkpoint_selects_latest_version_after_eviction(env):
     assert _source_var(env["BUILD_VARS_FILE"], "SEEDED_CKPT_PATH") == (
         "gs://ckpt-bucket/seed/buildid-test-s/llama-epoch=00-step=01-v10.ckpt"
     )
-
-
-def test_seed_checkpoint_rejects_multiple_unrelated_ckpts(env):
-    ls_output = "\n".join(
-        [
-            "gs://ckpt-bucket/seed/buildid-test-s/first.ckpt",
-            "gs://ckpt-bucket/seed/buildid-test-s/second.ckpt",
-        ]
-    )
-    proc, _ = _run_step("seed-checkpoint", env, STUB_LS=ls_output)
-    assert proc.returncode != 0
-    assert "multiple unrelated seed checkpoints" in proc.stdout + proc.stderr
-    assert _failures(env) == ["seed-checkpoint"]
-    assert _source_var(env["BUILD_VARS_FILE"], "SEEDED_CKPT_PATH") is None
 
 
 def test_seed_checkpoint_retries_transient_helm_uninstall_error(env, tmp_path):

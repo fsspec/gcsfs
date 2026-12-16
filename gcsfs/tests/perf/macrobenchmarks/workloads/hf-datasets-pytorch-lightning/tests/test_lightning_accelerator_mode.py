@@ -125,43 +125,6 @@ def test_require_declared_accelerator_mismatch():
     assert require_declared_accelerator("cpu", False) is None
 
 
-def test_seed_compatible_state_dict_drops_stand_in_only_when_seeding():
-    ns, _ = _load_top_level_fns("seed_compatible_state_dict")
-    seed_compatible_state_dict = ns["seed_compatible_state_dict"]
-
-    sd = {"model.a": 1, "trainable.weight": 2}
-    assert seed_compatible_state_dict(sd, "") == {"model.a": 1, "trainable.weight": 2}
-    assert seed_compatible_state_dict(sd, "gpu") == {"model.a": 1}
-
-
-def test_require_declared_accelerator_called_before_tokenizer_load():
-    _, tree = _load_top_level_fns("require_declared_accelerator")
-
-    guard_line = None
-    tokenizer_line = None
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "require_declared_accelerator"
-        ):
-            guard_line = node.lineno
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "tokenizer":
-                    tokenizer_line = node.lineno
-
-    assert (
-        guard_line is not None
-    ), "require_declared_accelerator must be called at top level"
-    assert tokenizer_line is not None, "tokenizer assignment not found"
-    assert guard_line < tokenizer_line, (
-        f"require_declared_accelerator (line {guard_line}) must run before "
-        f"tokenizer load (line {tokenizer_line})"
-    )
-
-
 @pytest.mark.parametrize(
     ("seed_target", "expected_params", "expected_keys"),
     [

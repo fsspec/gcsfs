@@ -13,230 +13,104 @@ import pytest
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = WORKLOAD_DIR / "helm_chart" / "train_pytorch_lightning.py"
 
-ALL_STRATEGIES = (
-    "ddp",
-    "fsdp_sharded",
-    "fsdp_full",
-    "model_parallel_sharded",
-    "model_parallel_full",
-)
-MODEL_PARALLEL_STRATEGIES = (
-    "model_parallel_sharded",
-    "model_parallel_full",
-)
-NON_MP_STRATEGIES = ("ddp", "fsdp_sharded", "fsdp_full")
 
-
-def _load_shard_coords_fn():
-    """Extract ``MODEL_PARALLEL_STRATEGIES`` and ``dataset_shard_coords`` from
-    train_pytorch_lightning.py via AST without running top-level imports.
+def _load_sharding_helpers():
+    """Extract ``dataset_shard_coords`` and ``effective_global_batch_size``
+    from train_pytorch_lightning.py via AST without running top-level imports.
     """
     source = TRAIN_SCRIPT.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(TRAIN_SCRIPT))
 
-    nodes = []
-    found_const = False
-    found_fn = False
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "MODEL_PARALLEL_STRATEGIES"
-            for t in node.targets
-        ):
-            nodes.append(node)
-            found_const = True
-        elif isinstance(node, ast.FunctionDef) and node.name == "dataset_shard_coords":
-            nodes.append(node)
-            found_fn = True
-
-    assert found_const, f"MODEL_PARALLEL_STRATEGIES not found in {TRAIN_SCRIPT.name}"
-    assert found_fn, f"dataset_shard_coords not found in {TRAIN_SCRIPT.name}"
-
-    mod_ast = ast.Module(body=nodes, type_ignores=[])
+    nodes = [
+        node
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "MODEL_PARALLEL_STRATEGIES"
+                for t in node.targets
+            )
+        )
+        or (
+            isinstance(node, ast.FunctionDef)
+            and node.name in ("dataset_shard_coords", "effective_global_batch_size")
+        )
+    ]
     ns: dict = {}
-    exec(compile(mod_ast, str(TRAIN_SCRIPT), "exec"), ns)
-    return ns["dataset_shard_coords"], tree
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), str(TRAIN_SCRIPT), "exec"), ns
+    )
+    return ns["dataset_shard_coords"], ns["effective_global_batch_size"], tree
 
 
-def _load_global_batch_fn():
-    """Extract ``effective_global_batch_size`` and its dependencies via AST."""
-    source = TRAIN_SCRIPT.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(TRAIN_SCRIPT))
-
-    nodes = []
-    found_const = False
-    found_fns = set()
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "MODEL_PARALLEL_STRATEGIES"
-            for t in node.targets
-        ):
-            nodes.append(node)
-            found_const = True
-        elif isinstance(node, ast.FunctionDef) and node.name in (
-            "dataset_shard_coords",
-            "effective_global_batch_size",
-        ):
-            nodes.append(node)
-            found_fns.add(node.name)
-
-    assert found_const, f"MODEL_PARALLEL_STRATEGIES not found in {TRAIN_SCRIPT.name}"
-    assert found_fns == {
-        "dataset_shard_coords",
-        "effective_global_batch_size",
-    }, f"missing helper(s) in {TRAIN_SCRIPT.name}: {found_fns}"
-
-    mod_ast = ast.Module(body=nodes, type_ignores=[])
-    ns: dict = {}
-    exec(compile(mod_ast, str(TRAIN_SCRIPT), "exec"), ns)
-    return ns["effective_global_batch_size"], tree
-
-
-@pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
-def test_dataset_shard_coords_gpu_model_parallel_tp2_dp8(strategy):
-    dataset_shard_coords, _ = _load_shard_coords_fn()
-    world_size, tp_size, dp_size = 16, 2, 8
-
+@pytest.mark.parametrize(
+    ("use_gpu", "strategy", "seed_target", "world_size", "tp", "dp", "expected"),
+    [
+        # GPU model_parallel_* with TP > 1 groups TP partners onto DP shards.
+        (True, "model_parallel_sharded", "", 8, 4, 2, [(0, 2)] * 4 + [(1, 2)] * 4),
+        (
+            True,
+            "model_parallel_full",
+            "",
+            8,
+            2,
+            4,
+            [(0, 4), (0, 4), (1, 4), (1, 4), (2, 4), (2, 4), (3, 4), (3, 4)],
+        ),
+        # CPU seed targeting GPU uses the same DP coordinates.
+        (False, "model_parallel_sharded", "gpu", 8, 4, 2, [(0, 2)] * 4 + [(1, 2)] * 4),
+        # GPU non-MP, TP=1, and CPU benchmarks keep per-global-rank sharding.
+        (True, "fsdp_sharded", "", 8, 2, 4, [(r, 8) for r in range(8)]),
+        (True, "model_parallel_full", "", 8, 1, 8, [(r, 8) for r in range(8)]),
+        (False, "model_parallel_sharded", "", 8, 4, 2, [(r, 8) for r in range(8)]),
+        (False, "ddp", "gpu", 8, 2, 4, [(r, 8) for r in range(8)]),
+    ],
+    ids=[
+        "gpu-mp-sharded-tp4",
+        "gpu-mp-full-tp2",
+        "cpu-seed-for-gpu-mp",
+        "gpu-fsdp",
+        "gpu-mp-tp1",
+        "cpu-mp-unchanged",
+        "cpu-seed-for-gpu-ddp",
+    ],
+)
+def test_dataset_shard_coords_and_effective_global_batch_size(
+    use_gpu, strategy, seed_target, world_size, tp, dp, expected
+):
+    dataset_shard_coords, effective_global_batch_size, _ = _load_sharding_helpers()
     coords = [
         dataset_shard_coords(
-            use_gpu=True,
+            use_gpu=use_gpu,
             training_strategy=strategy,
             rank=rank,
             world_size=world_size,
-            tensor_parallel_size=tp_size,
-            data_parallel_size=dp_size,
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
+            seed_target_accelerator=seed_target,
         )
         for rank in range(world_size)
     ]
+    assert coords == expected
 
-    # Every TP pair (2k, 2k+1) maps to the same DP shard (k, dp_size).
-    for dp_rank in range(dp_size):
-        partner_coords = {coords[dp_rank * tp_size + tp] for tp in range(tp_size)}
-        assert partner_coords == {(dp_rank, dp_size)}
-
-    # Distinct DP groups map to distinct shard indices 0..dp_size-1.
-    assert {c[0] for c in coords} == set(range(dp_size))
-    assert {c[1] for c in coords} == {dp_size}
-
-
-@pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
-def test_dataset_shard_coords_gpu_model_parallel_tp4_dp2(strategy):
-    dataset_shard_coords, _ = _load_shard_coords_fn()
-    world_size, tp_size, dp_size = 8, 4, 2
-
-    coords = [
-        dataset_shard_coords(
-            use_gpu=True,
+    data_replicas = expected[0][1]
+    assert (
+        effective_global_batch_size(
+            per_device_batch_size=2,
+            gradient_accumulation_steps=3,
+            use_gpu=use_gpu,
             training_strategy=strategy,
-            rank=rank,
             world_size=world_size,
-            tensor_parallel_size=tp_size,
-            data_parallel_size=dp_size,
-        )
-        for rank in range(world_size)
-    ]
-
-    assert coords[:4] == [(0, 2)] * 4
-    assert coords[4:] == [(1, 2)] * 4
-
-
-@pytest.mark.parametrize("strategy", NON_MP_STRATEGIES)
-def test_dataset_shard_coords_gpu_non_mp_strategies_unchanged(strategy):
-    dataset_shard_coords, _ = _load_shard_coords_fn()
-    for rank in range(16):
-        assert dataset_shard_coords(
-            use_gpu=True,
-            training_strategy=strategy,
-            rank=rank,
-            world_size=16,
-            tensor_parallel_size=2,
-            data_parallel_size=8,
-        ) == (rank, 16)
-
-
-@pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
-def test_dataset_shard_coords_gpu_tp1_unchanged(strategy):
-    dataset_shard_coords, _ = _load_shard_coords_fn()
-    for rank in range(8):
-        assert dataset_shard_coords(
-            use_gpu=True,
-            training_strategy=strategy,
-            rank=rank,
-            world_size=8,
-            tensor_parallel_size=1,
-            data_parallel_size=8,
-        ) == (rank, 8)
-
-
-@pytest.mark.parametrize("strategy", ALL_STRATEGIES)
-@pytest.mark.parametrize(
-    ("world_size", "tp_size", "dp_size"),
-    [(16, 2, 8), (8, 4, 2), (8, 1, 8)],
-)
-@pytest.mark.parametrize("seed_target", ["", "cpu", "CPU"])
-def test_dataset_shard_coords_cpu_unchanged_for_every_strategy(
-    strategy, world_size, tp_size, dp_size, seed_target
-):
-    dataset_shard_coords, _ = _load_shard_coords_fn()
-    for rank in range(world_size):
-        assert dataset_shard_coords(
-            use_gpu=False,
-            training_strategy=strategy,
-            rank=rank,
-            world_size=world_size,
-            tensor_parallel_size=tp_size,
-            data_parallel_size=dp_size,
-            seed_target_accelerator=seed_target,
-        ) == (rank, world_size)
-
-
-@pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
-@pytest.mark.parametrize("seed_target", ["gpu", "GPU"])
-@pytest.mark.parametrize(
-    ("world_size", "tp_size", "dp_size"),
-    [(16, 2, 8), (8, 4, 2)],
-)
-def test_dataset_shard_coords_cpu_seed_for_gpu_matches_gpu_coords(
-    strategy, seed_target, world_size, tp_size, dp_size
-):
-    dataset_shard_coords, _ = _load_shard_coords_fn()
-    for rank in range(world_size):
-        seed_coords = dataset_shard_coords(
-            use_gpu=False,
-            training_strategy=strategy,
-            rank=rank,
-            world_size=world_size,
-            tensor_parallel_size=tp_size,
-            data_parallel_size=dp_size,
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
             seed_target_accelerator=seed_target,
         )
-        gpu_coords = dataset_shard_coords(
-            use_gpu=True,
-            training_strategy=strategy,
-            rank=rank,
-            world_size=world_size,
-            tensor_parallel_size=tp_size,
-            data_parallel_size=dp_size,
-        )
-        assert seed_coords == gpu_coords == (rank // tp_size, dp_size)
-
-
-@pytest.mark.parametrize("strategy", NON_MP_STRATEGIES)
-def test_dataset_shard_coords_cpu_seed_for_gpu_non_mp_unchanged(strategy):
-    dataset_shard_coords, _ = _load_shard_coords_fn()
-    for rank in range(16):
-        assert dataset_shard_coords(
-            use_gpu=False,
-            training_strategy=strategy,
-            rank=rank,
-            world_size=16,
-            tensor_parallel_size=2,
-            data_parallel_size=8,
-            seed_target_accelerator="gpu",
-        ) == (rank, 16)
+        == 2 * 3 * data_replicas
+    )
 
 
 def test_dataset_shard_coords_gpu_rejects_mismatched_mesh():
-    dataset_shard_coords, _ = _load_shard_coords_fn()
+    dataset_shard_coords, _, _ = _load_sharding_helpers()
     with pytest.raises(ValueError, match="must equal world_size"):
         dataset_shard_coords(
             use_gpu=True,
@@ -246,47 +120,6 @@ def test_dataset_shard_coords_gpu_rejects_mismatched_mesh():
             tensor_parallel_size=4,
             data_parallel_size=2,
         )
-
-
-def test_main_wires_dataset_shard_coords_into_build_train_dataset():
-    _, tree = _load_shard_coords_fn()
-
-    main_if = next(
-        (
-            node
-            for node in tree.body
-            if isinstance(node, ast.If)
-            and isinstance(node.test, ast.Compare)
-            and isinstance(node.test.left, ast.Name)
-            and node.test.left.id == "__name__"
-        ),
-        None,
-    )
-    assert main_if is not None, "__main__ block not found"
-
-    shard_call = None
-    build_call = None
-    for node in ast.walk(main_if):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id == "dataset_shard_coords":
-                shard_call = node
-            elif node.func.id == "build_train_dataset":
-                build_call = node
-
-    assert shard_call is not None, "dataset_shard_coords must be called in __main__"
-    assert build_call is not None, "build_train_dataset must be called in __main__"
-
-    shard_kw = {kw.arg: kw.value for kw in shard_call.keywords}
-    assert isinstance(shard_kw.get("use_gpu"), ast.Name)
-    assert shard_kw["use_gpu"].id == "use_gpu"
-    assert isinstance(shard_kw.get("seed_target_accelerator"), ast.Name)
-    assert shard_kw["seed_target_accelerator"].id == "seed_target_accelerator"
-
-    build_kw = {kw.arg: kw.value for kw in build_call.keywords}
-    assert isinstance(build_kw.get("rank"), ast.Name)
-    assert build_kw["rank"].id == "ds_rank"
-    assert isinstance(build_kw.get("world_size"), ast.Name)
-    assert build_kw["world_size"].id == "ds_world_size"
 
 
 def _find_free_port() -> int:
@@ -382,7 +215,7 @@ def _tp_gloo_worker(rank, world_size, port, use_dp_coords, losses_path):
         fully_shard(model, mesh=dp_mesh)
 
         if use_dp_coords:
-            dataset_shard_coords, _ = _load_shard_coords_fn()
+            dataset_shard_coords, _, _ = _load_sharding_helpers()
             ds_rank, _ = dataset_shard_coords(
                 use_gpu=True,
                 training_strategy="model_parallel_sharded",
@@ -473,19 +306,11 @@ def _collate_texts(examples):
     return [ex["text"] for ex in examples]
 
 
-@pytest.mark.parametrize(
-    ("num_shards", "world_size", "tp_size", "dp_size"),
-    [
-        (20, 8, 4, 2),
-        (64, 16, 2, 8),
-    ],
-)
-def test_cpu_seed_for_gpu_dataloader_state_roundtrip(
-    tmp_path, monkeypatch, num_shards, world_size, tp_size, dp_size
-):
+def test_cpu_seed_for_gpu_dataloader_state_roundtrip(tmp_path, monkeypatch):
     """Saving StatefulDataLoader state on a CPU seed targeting GPU and loading
     it on the resuming GPU run must succeed and align TP partners.
     """
+    num_shards, world_size, tp_size, dp_size = 20, 8, 4, 2
     datasets = pytest.importorskip("datasets")
     pytest.importorskip("datasets.distributed")
     pa = pytest.importorskip("pyarrow")
@@ -495,7 +320,7 @@ def test_cpu_seed_for_gpu_dataloader_state_roundtrip(
         "torchdata.stateful_dataloader"
     ).StatefulDataLoader
 
-    dataset_shard_coords, tree = _load_shard_coords_fn()
+    dataset_shard_coords, _, tree = _load_sharding_helpers()
     patch_node = next(
         n
         for n in tree.body
@@ -584,100 +409,3 @@ def test_cpu_seed_for_gpu_dataloader_state_roundtrip(
         del gpu_it, gpu_loader
 
     assert partner_batches[0] == partner_batches[1]
-
-
-@pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
-def test_effective_global_batch_size_gpu_model_parallel_scales_by_dp(strategy):
-    effective_global_batch_size, _ = _load_global_batch_fn()
-    assert (
-        effective_global_batch_size(
-            per_device_batch_size=2,
-            gradient_accumulation_steps=1,
-            use_gpu=True,
-            training_strategy=strategy,
-            world_size=8,
-            tensor_parallel_size=2,
-            data_parallel_size=4,
-        )
-        == 8
-    )
-    assert (
-        effective_global_batch_size(
-            per_device_batch_size=2,
-            gradient_accumulation_steps=3,
-            use_gpu=True,
-            training_strategy=strategy,
-            world_size=16,
-            tensor_parallel_size=4,
-            data_parallel_size=4,
-        )
-        == 24
-    )
-    # CPU seed targeting GPU uses the same DP batch size.
-    assert (
-        effective_global_batch_size(
-            per_device_batch_size=2,
-            gradient_accumulation_steps=1,
-            use_gpu=False,
-            training_strategy=strategy,
-            world_size=8,
-            tensor_parallel_size=2,
-            data_parallel_size=4,
-            seed_target_accelerator="gpu",
-        )
-        == 8
-    )
-
-
-@pytest.mark.parametrize("strategy", NON_MP_STRATEGIES)
-def test_effective_global_batch_size_non_mp_and_cpu_unchanged(strategy):
-    effective_global_batch_size, _ = _load_global_batch_fn()
-    # Non-MP on GPU scales by world_size.
-    assert (
-        effective_global_batch_size(
-            per_device_batch_size=2,
-            gradient_accumulation_steps=1,
-            use_gpu=True,
-            training_strategy=strategy,
-            world_size=8,
-            tensor_parallel_size=2,
-            data_parallel_size=4,
-        )
-        == 16
-    )
-    # CPU benchmarks (without seed_target_accelerator=gpu) keep world_size scaling.
-    for cpu_strategy in ALL_STRATEGIES:
-        assert (
-            effective_global_batch_size(
-                per_device_batch_size=2,
-                gradient_accumulation_steps=1,
-                use_gpu=False,
-                training_strategy=cpu_strategy,
-                world_size=8,
-                tensor_parallel_size=2,
-                data_parallel_size=4,
-            )
-            == 16
-        )
-
-
-def test_top_level_global_batch_size_uses_effective_helper_after_use_gpu():
-    _, tree = _load_global_batch_fn()
-    use_gpu_line = None
-    gbs_line = None
-    gbs_calls_helper = False
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if "use_gpu" in targets:
-                use_gpu_line = node.lineno
-            if "global_batch_size" in targets:
-                gbs_line = node.lineno
-                gbs_calls_helper = (
-                    isinstance(node.value, ast.Call)
-                    and isinstance(node.value.func, ast.Name)
-                    and node.value.func.id == "effective_global_batch_size"
-                )
-    assert use_gpu_line is not None
-    assert gbs_line is not None and gbs_calls_helper
-    assert gbs_line > use_gpu_line

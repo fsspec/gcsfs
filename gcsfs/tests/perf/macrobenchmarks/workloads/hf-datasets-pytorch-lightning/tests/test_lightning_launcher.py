@@ -111,12 +111,22 @@ def _read_pip_calls(pip_log: Path) -> list[tuple[str, str]]:
     return calls
 
 
-def test_gpu_launcher_pins_image_torch_and_skips_cpu_index(tmp_path):
+@pytest.mark.parametrize(
+    ("extra_env", "include_nvidia_smi", "expect_nccl"),
+    [
+        ({"ACCELERATOR": "gpu", "REQUIREMENTS": "gcsfs"}, True, True),
+        ({"ACCELERATOR": "cpu", "SEED_TARGET_ACCELERATOR": "gpu"}, False, False),
+    ],
+    ids=["gpu", "cpu-seed-for-gpu"],
+)
+def test_launcher_pins_image_torch_and_skips_cpu_index(
+    tmp_path, extra_env, include_nvidia_smi, expect_nccl
+):
     image_pins = tmp_path / "image-pins.txt"
     env, pip_log, torchrun_env_log = _setup_launcher_env(
         tmp_path,
-        include_nvidia_smi=True,
-        extra_env={"ACCELERATOR": "gpu", "REQUIREMENTS": "gcsfs"},
+        include_nvidia_smi=include_nvidia_smi,
+        extra_env=extra_env,
     )
     res = subprocess.run(
         ["bash", str(LAUNCHER)],
@@ -134,41 +144,12 @@ def test_gpu_launcher_pins_image_torch_and_skips_cpu_index(tmp_path):
         assert "download.pytorch.org/whl/cpu" not in argv
         assert constraint == str(image_pins)
 
-    assert image_pins.exists(), f"{image_pins} was not written"
     pins = image_pins.read_text(encoding="utf-8").splitlines()
     assert pins == ["torch==2.99.0a0+nv", "nvidia-nccl-cu13==2.30.7"]
     assert all(" @ " not in line for line in pins)
 
-    torchrun_env = torchrun_env_log.read_text(encoding="utf-8")
-    assert "NCCL_DEBUG=WARN" in torchrun_env
-
-
-def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
-    image_pins = tmp_path / "image-pins.txt"
-    env, pip_log, _ = _setup_launcher_env(
-        tmp_path,
-        include_nvidia_smi=False,
-        extra_env={"ACCELERATOR": "cpu", "SEED_TARGET_ACCELERATOR": "gpu"},
-    )
-    res = subprocess.run(
-        ["bash", str(LAUNCHER)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-
-    pip_calls = _read_pip_calls(pip_log)
-    assert pip_calls, "expected pip3 install calls"
-    for argv, constraint in pip_calls:
-        assert "download.pytorch.org/whl/cpu" not in argv
-        assert constraint == str(image_pins)
-
-    assert image_pins.exists(), f"{image_pins} was not written"
-    pins = image_pins.read_text(encoding="utf-8").splitlines()
-    assert pins == ["torch==2.99.0a0+nv", "nvidia-nccl-cu13==2.30.7"]
+    if expect_nccl:
+        assert "NCCL_DEBUG=WARN" in torchrun_env_log.read_text(encoding="utf-8")
 
 
 def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
@@ -189,13 +170,10 @@ def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
     pip_calls = _read_pip_calls(pip_log)
-    assert pip_calls, "expected pip3 install calls"
-    first_argv, first_constraint = pip_calls[0]
-    assert (
-        first_argv
-        == "install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch"
+    assert pip_calls[0] == (
+        "install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch",
+        "",
     )
-    assert first_constraint == ""
     assert (
         pip_calls[1][0]
         == f"install --no-cache-dir -r {env['WORKLOAD_CONFIG_DIR']}/requirements.txt"
@@ -226,72 +204,28 @@ def test_gpu_launcher_fails_without_nvidia_device(tmp_path):
     assert _read_pip_calls(pip_log) == []
 
 
-def test_gcs_model_stages_under_model_staging_root_without_host_cache(tmp_path):
+@pytest.mark.parametrize("with_host_cache", [False, True], ids=["shm", "host-cache"])
+def test_gcs_model_staging_destination(tmp_path, with_host_cache):
     staging_root = tmp_path / "shm"
-    env, _, torchrun_env_log = _setup_launcher_env(
-        tmp_path,
-        include_nvidia_smi=False,
-        extra_env={
-            "ACCELERATOR": "cpu",
-            "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
-            "MODEL_STAGING_ROOT": str(staging_root),
-        },
-    )
-    _write_exe(
-        tmp_path / "bin" / "gcloud",
-        """#!/bin/bash
-if [[ "$1" == "storage" && "$2" == "cp" && "$3" == "-r" ]]; then
-  src="$4"
-  dest="$5"
-  name=$(basename "${src%/}")
-  mkdir -p "${dest%/}/$name"
-  printf '{"model_type":"llama"}\n' > "${dest%/}/$name/config.json"
-  exit 0
-fi
-exit 0
-""",
-    )
-
-    res = subprocess.run(
-        ["bash", str(LAUNCHER)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-
-    expected_model_dir = staging_root / "Llama-3.1-8B"
-    assert (expected_model_dir / "config.json").exists()
-    assert (expected_model_dir / ".complete").exists()
-    torchrun_env = torchrun_env_log.read_text(encoding="utf-8")
-    assert f"LOCAL_MODEL_PATH={expected_model_dir}\n" in torchrun_env
-
-
-def test_gcs_model_prefers_host_cache_over_model_staging_root(tmp_path):
     host_cache = tmp_path / "host-cache"
-    staging_root = tmp_path / "shm"
+    extra_env = {
+        "ACCELERATOR": "cpu",
+        "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
+        "MODEL_STAGING_ROOT": str(staging_root),
+    }
+    if with_host_cache:
+        extra_env["HOST_CACHE_PATH"] = str(host_cache)
+
     env, _, torchrun_env_log = _setup_launcher_env(
-        tmp_path,
-        include_nvidia_smi=False,
-        extra_env={
-            "ACCELERATOR": "cpu",
-            "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
-            "HOST_CACHE_PATH": str(host_cache),
-            "MODEL_STAGING_ROOT": str(staging_root),
-        },
+        tmp_path, include_nvidia_smi=False, extra_env=extra_env
     )
     _write_exe(
         tmp_path / "bin" / "gcloud",
         """#!/bin/bash
 if [[ "$1" == "storage" && "$2" == "cp" && "$3" == "-r" ]]; then
-  src="$4"
-  dest="$5"
-  name=$(basename "${src%/}")
-  mkdir -p "${dest%/}/$name"
-  printf '{"model_type":"llama"}\n' > "${dest%/}/$name/config.json"
-  exit 0
+  name=$(basename "${4%/}")
+  mkdir -p "${5%/}/$name"
+  printf '{"model_type":"llama"}\\n' > "${5%/}/$name/config.json"
 fi
 exit 0
 """,
@@ -307,9 +241,11 @@ exit 0
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
-    expected_model_dir = host_cache / "Llama-3.1-8B"
-    assert (expected_model_dir / "config.json").exists()
-    assert (expected_model_dir / ".complete").exists()
-    assert not staging_root.exists()
-    torchrun_env = torchrun_env_log.read_text(encoding="utf-8")
-    assert f"LOCAL_MODEL_PATH={expected_model_dir}\n" in torchrun_env
+    expected_dir = (host_cache if with_host_cache else staging_root) / "Llama-3.1-8B"
+    assert (expected_dir / "config.json").exists()
+    assert (expected_dir / ".complete").exists()
+    if with_host_cache:
+        assert not staging_root.exists()
+    assert f"LOCAL_MODEL_PATH={expected_dir}\n" in torchrun_env_log.read_text(
+        encoding="utf-8"
+    )
