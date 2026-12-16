@@ -12,14 +12,6 @@ from pathlib import Path
 import pytest
 
 LAUNCHER = Path(__file__).parents[1] / "helm_chart" / "launcher.sh"
-IMAGE_PINS = Path("/tmp/image-pins.txt")
-
-
-@pytest.fixture(autouse=True)
-def _clean_image_pins():
-    IMAGE_PINS.unlink(missing_ok=True)
-    yield
-    IMAGE_PINS.unlink(missing_ok=True)
 
 
 def _write_exe(path: Path, content: str) -> None:
@@ -140,6 +132,7 @@ def test_cpu_installs_cpu_requirements_unchanged(tmp_path):
         include_nvidia_smi=False,
         extra_env={"ACCELERATOR": "cpu", "USE_GPU": "false"},
     )
+    image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
     res = _run_install_requirements(env)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -152,7 +145,7 @@ def test_cpu_installs_cpu_requirements_unchanged(tmp_path):
     assert pip_calls[0][1] == ""
     assert pip_calls[1][0] == f"install --no-cache-dir -r {config_dir}/requirements.txt"
     assert pip_calls[1][1] == ""
-    assert not IMAGE_PINS.exists()
+    assert not image_pins.exists()
 
 
 def test_gpu_skips_cpu_requirements_and_pins_image_torch(tmp_path):
@@ -165,6 +158,7 @@ def test_gpu_skips_cpu_requirements_and_pins_image_torch(tmp_path):
             "REQUIREMENTS": "gcsfs",
         },
     )
+    image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
     res = _run_install_requirements(env)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -172,10 +166,10 @@ def test_gpu_skips_cpu_requirements_and_pins_image_torch(tmp_path):
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "requirements-cpu.txt" not in argv
-        assert constraint == str(IMAGE_PINS)
+        assert constraint == str(image_pins)
 
-    assert IMAGE_PINS.exists(), f"{IMAGE_PINS} was not written"
-    pins = IMAGE_PINS.read_text(encoding="utf-8").splitlines()
+    assert image_pins.exists(), f"{image_pins} was not written"
+    pins = image_pins.read_text(encoding="utf-8").splitlines()
     assert "torch==2.99.0a0+nv" in pins
     assert "nvidia-nccl-cu13==2.30.7" in pins
     assert all("requests" not in line for line in pins)
@@ -191,6 +185,7 @@ def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
             "SEED_TARGET_ACCELERATOR": "gpu",
         },
     )
+    image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
     res = _run_install_requirements(env)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -198,10 +193,10 @@ def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "requirements-cpu.txt" not in argv
-        assert constraint == str(IMAGE_PINS)
+        assert constraint == str(image_pins)
 
-    assert IMAGE_PINS.exists(), f"{IMAGE_PINS} was not written"
-    pins = IMAGE_PINS.read_text(encoding="utf-8").splitlines()
+    assert image_pins.exists(), f"{image_pins} was not written"
+    pins = image_pins.read_text(encoding="utf-8").splitlines()
     assert "torch==2.99.0a0+nv" in pins
     assert "nvidia-nccl-cu13==2.30.7" in pins
     assert all("requests" not in line for line in pins)
@@ -213,6 +208,7 @@ def test_use_gpu_standalone_pins_image_torch(tmp_path):
         include_nvidia_smi=True,
         extra_env={"USE_GPU": "true"},
     )
+    image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
     res = _run_install_requirements(env)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -220,7 +216,7 @@ def test_use_gpu_standalone_pins_image_torch(tmp_path):
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "requirements-cpu.txt" not in argv
-        assert constraint == str(IMAGE_PINS)
+        assert constraint == str(image_pins)
 
 
 @pytest.mark.skipif(
@@ -236,6 +232,44 @@ def test_gpu_without_device_fails(tmp_path):
     res = _run_install_requirements(env)
     assert res.returncode != 0
     assert "no NVIDIA device" in res.stderr
+    assert _read_pip_calls(pip_log) == []
+
+
+@pytest.mark.skipif(
+    os.path.exists("/dev/nvidia0"),
+    reason="host has /dev/nvidia0 so missing-device path cannot be triggered",
+)
+def test_gpu_launcher_fails_fast_before_gcloud_download(tmp_path):
+    env, pip_log, _ = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=False,
+        extra_env={"ACCELERATOR": "gpu"},
+    )
+    stub_dir = tmp_path / "bin"
+    curl_log = tmp_path / "curl.log"
+    _write_exe(
+        stub_dir / "curl",
+        f'#!/bin/bash\necho "$*" >> "{curl_log}"\nexit 0\n',
+    )
+    # Hermetic PATH without gcloud so a late GPU check would invoke curl.
+    safe_bin = tmp_path / "safe_bin_no_gcloud"
+    safe_bin.mkdir()
+    for tool in ("awk", "basename", "bash", "dirname", "mkdir", "test"):
+        resolved = shutil.which(tool)
+        if resolved:
+            (safe_bin / tool).symlink_to(resolved)
+    env["PATH"] = f"{stub_dir}:{safe_bin}"
+
+    res = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "no NVIDIA device" in res.stderr
+    assert not curl_log.exists(), "launcher attempted gcloud download before GPU check"
     assert _read_pip_calls(pip_log) == []
 
 

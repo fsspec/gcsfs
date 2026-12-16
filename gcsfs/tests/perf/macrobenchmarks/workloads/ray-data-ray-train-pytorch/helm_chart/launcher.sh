@@ -23,13 +23,9 @@ test -d "$TMPDIR"
 test -d "$RAY_TMPDIR"
 test -d "$ray_session_dir"
 
-install_workload_requirements() {
-  local config_dir="${WORKLOAD_CONFIG_DIR:-/workload/configs}"
+check_gpu_device() {
   local accelerator="${ACCELERATOR:-cpu}"
   local use_gpu="${USE_GPU:-false}"
-  local seed_target="${SEED_TARGET_ACCELERATOR:-}"
-  local cache_root="${HOST_CACHE_PATH:-}"
-  local pip_args=()
 
   case "$accelerator" in
     cpu|gpu) ;;
@@ -38,6 +34,27 @@ install_workload_requirements() {
       exit 1
       ;;
   esac
+
+  # ACCELERATOR / USE_GPU are declared, not detected: a GPU run whose driver or
+  # device plugin is missing must fail here rather than quietly install the CPU
+  # wheel and benchmark the CPU probe instead.
+  if [[ "$accelerator" == "gpu" || "$use_gpu" == "true" ]]; then
+    if ! nvidia-smi >/dev/null 2>&1 && [[ ! -e /dev/nvidia0 ]]; then
+      echo "ERROR: GPU mode enabled (ACCELERATOR=${accelerator}, USE_GPU=${use_gpu}) but no NVIDIA device is visible in this container" >&2
+      exit 1
+    fi
+  fi
+}
+
+install_workload_requirements() {
+  local config_dir="${WORKLOAD_CONFIG_DIR:-/workload/configs}"
+  local accelerator="${ACCELERATOR:-cpu}"
+  local use_gpu="${USE_GPU:-false}"
+  local seed_target="${SEED_TARGET_ACCELERATOR:-}"
+  local cache_root="${HOST_CACHE_PATH:-}"
+  local pip_args=()
+
+  check_gpu_device
 
   # Wheels are immutable per (name, version, url), so a shared pip cache is safe
   # and saves the second pod generation the whole download+build pass. The
@@ -49,19 +66,9 @@ install_workload_requirements() {
     pip_args=(--no-cache-dir)
   fi
 
-  # ACCELERATOR / USE_GPU are declared, not detected: a GPU run whose driver or
-  # device plugin is missing must fail here rather than quietly install the CPU
-  # wheel and benchmark the CPU probe instead.
   local need_gpu_device=false
   if [[ "$accelerator" == "gpu" || "$use_gpu" == "true" ]]; then
     need_gpu_device=true
-  fi
-
-  if [[ "$need_gpu_device" == "true" ]]; then
-    if ! nvidia-smi >/dev/null 2>&1 && [[ ! -e /dev/nvidia0 ]]; then
-      echo "ERROR: GPU mode enabled (ACCELERATOR=${accelerator}, USE_GPU=${use_gpu}) but no NVIDIA device is visible in this container" >&2
-      exit 1
-    fi
   fi
 
   local keep_image_torch=false
@@ -73,7 +80,7 @@ install_workload_requirements() {
     # Keep the container image's torch + CUDA/NCCL stack intact (e.g. NGC
     # PyTorch) so requirements.txt and REQUIREMENTS cannot downgrade or replace it
     # with an incompatible wheel.
-    local image_pins_file="/tmp/image-pins.txt"
+    local image_pins_file="${TMPDIR%/}/image-pins.txt"
     pip3 list --format=freeze \
       | awk '/^(torch|torchvision|torchaudio|triton|nvidia-[A-Za-z0-9_.-]+)(==| @ )/' \
       > "$image_pins_file"
@@ -99,6 +106,9 @@ install_workload_requirements() {
 }
 
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+# Fail fast on missing GPU or invalid ACCELERATOR before apt-get / gcloud SDK download.
+check_gpu_device
 
 # --- node-local bootstrap cache ---------------------------------------------
 # HOST_CACHE_PATH is a hostPath volume (chart value workload.hostCachePath) that
