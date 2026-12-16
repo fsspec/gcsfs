@@ -191,11 +191,13 @@ if [ -n "${_CLUSTER:-}" ]; then
   if ! [[ "${GPUS_PER_NODE_VAL}" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: _GPUS_PER_NODE must be a positive integer (got '${GPUS_PER_NODE_VAL}')."; exit 1
   fi
-  if (( _RANKS_PER_NODE > GPUS_PER_NODE_VAL )); then
-    echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) exceeds _GPUS_PER_NODE (${GPUS_PER_NODE_VAL})."; exit 1
-  fi
-  if [ -n "${_KUEUE_QUEUE:-}" ] && (( _NODES > 1 && _RANKS_PER_NODE < GPUS_PER_NODE_VAL )); then
-    echo "ERROR: _KUEUE_QUEUE with _NODES > 1 requires full nodes (_RANKS_PER_NODE=${_RANKS_PER_NODE} is below _GPUS_PER_NODE=${GPUS_PER_NODE_VAL})."; exit 1
+  if [ "${ACCELERATOR}" = "gpu" ]; then
+    if (( _RANKS_PER_NODE > GPUS_PER_NODE_VAL )); then
+      echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) exceeds _GPUS_PER_NODE (${GPUS_PER_NODE_VAL})."; exit 1
+    fi
+    if [ -n "${_KUEUE_QUEUE:-}" ] && (( _NODES > 1 && _RANKS_PER_NODE < GPUS_PER_NODE_VAL )); then
+      echo "ERROR: _KUEUE_QUEUE with _NODES > 1 requires full nodes (_RANKS_PER_NODE=${_RANKS_PER_NODE} is below _GPUS_PER_NODE=${GPUS_PER_NODE_VAL})."; exit 1
+    fi
   fi
   case "${ACCELERATOR}" in
     gpu|tpu) ;;
