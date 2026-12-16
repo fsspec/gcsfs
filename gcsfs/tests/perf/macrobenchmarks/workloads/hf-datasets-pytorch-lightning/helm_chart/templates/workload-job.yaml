@@ -18,11 +18,11 @@ apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
 metadata:
   name: "{{ .Release.Name }}"
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   {{- if $jobsetLabels }}
   labels:
     {{- range $k, $v := $jobsetLabels }}
-    {{ $k }}: {{ $v | toString | quote }}
+    {{ $k | toString | quote }}: {{ $v | toString | quote }}
     {{- end }}
   {{- end }}
 spec:

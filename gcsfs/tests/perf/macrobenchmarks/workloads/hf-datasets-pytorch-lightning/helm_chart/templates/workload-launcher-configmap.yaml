@@ -3,6 +3,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: "{{ .Release.Name }}-launcher"
+  namespace: {{ .Release.Namespace | quote }}
 data:
   launch-workload.sh: |-
 {{ .Files.Get .Values.workload_launcher | nindent 4 }}

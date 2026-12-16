@@ -15,8 +15,8 @@
   {{- if ne $acc "cpu" -}}
     {{- fail "workload.seedTargetAccelerator requires accelerator=cpu" -}}
   {{- end -}}
-  {{- if not (has $seedTarget (list "gpu" "tpu")) -}}
-    {{- fail (printf "workload.seedTargetAccelerator must be empty, 'gpu', or 'tpu' (got %q)" $seedTarget) -}}
+  {{- if ne $seedTarget "gpu" -}}
+    {{- fail (printf "workload.seedTargetAccelerator must be empty or 'gpu' (got %q)" $seedTarget) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}

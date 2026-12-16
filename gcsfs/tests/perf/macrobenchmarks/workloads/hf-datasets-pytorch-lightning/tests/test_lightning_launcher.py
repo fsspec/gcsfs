@@ -12,14 +12,6 @@ import pytest
 
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
 LAUNCHER = WORKLOAD_DIR / "helm_chart" / "launcher.sh"
-IMAGE_PINS = Path("/tmp/image-pins.txt")
-
-
-@pytest.fixture(autouse=True)
-def _clean_image_pins():
-    IMAGE_PINS.unlink(missing_ok=True)
-    yield
-    IMAGE_PINS.unlink(missing_ok=True)
 
 
 def _write_exe(path: Path, content: str) -> None:
@@ -45,8 +37,12 @@ def _setup_launcher_env(
     _write_exe(
         stub_dir / "pip3",
         f"""#!/bin/bash
-if [[ "$1" == "list" && "$2" == "--format=freeze" ]]; then
-  printf 'torch==2.99.0a0+nv\\nnvidia-nccl-cu13==2.30.7\\nrequests==2.0\\n'
+if [[ "$1" == "list" && "$2" == "--format=columns" ]]; then
+  printf 'Package             Version        Editable project location\\n'
+  printf -- '------------------- -------------- -------------------------\\n'
+  printf 'torch               2.99.0a0+nv    /opt/pytorch\\n'
+  printf 'nvidia-nccl-cu13    2.30.7\\n'
+  printf 'requests            2.0\\n'
   exit 0
 fi
 printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
@@ -91,6 +87,7 @@ printf 'ARGS=%s\\n' "$*" >> "{torchrun_env_log}"
     env = {
         "PATH": path_val,
         "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
         "JOB_COMPLETION_INDEX": "0",
         "NNODES": "1",
         "MASTER_ADDR": "localhost",
@@ -115,6 +112,7 @@ def _read_pip_calls(pip_log: Path) -> list[tuple[str, str]]:
 
 
 def test_gpu_launcher_pins_image_torch_and_skips_cpu_index(tmp_path):
+    image_pins = tmp_path / "image-pins.txt"
     env, pip_log, torchrun_env_log = _setup_launcher_env(
         tmp_path,
         include_nvidia_smi=True,
@@ -126,6 +124,7 @@ def test_gpu_launcher_pins_image_torch_and_skips_cpu_index(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -133,19 +132,19 @@ def test_gpu_launcher_pins_image_torch_and_skips_cpu_index(tmp_path):
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "download.pytorch.org/whl/cpu" not in argv
-        assert constraint == str(IMAGE_PINS)
+        assert constraint == str(image_pins)
 
-    assert IMAGE_PINS.exists(), f"{IMAGE_PINS} was not written"
-    pins = IMAGE_PINS.read_text(encoding="utf-8").splitlines()
-    assert "torch==2.99.0a0+nv" in pins
-    assert "nvidia-nccl-cu13==2.30.7" in pins
-    assert all("requests" not in line for line in pins)
+    assert image_pins.exists(), f"{image_pins} was not written"
+    pins = image_pins.read_text(encoding="utf-8").splitlines()
+    assert pins == ["torch==2.99.0a0+nv", "nvidia-nccl-cu13==2.30.7"]
+    assert all(" @ " not in line for line in pins)
 
     torchrun_env = torchrun_env_log.read_text(encoding="utf-8")
     assert "NCCL_DEBUG=WARN" in torchrun_env
 
 
 def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
+    image_pins = tmp_path / "image-pins.txt"
     env, pip_log, _ = _setup_launcher_env(
         tmp_path,
         include_nvidia_smi=False,
@@ -157,6 +156,7 @@ def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -164,16 +164,15 @@ def test_cpu_seed_for_gpu_keeps_image_torch(tmp_path):
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "download.pytorch.org/whl/cpu" not in argv
-        assert constraint == str(IMAGE_PINS)
+        assert constraint == str(image_pins)
 
-    assert IMAGE_PINS.exists(), f"{IMAGE_PINS} was not written"
-    pins = IMAGE_PINS.read_text(encoding="utf-8").splitlines()
-    assert "torch==2.99.0a0+nv" in pins
-    assert "nvidia-nccl-cu13==2.30.7" in pins
-    assert all("requests" not in line for line in pins)
+    assert image_pins.exists(), f"{image_pins} was not written"
+    pins = image_pins.read_text(encoding="utf-8").splitlines()
+    assert pins == ["torch==2.99.0a0+nv", "nvidia-nccl-cu13==2.30.7"]
 
 
 def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
+    image_pins = tmp_path / "image-pins.txt"
     env, pip_log, _ = _setup_launcher_env(
         tmp_path,
         include_nvidia_smi=False,
@@ -185,6 +184,7 @@ def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -200,7 +200,7 @@ def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
         pip_calls[1][0]
         == f"install --no-cache-dir -r {env['WORKLOAD_CONFIG_DIR']}/requirements.txt"
     )
-    assert not IMAGE_PINS.exists()
+    assert not image_pins.exists()
 
 
 @pytest.mark.skipif(
@@ -219,6 +219,7 @@ def test_gpu_launcher_fails_without_nvidia_device(tmp_path):
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert res.returncode != 0
     assert "no NVIDIA device" in res.stderr
@@ -257,6 +258,7 @@ exit 0
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
@@ -301,6 +303,7 @@ exit 0
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 

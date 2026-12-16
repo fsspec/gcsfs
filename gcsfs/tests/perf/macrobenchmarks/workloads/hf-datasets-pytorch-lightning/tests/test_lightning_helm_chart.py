@@ -37,7 +37,7 @@ def _render_raw(
         cmd += ["--namespace", namespace]
     for value in sets:
         cmd += ["--set", value]
-    return subprocess.run(cmd, capture_output=True, text=True)
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=60)
 
 
 def _render(
@@ -83,7 +83,8 @@ def test_cpu_default_render_has_no_accelerator_resources():
     assert "kueue.x-k8s.io/queue-name" not in (jobset["metadata"].get("labels") or {})
     assert env["ACCELERATOR"] == "cpu"
     assert "SEED_TARGET_ACCELERATOR" not in env
-    assert jobset["metadata"]["namespace"] == "default"
+    assert len(resources) == 4
+    assert all(r["metadata"]["namespace"] == "default" for r in resources)
 
 
 def test_gpu_requests_ranks_per_node_gpus_and_tolerations():
@@ -135,18 +136,22 @@ def test_declared_duration_is_a_pod_template_label():
 
 
 def test_jobset_labels_rendered():
-    resources = _render("jobsetLabels.gcsfs-macrobench/infra-prefix=pfx")
+    resources = _render(
+        "jobsetLabels.gcsfs-macrobench/infra-prefix=pfx",
+        "jobsetLabels.true=yes",
+    )
     jobset = _jobset(resources)
 
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert jobset["metadata"]["labels"]["true"] == "yes"
 
 
 def test_release_namespace_is_used():
     resources = _render(namespace="ns1")
-    jobset = _jobset(resources)
     env = _container_env(resources)
 
-    assert jobset["metadata"]["namespace"] == "ns1"
+    assert len(resources) == 4
+    assert all(r["metadata"]["namespace"] == "ns1" for r in resources)
     assert ".ns1.svc." in env["MASTER_ADDR"]
 
 
@@ -181,6 +186,10 @@ def test_seed_target_only_on_cpu():
         _render("accelerator=cpu", "workload.seedTargetAccelerator=gpu")
     )
     assert env["SEED_TARGET_ACCELERATOR"] == "gpu"
+
+    tpu_result = _render_raw("accelerator=cpu", "workload.seedTargetAccelerator=tpu")
+    assert tpu_result.returncode != 0
+    assert "workload.seedTargetAccelerator must be empty or 'gpu'" in tpu_result.stderr
 
 
 def test_model_staging_root_uses_dev_shm_only_when_host_cache_disabled():

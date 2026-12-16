@@ -284,10 +284,6 @@ if checkpoint_write_path:
 world_size = int(os.environ.get("WORLD_SIZE", "1"))
 local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
 num_nodes = max(1, world_size // local_world_size)
-global_batch_size = (
-    per_device_train_batch_size * gradient_accumulation_steps * world_size
-)
-logging.info("global_batch_size: %d", global_batch_size)
 
 
 def require_declared_accelerator(declared: str, cuda_available: bool) -> None:
@@ -393,6 +389,49 @@ def dataset_shard_coords(
             )
         return rank // tensor_parallel_size, data_parallel_size
     return rank, world_size
+
+
+def effective_global_batch_size(
+    *,
+    per_device_batch_size: int,
+    gradient_accumulation_steps: int,
+    use_gpu: bool,
+    training_strategy: str,
+    world_size: int,
+    tensor_parallel_size: int,
+    data_parallel_size: int,
+    seed_target_accelerator: str = "",
+) -> int:
+    """Return the effective global batch size for throughput reporting.
+
+    Uses the same data-parallel replica count as ``dataset_shard_coords`` so
+    GPU ``model_parallel_*`` runs (where TP partners share identical batches)
+    scale by ``data_parallel_size`` instead of ``world_size``, matching
+    ``calculate.py`` while leaving CPU benchmark runs unchanged.
+    """
+    _, data_replicas = dataset_shard_coords(
+        use_gpu=use_gpu,
+        training_strategy=training_strategy,
+        rank=0,
+        world_size=world_size,
+        tensor_parallel_size=tensor_parallel_size,
+        data_parallel_size=data_parallel_size,
+        seed_target_accelerator=seed_target_accelerator,
+    )
+    return per_device_batch_size * gradient_accumulation_steps * data_replicas
+
+
+global_batch_size = effective_global_batch_size(
+    per_device_batch_size=per_device_train_batch_size,
+    gradient_accumulation_steps=gradient_accumulation_steps,
+    use_gpu=use_gpu,
+    training_strategy=training_strategy,
+    world_size=world_size,
+    tensor_parallel_size=tensor_parallel_size,
+    data_parallel_size=data_parallel_size,
+    seed_target_accelerator=seed_target_accelerator,
+)
+logging.info("global_batch_size: %d", global_batch_size)
 
 
 def build_train_dataset(

@@ -57,6 +57,40 @@ def _load_shard_coords_fn():
     return ns["dataset_shard_coords"], tree
 
 
+def _load_global_batch_fn():
+    """Extract ``effective_global_batch_size`` and its dependencies via AST."""
+    source = TRAIN_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(TRAIN_SCRIPT))
+
+    nodes = []
+    found_const = False
+    found_fns = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "MODEL_PARALLEL_STRATEGIES"
+            for t in node.targets
+        ):
+            nodes.append(node)
+            found_const = True
+        elif isinstance(node, ast.FunctionDef) and node.name in (
+            "dataset_shard_coords",
+            "effective_global_batch_size",
+        ):
+            nodes.append(node)
+            found_fns.add(node.name)
+
+    assert found_const, f"MODEL_PARALLEL_STRATEGIES not found in {TRAIN_SCRIPT.name}"
+    assert found_fns == {
+        "dataset_shard_coords",
+        "effective_global_batch_size",
+    }, f"missing helper(s) in {TRAIN_SCRIPT.name}: {found_fns}"
+
+    mod_ast = ast.Module(body=nodes, type_ignores=[])
+    ns: dict = {}
+    exec(compile(mod_ast, str(TRAIN_SCRIPT), "exec"), ns)
+    return ns["effective_global_batch_size"], tree
+
+
 @pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
 def test_dataset_shard_coords_gpu_model_parallel_tp2_dp8(strategy):
     dataset_shard_coords, _ = _load_shard_coords_fn()
@@ -550,3 +584,100 @@ def test_cpu_seed_for_gpu_dataloader_state_roundtrip(
         del gpu_it, gpu_loader
 
     assert partner_batches[0] == partner_batches[1]
+
+
+@pytest.mark.parametrize("strategy", MODEL_PARALLEL_STRATEGIES)
+def test_effective_global_batch_size_gpu_model_parallel_scales_by_dp(strategy):
+    effective_global_batch_size, _ = _load_global_batch_fn()
+    assert (
+        effective_global_batch_size(
+            per_device_batch_size=2,
+            gradient_accumulation_steps=1,
+            use_gpu=True,
+            training_strategy=strategy,
+            world_size=8,
+            tensor_parallel_size=2,
+            data_parallel_size=4,
+        )
+        == 8
+    )
+    assert (
+        effective_global_batch_size(
+            per_device_batch_size=2,
+            gradient_accumulation_steps=3,
+            use_gpu=True,
+            training_strategy=strategy,
+            world_size=16,
+            tensor_parallel_size=4,
+            data_parallel_size=4,
+        )
+        == 24
+    )
+    # CPU seed targeting GPU uses the same DP batch size.
+    assert (
+        effective_global_batch_size(
+            per_device_batch_size=2,
+            gradient_accumulation_steps=1,
+            use_gpu=False,
+            training_strategy=strategy,
+            world_size=8,
+            tensor_parallel_size=2,
+            data_parallel_size=4,
+            seed_target_accelerator="gpu",
+        )
+        == 8
+    )
+
+
+@pytest.mark.parametrize("strategy", NON_MP_STRATEGIES)
+def test_effective_global_batch_size_non_mp_and_cpu_unchanged(strategy):
+    effective_global_batch_size, _ = _load_global_batch_fn()
+    # Non-MP on GPU scales by world_size.
+    assert (
+        effective_global_batch_size(
+            per_device_batch_size=2,
+            gradient_accumulation_steps=1,
+            use_gpu=True,
+            training_strategy=strategy,
+            world_size=8,
+            tensor_parallel_size=2,
+            data_parallel_size=4,
+        )
+        == 16
+    )
+    # CPU benchmarks (without seed_target_accelerator=gpu) keep world_size scaling.
+    for cpu_strategy in ALL_STRATEGIES:
+        assert (
+            effective_global_batch_size(
+                per_device_batch_size=2,
+                gradient_accumulation_steps=1,
+                use_gpu=False,
+                training_strategy=cpu_strategy,
+                world_size=8,
+                tensor_parallel_size=2,
+                data_parallel_size=4,
+            )
+            == 16
+        )
+
+
+def test_top_level_global_batch_size_uses_effective_helper_after_use_gpu():
+    _, tree = _load_global_batch_fn()
+    use_gpu_line = None
+    gbs_line = None
+    gbs_calls_helper = False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if "use_gpu" in targets:
+                use_gpu_line = node.lineno
+            if "global_batch_size" in targets:
+                gbs_line = node.lineno
+                gbs_calls_helper = (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "effective_global_batch_size"
+                )
+    assert use_gpu_line is not None
+    assert gbs_line is not None and gbs_calls_helper
+    assert gbs_line > use_gpu_line

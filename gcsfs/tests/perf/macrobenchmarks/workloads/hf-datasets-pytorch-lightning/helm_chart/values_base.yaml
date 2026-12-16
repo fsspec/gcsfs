@@ -28,7 +28,6 @@ nodeSelector:
   cloud.google.com/gke-nodepool: c4-standard-192
 
 serviceAccount: default
-namespace: default
 workload_launcher: launcher.sh
 
 workload:
@@ -80,7 +79,7 @@ workload:
   dataParallelSize: 2
   # Per-step simulated compute time in seconds (stands in for GPU compute).
   simulatedStepComputeSeconds: 1.0
-  # Optional target accelerator ("", "gpu", or "tpu") when seeding on CPU.
+  # Optional target accelerator ("" or "gpu") when seeding on CPU.
   seedTargetAccelerator: ""
   # Packages installed/overridden for the run (gcsfs under test and/or a custom
   # lightning build, etc.); fed to the launcher REQUIREMENTS install (runs last,
