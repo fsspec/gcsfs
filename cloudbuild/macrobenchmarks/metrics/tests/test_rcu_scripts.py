@@ -45,7 +45,7 @@ RCU_TYPES = [
     "hns_rcu_warm",
     "hns_rcu_cold",
 ]
-SEED = "gs://ckpt-bucket/seed/buildid-test-seed/model.ckpt"
+SEED = "gs://ckpt-bucket/seed/buildid-test-s/model.ckpt"
 GiB = 1 << 30
 
 # STUB_FAIL is a regex matched against the arguments (its error message is
@@ -65,6 +65,8 @@ case "$*" in
     # BUCKET in STUB_CACHES stands for the listed bucket.
     b="${6#gs://}"; [ -n "$STUB_CACHES" ] && printf '%s\n' "${STUB_CACHES//BUCKET/$b}" ;;
   "storage buckets list"*) [ -n "$STUB_BUCKETS" ] && printf '%s\n' "$STUB_BUCKETS" ;;
+  "container clusters list"*) [ -n "$STUB_CLUSTERS" ] && printf '%s\n' "$STUB_CLUSTERS" ;;
+  "builds list"*) [ -n "$STUB_ONGOING_BUILDS" ] && printf '%s\n' "$STUB_ONGOING_BUILDS" ;;
   "storage du"*) [ -n "$STUB_DU" ] && printf '%s\n' "$STUB_DU" ;;
   "storage ls"*) [ -n "$STUB_LS" ] && printf '%s\n' "$STUB_LS" ;;
 esac
@@ -205,8 +207,10 @@ def _job(env):
 
 
 def test_rcu_steps_run_after_provisioning_and_seeding_and_before_the_clock():
+    assert STEPS["check-cluster"]["waitFor"] == ["init-variables"]
+    assert STEPS["create-buckets"]["waitFor"] == ["check-cluster"]
     assert sorted(STEPS["rcu-stage"]["waitFor"]) == ["create-buckets", "create-cluster"]
-    assert STEPS["seed-checkpoint"]["waitFor"] == ["rcu-stage"]
+    assert sorted(STEPS["seed-checkpoint"]["waitFor"]) == ["check-cluster", "rcu-stage"]
     assert STEPS["rcu-prepare-reads"]["waitFor"] == ["seed-checkpoint"]
     assert STEPS["run-workload"]["waitFor"] == ["rcu-prepare-reads"]
 

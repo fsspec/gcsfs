@@ -6,6 +6,8 @@ injectable iterable of LogEntry, so it is unit-testable without a Cloud
 Logging client.
 """
 
+from __future__ import annotations
+
 import argparse
 import re
 from collections import defaultdict
@@ -51,9 +53,10 @@ CHECKPOINT_DELETE_PATTERN = (
     r"Finished deleting checkpoint (.*) in ([0-9.]+) seconds for "
     r"global_step ([0-9]+) from rank ([0-9]+)"
 )
+_PROFILER_NUM = r"[\d\.]+(?:[eE][+-]?\d+)?"
 ACCELERATOR_BLOCKED_TIME_PATTERN = (
     r"\[_TrainingEpochLoop\]\.train_dataloader_next\s+"
-    r"(?:\|\s+[\d\.]+\s+){2}\|\s+([\d\.]+)\s+\|\s+([\d\.]+)\s+\|"
+    rf"(?:\|\s+{_PROFILER_NUM}\s+){{2}}\|\s+({_PROFILER_NUM})\s+\|\s+({_PROFILER_NUM})\s+\|"
 )
 
 CHECKPOINT_SIZE_PATTERN = (
@@ -143,11 +146,12 @@ def parse_entries(
         if m:
             rank = int(m.group(1))
             step = int(m.group(2))
-            if (step, rank) not in checkpoint_starts:
-                checkpoint_starts[(step, rank)] = {
-                    "start_time": float(m.group(3)),
-                    "path": m.group(4),
-                }
+            # Overwrite any prior unpaired start so an evicted attempt's
+            # straggler log never pairs with the re-admitted attempt's finish.
+            checkpoint_starts[(step, rank)] = {
+                "start_time": float(m.group(3)),
+                "path": m.group(4),
+            }
 
         m = re.search(CHECKPOINT_END_PATTERN, message)
         if m:
@@ -192,11 +196,11 @@ def parse_entries(
         m = re.search(CHECKPOINT_RESTORE_START_PATTERN, message)
         if m:
             rank = int(m.group(1))
-            if rank not in restore_starts:
-                restore_starts[rank] = {
-                    "start_time": float(m.group(2)),
-                    "path": m.group(3),
-                }
+            # Overwrite any prior unpaired start (see checkpoint_starts above).
+            restore_starts[rank] = {
+                "start_time": float(m.group(2)),
+                "path": m.group(3),
+            }
 
         m = re.search(CHECKPOINT_RESTORE_END_PATTERN, message)
         if m:
@@ -286,12 +290,26 @@ def parse_entries(
     return out
 
 
-def build_filter(*, project: str, run_id: str, start_time: str, end_time: str) -> str:
+def build_filter(
+    *,
+    project: str,
+    run_id: str,
+    start_time: str,
+    end_time: str,
+    cluster_name: str | None = None,
+    namespace: str | None = None,
+) -> str:
     """Cloud Logging filter matching the patterns in ``ALL_PATTERNS``."""
     regex_or = " OR ".join(f'textPayload =~ "{p}"' for p in ALL_PATTERNS)
+    extra = ""
+    if cluster_name:
+        extra += f'resource.labels.cluster_name="{cluster_name}" '
+    if namespace:
+        extra += f'resource.labels.namespace_name="{namespace}" '
     return (
         'resource.type="k8s_container" '
         f'resource.labels.project_id="{project}" '
+        f"{extra}"
         f'resource.labels.pod_name:"{run_id}-workload-0-" '
         "severity>=DEFAULT "
         f'timestamp>="{start_time}" '
@@ -311,6 +329,8 @@ def main(argv=None) -> None:
     parser.add_argument("--checkpoint-location", required=True)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--run-type", default="perf_optimization")
+    parser.add_argument("--cluster-name")
+    parser.add_argument("--namespace")
     args = parser.parse_args(argv)
 
     from google.cloud.logging_v2.services.logging_service_v2 import (
@@ -323,6 +343,8 @@ def main(argv=None) -> None:
         run_id=args.run_id,
         start_time=args.start_time,
         end_time=args.end_time,
+        cluster_name=args.cluster_name,
+        namespace=args.namespace,
     )
 
     parsed = parse_entries(

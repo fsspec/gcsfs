@@ -1,5 +1,13 @@
 # yamllint disable
+{{- include "lightning.validate" . -}}
 {{- $root := . -}}
+{{- $acc := toString .Values.accelerator -}}
+{{- $useDra := and (eq $acc "gpu") (not (empty .Values.gpu.rdmaClaimTemplate)) -}}
+{{- $jobsetLabels := deepCopy (.Values.jobsetLabels | default dict) -}}
+{{- $deadline := int (.Values.activeDeadlineSeconds | default 0) -}}
+{{- if .Values.kueueQueue -}}
+{{- $_ := set $jobsetLabels "kueue.x-k8s.io/queue-name" (toString .Values.kueueQueue) -}}
+{{- end -}}
 {{ $timestamp := now | date "2006-01-02-15-04-05" }}
 {{ $jobuuid := uuidv4 }}
 {{ $nodes := .Values.workload.nodes }}
@@ -11,7 +19,13 @@ apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
 metadata:
   name: "{{ .Release.Name }}"
-  namespace: default
+  namespace: {{ .Release.Namespace | quote }}
+  {{- if $jobsetLabels }}
+  labels:
+    {{- range $k, $v := $jobsetLabels }}
+    {{ $k | toString | quote }}: {{ $v | toString | quote }}
+    {{- end }}
+  {{- end }}
 spec:
   failurePolicy:
     maxRestarts: 0
@@ -24,28 +38,70 @@ spec:
         completions: {{ $nodes }}
         backoffLimit: 0
         completionMode: Indexed
+        {{- if gt $deadline 0 }}
+        activeDeadlineSeconds: {{ $deadline }}
+        {{- end }}
         ttlSecondsAfterFinished: 43200
         template:
           metadata:
             name: {{ .Release.Name }}
+            {{- $declaredDuration := $root.Values.declaredDurationMinutes | default "" | toString }}
+            {{- $exclusiveNode := $root.Values.workload.exclusiveNode }}
+            {{- if or $declaredDuration $exclusiveNode }}
+            labels:
+              {{- if $declaredDuration }}
+              declared-duration-minutes: {{ $declaredDuration | quote }}
+              {{- end }}
+              {{- if $exclusiveNode }}
+              gcsfs-macrobench/exclusive-node: "true"
+              {{- end }}
+            {{- end }}
             annotations:
               kubectl.kubernetes.io/default-container: workload
+              {{- if and (eq $acc "gpu") $root.Values.kueueQueue }}
+              kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname
+              {{- end }}
           spec:
             serviceAccountName: {{ $root.Values.serviceAccount }}
             subdomain: "{{ .Release.Name }}"
+            {{- if $useDra }}
+            # Pod networking keeps Workload Identity. RDMA NICs come from DRA;
+            # NCCL and its gIB net plugin come from the node and image.
+            resourceClaims:
+            - name: rdma
+              resourceClaimTemplateName: {{ $root.Values.gpu.rdmaClaimTemplate | quote }}
+            {{- end }}
             restartPolicy: Never
             {{- if $root.Values.nodeSelector }}
             nodeSelector:
               {{- toYaml $root.Values.nodeSelector | nindent 14 }}
             {{- end }}
-            {{- if $root.Values.workload.singlePodPerNode }}
+            {{- if or $root.Values.workload.singlePodPerNode $root.Values.workload.exclusiveNode }}
             affinity:
               podAntiAffinity:
                 requiredDuringSchedulingIgnoredDuringExecution:
+                {{- if $root.Values.workload.singlePodPerNode }}
                 - topologyKey: kubernetes.io/hostname
                   labelSelector:
                     matchLabels:
                       jobset.sigs.k8s.io/jobset-name: "{{ .Release.Name }}"
+                {{- end }}
+                {{- if $root.Values.workload.exclusiveNode }}
+                - topologyKey: kubernetes.io/hostname
+                  namespaceSelector: {}
+                  labelSelector:
+                    matchLabels:
+                      gcsfs-macrobench/exclusive-node: "true"
+                {{- end }}
+            {{- end }}
+            {{- if eq $acc "gpu" }}
+            tolerations:
+            - key: "nvidia.com/gpu"
+              operator: "Exists"
+            - key: "cloud.google.com/impending-node-termination"
+              operator: "Exists"
+            - key: "components.gke.io/gke-managed-components"
+              operator: "Exists"
             {{- end }}
             volumes:
             - name: workload-configuration
@@ -77,6 +133,13 @@ spec:
               image: "{{ $root.Values.workload.image }}"
               imagePullPolicy: Always
               env:
+              - name: ACCELERATOR
+                value: {{ $acc | quote }}
+              {{- $seedTarget := $root.Values.workload.seedTargetAccelerator | default "" | toString }}
+              {{- if $seedTarget }}
+              - name: SEED_TARGET_ACCELERATOR
+                value: {{ $seedTarget | quote }}
+              {{- end }}
               - name: JOB_TIMESTAMP
                 value: "{{ $timestamp }}"
               - name: JOB_UUID
@@ -88,7 +151,7 @@ spec:
                   fieldRef:
                     fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']
               - name: MASTER_ADDR
-                value: "{{ .Release.Name }}-workload-0-0.{{ .Release.Name }}.default.svc.cluster.local"
+                value: "{{ .Release.Name }}-workload-0-0.{{ .Release.Name }}.{{ .Release.Namespace }}.svc.cluster.local"
               - name: MASTER_PORT
                 value: "6002"
               - name: WORLD_SIZE
@@ -133,6 +196,9 @@ spec:
               {{- if $root.Values.workload.hostCachePath }}
               - name: HOST_CACHE_PATH
                 value: "/workload/cache"
+              {{- else }}
+              - name: MODEL_STAGING_ROOT
+                value: "/dev/shm"
               {{- end }}
               - name: TRAINING_STRATEGY
                 value: "{{ $root.Values.workload.trainingStrategy }}"
@@ -169,6 +235,17 @@ spec:
                 echo "Pod is assigned job index of $JOB_COMPLETION_INDEX"
                 sleep 10
                 bash /workload/launcher/launch-workload.sh
+              {{- if eq $acc "gpu" }}
+              resources:
+                requests:
+                  nvidia.com/gpu: {{ $ranksPerNode }}
+                limits:
+                  nvidia.com/gpu: {{ $ranksPerNode }}
+                {{- if $useDra }}
+                claims:
+                - name: rdma
+                {{- end }}
+              {{- end }}
               volumeMounts:
                 - name: workload-configuration
                   mountPath: {{ $root.Values.workload.configPath }}

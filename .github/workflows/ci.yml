@@ -79,6 +79,7 @@ jobs:
       - name: Run Macrobenchmark Infrastructure Unit Tests
         run: |
           pip install -r cloudbuild/macrobenchmarks/metrics/requirements.txt
+          pip install --no-deps torchdata
           PYTHONPATH=cloudbuild/macrobenchmarks pytest cloudbuild/macrobenchmarks/metrics/tests
           pytest gcsfs/tests/perf/macrobenchmarks --run-benchmarks-infra
       - name: Run Release Automation Tests

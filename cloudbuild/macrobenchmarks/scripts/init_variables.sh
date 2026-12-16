@@ -10,8 +10,25 @@ SAFE_BRANCH=$(echo -n "${BRANCH_NAME:-unknown}" | tr -c 'a-zA-Z0-9_.-' '-')
 if [ "${SAFE_BRANCH}" = "unknown" ]; then
   echo "ERROR: BRANCH_NAME unset."; exit 1
 fi
-if [ -z "${_INFRA_PREFIX}" ] || [ -z "${_ZONE}" ] || [ -z "${_GKE_SERVICE_ACCOUNT}" ] || [ -z "${_REQUIREMENTS}" ]; then
-  echo "ERROR: required substitution missing (_INFRA_PREFIX,_ZONE,_GKE_SERVICE_ACCOUNT,_REQUIREMENTS)."; exit 1
+if [ -z "${_INFRA_PREFIX}" ] || [ -z "${_ZONE}" ] || [ -z "${_MACHINE_TYPE:-}" ] || [ -z "${_REQUIREMENTS}" ] || { [ -z "${_CLUSTER:-}" ] && [ -z "${_GKE_SERVICE_ACCOUNT}" ]; }; then
+  echo "ERROR: required substitution missing (_INFRA_PREFIX,_ZONE,_MACHINE_TYPE,_GKE_SERVICE_ACCOUNT,_REQUIREMENTS)."; exit 1
+fi
+INFRA_PREFIX_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+if ! [[ "${_INFRA_PREFIX}" =~ ${INFRA_PREFIX_RE} ]]; then
+  echo "ERROR: _INFRA_PREFIX must be a lowercase DNS label (got '${_INFRA_PREFIX}')."; exit 1
+fi
+if [ -n "${_CLUSTER:-}" ]; then
+  if (( ${#_INFRA_PREFIX} > 25 )); then
+    echo "ERROR: _INFRA_PREFIX must be <= 25 chars in shared-cluster mode so bucket names stay <= 63 chars (got '${_INFRA_PREFIX}')."; exit 1
+  fi
+elif (( ${#_INFRA_PREFIX} > 27 )); then
+  echo "ERROR: _INFRA_PREFIX must be <= 27 chars so cluster/bucket names stay within GCP limits (got '${_INFRA_PREFIX}')."; exit 1
+fi
+ACCELERATOR="${_ACCELERATOR:-cpu}"
+if [ -z "${_CLUSTER:-}" ]; then
+  if [ "${ACCELERATOR}" != "cpu" ]; then
+    echo "ERROR: _ACCELERATOR must be cpu when _CLUSTER is unset (got '${ACCELERATOR}')."; exit 1
+  fi
 fi
 # Reject an unknown workload before provisioning anything (lib.sh defaults
 # _WORKLOAD and normalizes legacy hf-pytorch-lightning-cpu to
@@ -105,7 +122,7 @@ if ! echo "${_SIMULATED_STEP_COMPUTE_SECONDS:-1.0}" | grep -Eq '^[0-9]+(\.[0-9]+
   echo "ERROR: _SIMULATED_STEP_COMPUTE_SECONDS must be a non-negative number (got '${_SIMULATED_STEP_COMPUTE_SECONDS}')."; exit 1
 fi
 # Reject malformed zones before anything keys off them.
-if ! echo "${_ZONE}" | grep -Eq '^[a-z]+-[a-z]+[0-9]-[a-z]$'; then
+if ! echo "${_ZONE}" | grep -Eq '^[a-z]+-[a-z]+[0-9]+-[a-z]$'; then
   echo "ERROR: _ZONE must be a GCP zone like us-central1-a (got '${_ZONE}')."; exit 1
 fi
 # Derive the region from the zone so buckets and cluster co-locate; do NOT use
@@ -142,6 +159,80 @@ esac
 # Validated non-negative (0 disables shuffling).
 if ! echo "${_SHUFFLE_BUFFER_SIZE}" | grep -Eq '^(0|[1-9][0-9]*)$'; then
   echo "ERROR: _SHUFFLE_BUFFER_SIZE must be a non-negative integer (got '${_SHUFFLE_BUFFER_SIZE}')."; exit 1
+fi
+
+WORKLOAD_TIMEOUT_VAL="${_WORKLOAD_TIMEOUT_SECONDS:-14400}"
+if [ -n "${_CLUSTER:-}" ]; then
+  CLUSTER_RE='^[a-z][-a-z0-9]{4,28}[a-z0-9]/[a-z]+-[a-z]+[0-9]+(-[a-z])?/[a-z]([-a-z0-9]*[a-z0-9])?$'
+  if ! [[ "${_CLUSTER}" =~ ${CLUSTER_RE} ]]; then
+    echo "ERROR: _CLUSTER must match <project>/<location>/<name> (got '${_CLUSTER}')."; exit 1
+  fi
+  IFS='/' read -r CLUSTER_PROJECT CLUSTER_LOCATION CLUSTER_NAME <<< "${_CLUSTER}"
+  if [[ "${CLUSTER_LOCATION}" != "${REGION}" && "${CLUSTER_LOCATION}" != "${REGION}-"* ]]; then
+    echo "ERROR: _CLUSTER location '${CLUSTER_LOCATION}' does not match _ZONE region '${REGION}' (got _CLUSTER='${_CLUSTER}', _ZONE='${_ZONE}')."; exit 1
+  fi
+  if [ -n "${_HF_TOKEN:-}" ]; then
+    echo "ERROR: _HF_TOKEN is not supported in shared-cluster mode (Helm ConfigMaps and JobSet specs are readable across the namespace); stage weights in GCS and set _MODEL_ID=gs://... instead."; exit 1
+  fi
+  GPUS_PER_NODE_VAL="${_GPUS_PER_NODE:-8}"
+  if ! [[ "${GPUS_PER_NODE_VAL}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: _GPUS_PER_NODE must be a positive integer (got '${GPUS_PER_NODE_VAL}')."; exit 1
+  fi
+  if (( _RANKS_PER_NODE > GPUS_PER_NODE_VAL )); then
+    echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) exceeds _GPUS_PER_NODE (${GPUS_PER_NODE_VAL})."; exit 1
+  fi
+  if [ -n "${_KUEUE_QUEUE:-}" ] && (( _NODES > 1 && _RANKS_PER_NODE < GPUS_PER_NODE_VAL )); then
+    echo "ERROR: _KUEUE_QUEUE with _NODES > 1 requires full nodes (_RANKS_PER_NODE=${_RANKS_PER_NODE} is below _GPUS_PER_NODE=${GPUS_PER_NODE_VAL})."; exit 1
+  fi
+  if [ "${ACCELERATOR}" != "gpu" ]; then
+    echo "ERROR: shared-cluster mode currently requires _ACCELERATOR=gpu (got '${ACCELERATOR}')."; exit 1
+  fi
+  if [ "${_WORKLOAD}" != "hf-datasets-pytorch-lightning" ]; then
+    echo "ERROR: shared-cluster mode currently requires _WORKLOAD=hf-datasets-pytorch-lightning (got '${_WORKLOAD}')."; exit 1
+  fi
+  if ! [[ "${_BUCKET_TYPE}" =~ ^(regional|zonal|hns)$ ]]; then
+    echo "ERROR: shared-cluster mode supports _BUCKET_TYPE regional, zonal or hns (got '${_BUCKET_TYPE}')."; exit 1
+  fi
+  if (( WORKLOAD_TIMEOUT_VAL > 10800 )); then
+    echo "ERROR: _WORKLOAD_TIMEOUT_SECONDS must be <= 10800 in shared-cluster mode (got '${WORKLOAD_TIMEOUT_VAL}')."; exit 1
+  fi
+  if ! [[ "${_SIMULATED_STEP_COMPUTE_SECONDS:-1.0}" =~ ^0+(\.0+)?$ ]]; then
+    echo "ERROR: _SIMULATED_STEP_COMPUTE_SECONDS must be 0 in shared-cluster mode (got '${_SIMULATED_STEP_COMPUTE_SECONDS:-1.0}')."; exit 1
+  fi
+  K8S_NAME_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+  K8S_NAMESPACE="${_NAMESPACE:-default}"
+  if ! [[ "${K8S_NAMESPACE}" =~ ${K8S_NAME_RE} ]]; then
+    echo "ERROR: _NAMESPACE must be a valid DNS label (got '${K8S_NAMESPACE}')."; exit 1
+  fi
+  if [ -n "${_KUEUE_QUEUE:-}" ] && ! [[ "${_KUEUE_QUEUE}" =~ ${K8S_NAME_RE} ]]; then
+    echo "ERROR: _KUEUE_QUEUE must be a valid DNS label (got '${_KUEUE_QUEUE}')."; exit 1
+  fi
+  if [ -n "${_GPU_RDMA_CLAIM_TEMPLATE:-}" ] && ! [[ "${_GPU_RDMA_CLAIM_TEMPLATE}" =~ ${K8S_NAME_RE} ]]; then
+    echo "ERROR: _GPU_RDMA_CLAIM_TEMPLATE must be a valid DNS label (got '${_GPU_RDMA_CLAIM_TEMPLATE}')."; exit 1
+  fi
+  if [ "${_SEED_CHECKPOINT:-true}" = "true" ] && [ -z "${_CHECKPOINT_LOAD_PATH:-}" ]; then
+    if [ -z "${_SEED_MACHINE_TYPE:-}" ]; then
+      echo "ERROR: _SEED_MACHINE_TYPE is required when seeding is enabled in shared-cluster mode."; exit 1
+    fi
+    for pair in "_SEED_NODES=${_SEED_NODES:-}" "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE:-}"; do
+      key=${pair%%=*}; val=${pair#*=}
+      if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: $key must be a positive integer when seeding is enabled in shared-cluster mode (got '$val')."; exit 1
+      fi
+    done
+    SEED_WORLD=$(( _SEED_NODES * _SEED_RANKS_PER_NODE ))
+    MEASURED_WORLD=$(( _NODES * _RANKS_PER_NODE ))
+    if [ "${SEED_WORLD}" -ne "${MEASURED_WORLD}" ]; then
+      echo "ERROR: _SEED_NODES * _SEED_RANKS_PER_NODE (${_SEED_NODES} * ${_SEED_RANKS_PER_NODE} = ${SEED_WORLD}) must equal _NODES * _RANKS_PER_NODE (${_NODES} * ${_RANKS_PER_NODE} = ${MEASURED_WORLD})."; exit 1
+    fi
+    case "${_TRAINING_STRATEGY:-ddp}" in
+      model_parallel_*)
+        if (( _SEED_RANKS_PER_NODE % _TENSOR_PARALLEL_SIZE != 0 )); then
+          echo "ERROR: _SEED_RANKS_PER_NODE (${_SEED_RANKS_PER_NODE}) must be a multiple of _TENSOR_PARALLEL_SIZE (${_TENSOR_PARALLEL_SIZE}) for ${_TRAINING_STRATEGY}."; exit 1
+        fi
+        ;;
+    esac
+  fi
 fi
 # Validate that operator-supplied buckets actually match _BUCKET_TYPE and the
 # run's region/zone. Project-owned buckets are describable by the build SA
@@ -182,23 +273,46 @@ fi
 if [ -n "${_CHECKPOINT_LOAD_PATH}" ]; then validate_bucket "${_CHECKPOINT_LOAD_PATH}" checkpoint-load; fi
 
 
-# Machine-type availability is best-effort (container.admin lacks
-# compute.machineTypes.get); the node-pool create fails fast if wrong.
-gcloud compute machine-types describe "${_MACHINE_TYPE}" --zone=${_ZONE} --project=${PROJECT_ID} >/dev/null 2>&1 || \
-  echo "WARNING: could not verify ${_MACHINE_TYPE} in ${_ZONE} (may be a permissions gap, not a real problem)."
-echo "export BRANCH_NAME=${SAFE_BRANCH}" >> "${BUILD_VARS_FILE}"
 # Prepend 'buildid-' to ensure RUN_ID starts with a letter, satisfying GKE/K8s
 # DNS-1035 naming restrictions (since Cloud Build UUIDs can start with numbers).
-echo "export RUN_ID=buildid-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-echo "export CLUSTER_NAME=${_INFRA_PREFIX}-gke-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-echo "export NETWORK_NAME=${_INFRA_PREFIX}-net-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-echo "export SUBNET_NAME=${_INFRA_PREFIX}-subnet-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-echo "export CHECKPOINT_BUCKET=${_INFRA_PREFIX}-macrobench-checkpoint-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-if [ -n "${_DATASET_PATH:-}" ]; then
-  echo "export DATASET_BUCKET=${_INFRA_PREFIX}-macrobench-dataset-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+RUN_ID="buildid-${SHORT_BUILD_ID}"
+SEED_RELEASE="${RUN_ID}-s"
+NOW_EPOCH=$(date +%s)
+
+printf 'export BRANCH_NAME=%q\n' "${SAFE_BRANCH}" >> "${BUILD_VARS_FILE}"
+printf 'export RUN_ID=%q\n' "${RUN_ID}" >> "${BUILD_VARS_FILE}"
+printf 'export SEED_RELEASE=%q\n' "${SEED_RELEASE}" >> "${BUILD_VARS_FILE}"
+if [ -n "${_CLUSTER:-}" ]; then
+  DECLARED_DURATION_MINUTES=$(( (WORKLOAD_TIMEOUT_VAL + 59) / 60 ))
+  BUILD_BUDGET="${BUILD_TIMEOUT_SECONDS:-86400}"
+  BUILD_DEADLINE_EPOCH=$(( NOW_EPOCH + BUILD_BUDGET - 1800 ))
+  printf 'export SHARED_CLUSTER=true\n' >> "${BUILD_VARS_FILE}"
+  printf 'export CLUSTER_PROJECT=%q\n' "${CLUSTER_PROJECT}" >> "${BUILD_VARS_FILE}"
+  printf 'export CLUSTER_LOCATION=%q\n' "${CLUSTER_LOCATION}" >> "${BUILD_VARS_FILE}"
+  printf 'export CLUSTER_NAME=%q\n' "${CLUSTER_NAME}" >> "${BUILD_VARS_FILE}"
+  printf 'export K8S_NAMESPACE=%q\n' "${K8S_NAMESPACE}" >> "${BUILD_VARS_FILE}"
+  printf 'export DECLARED_DURATION_MINUTES=%q\n' "${DECLARED_DURATION_MINUTES}" >> "${BUILD_VARS_FILE}"
+  printf 'export CHECKPOINT_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-shared-checkpoint-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+  if [ -n "${_DATASET_PATH:-}" ]; then
+    printf 'export DATASET_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-shared-dataset-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+  fi
+else
+  # Machine-type availability is best-effort (container.admin lacks
+  # compute.machineTypes.get); the node-pool create fails fast if wrong.
+  gcloud compute machine-types describe "${_MACHINE_TYPE}" --zone="${_ZONE}" --project="${PROJECT_ID}" >/dev/null 2>&1 || \
+    echo "WARNING: could not verify ${_MACHINE_TYPE} in ${_ZONE} (may be a permissions gap, not a real problem)."
+  BUILD_DEADLINE_EPOCH=$(( NOW_EPOCH + 21600 - 1800 ))
+  printf 'export CLUSTER_NAME=%q\n' "${_INFRA_PREFIX}-gke-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+  printf 'export NETWORK_NAME=%q\n' "${_INFRA_PREFIX}-net-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+  printf 'export SUBNET_NAME=%q\n' "${_INFRA_PREFIX}-subnet-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+  printf 'export CHECKPOINT_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-checkpoint-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+  if [ -n "${_DATASET_PATH:-}" ]; then
+    printf 'export DATASET_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-dataset-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+  fi
 fi
-echo "export RESULTS_BUCKET=${_INFRA_PREFIX}-macrobench-results" >> "${BUILD_VARS_FILE}"
-echo "export REGION=${REGION}" >> "${BUILD_VARS_FILE}"
-echo "export TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}" >> "${BUILD_VARS_FILE}"
-echo "export WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS:-14400}" >> "${BUILD_VARS_FILE}"
-echo "export RUN_SOURCE=${RUN_SOURCE}" >> "${BUILD_VARS_FILE}"
+printf 'export BUILD_DEADLINE_EPOCH=%q\n' "${BUILD_DEADLINE_EPOCH}" >> "${BUILD_VARS_FILE}"
+printf 'export RESULTS_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-results" >> "${BUILD_VARS_FILE}"
+printf 'export REGION=%q\n' "${REGION}" >> "${BUILD_VARS_FILE}"
+printf 'export TORCH_DISTRIBUTED_TIMEOUT_SECONDS=%q\n' "${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}" >> "${BUILD_VARS_FILE}"
+printf 'export WORKLOAD_TIMEOUT_SECONDS=%q\n' "${WORKLOAD_TIMEOUT_VAL}" >> "${BUILD_VARS_FILE}"
+printf 'export RUN_SOURCE=%q\n' "${RUN_SOURCE}" >> "${BUILD_VARS_FILE}"
