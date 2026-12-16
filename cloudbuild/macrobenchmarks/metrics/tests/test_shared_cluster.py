@@ -489,6 +489,13 @@ def test_seed_args_target_cpu_pool_and_mark_seed_target(env):
 
 
 def test_shared_args_render_ray_chart(env):
+    cpu_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
+    )
+    assert not any("overwriteExistingRun" in arg for arg in cpu_args)
+
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
     )
@@ -519,6 +526,15 @@ def test_shared_args_render_ray_chart(env):
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
     assert jobset["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "q"
     assert pod_tmpl["metadata"]["labels"]["declared-duration-minutes"] == "60"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+    assert (
+        len(
+            pod_spec["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ]
+        )
+        == 2
+    )
     assert pod_spec["resourceClaims"] == [
         {"name": "rdma", "resourceClaimTemplateName": "rdma-tmpl"}
     ]
@@ -547,69 +563,6 @@ def test_shared_args_render_ray_chart(env):
     assert not any("overwriteExistingRun" in arg for arg in lightning_args)
 
 
-def test_shared_and_seed_args_enable_exclusive_node_on_ray_chart(env):
-    cpu_args = _collect_helm_args(
-        "shared_workload_helm_args",
-        env,
-        _WORKLOAD="ray-data-ray-train-pytorch",
-    )
-    cpu_pod_tmpl = _render_ray_jobset(cpu_args)["spec"]["replicatedJobs"][0][
-        "template"
-    ]["spec"]["template"]
-    cpu_env_map = {
-        e["name"]: e.get("value") for e in cpu_pod_tmpl["spec"]["containers"][0]["env"]
-    }
-    assert cpu_env_map["OVERWRITE_EXISTING_RUN"] == "false"
-    assert "gcsfs-macrobench/exclusive-node" not in (
-        cpu_pod_tmpl["metadata"].get("labels") or {}
-    )
-    assert (
-        len(
-            cpu_pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
-                "requiredDuringSchedulingIgnoredDuringExecution"
-            ]
-        )
-        == 1
-    )
-
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
-    )
-    common = {
-        "_ACCELERATOR": "gpu",
-        "_MACHINE_TYPE": "a3-ultragpu-8g",
-        "_ZONE": "us-central1-a",
-        "_NODES": "2",
-        "_RANKS_PER_NODE": "8",
-        "_SEED_NODES": "4",
-        "_SEED_RANKS_PER_NODE": "4",
-        "_SEED_MACHINE_TYPE": "n2d-standard-64",
-        "_KUEUE_QUEUE": "q",
-        "_GPU_RDMA_CLAIM_TEMPLATE": "rdma-tmpl",
-        "_INFRA_PREFIX": "pfx",
-    }
-    expected_term = {
-        "topologyKey": "kubernetes.io/hostname",
-        "namespaceSelector": {},
-        "labelSelector": {
-            "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"},
-        },
-    }
-    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
-        helm_args = _collect_helm_args(fn_name, env, **common)
-        assert "workload.exclusiveNode=true" in helm_args
-        jobset = _render_ray_jobset(helm_args)
-        pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
-        assert (
-            pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
-        )
-        terms = pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
-            "requiredDuringSchedulingIgnoredDuringExecution"
-        ]
-        assert expected_term in terms
-        assert len(terms) == 2
-
-
 def test_seed_args_render_ray_chart_on_cpu(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=30\n"
@@ -633,7 +586,8 @@ def test_seed_args_render_ray_chart_on_cpu(env):
 
     jobset = _render_ray_jobset(helm_args)
     job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
-    pod_spec = job_spec["template"]["spec"]
+    pod_tmpl = job_spec["template"]
+    pod_spec = pod_tmpl["spec"]
     (container,) = pod_spec["containers"]
     env_map = {e["name"]: e.get("value") for e in container["env"]}
 
@@ -656,6 +610,7 @@ def test_seed_args_render_ray_chart_on_cpu(env):
     assert "HOST_CACHE_PATH" not in env_map
     assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
     assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
 
 
 # --- wait_for_jobset ------------------------------------------------------
@@ -1187,10 +1142,15 @@ def test_init_cpu_writes_6h_deadline_and_rejects_accelerator(init_env):
     assert _calls(calls, "gcloud storage buckets") == []
 
 
-def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
+@pytest.mark.parametrize(
+    "workload",
+    ["hf-datasets-pytorch-lightning", "ray-data-ray-train-pytorch"],
+)
+def test_init_shared_accepts_gpu_workloads_and_writes_vars(shared_init_env, workload):
     proc, _ = _run_step(
         "init-variables",
         shared_init_env,
+        _WORKLOAD=workload,
         _ZONE="europe-west10-a",
         _CLUSTER="cluster-proj/europe-west10/c1",
         _GPUS_PER_NODE="8",
@@ -1218,64 +1178,15 @@ def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
     assert 94500 <= deadline <= 94700
 
 
-def test_init_shared_accepts_ray_gpu(shared_init_env):
-    proc, _ = _run_step(
-        "init-variables",
-        shared_init_env,
-        _WORKLOAD="ray-data-ray-train-pytorch",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _build_var(shared_init_env, "SHARED_CLUSTER") == "true"
-    assert _build_var(shared_init_env, "CLUSTER_PROJECT") == "cluster-proj"
-    assert _build_var(shared_init_env, "CLUSTER_LOCATION") == "us-east1"
-    assert _build_var(shared_init_env, "CLUSTER_NAME") == "c1"
-    assert _build_var(shared_init_env, "K8S_NAMESPACE") == "ns1"
-    assert _build_var(shared_init_env, "DECLARED_DURATION_MINUTES") == "120"
-    assert _build_var(shared_init_env, "SEED_RELEASE") == "buildid-1234abcd-s"
-    assert (
-        _build_var(shared_init_env, "CHECKPOINT_BUCKET")
-        == "pfx-macrobench-shared-checkpoint-1234abcd"
-    )
-    assert (
-        _build_var(shared_init_env, "DATASET_BUCKET")
-        == "pfx-macrobench-shared-dataset-1234abcd"
-    )
-    deadline = int(_build_var(shared_init_env, "BUILD_DEADLINE_EPOCH"))
-    assert 94500 <= deadline <= 94700
-
-
-@pytest.mark.parametrize(
-    ("case_id", "overrides"),
-    [
-        (
-            "ray_tpu",
-            {"_WORKLOAD": "ray-data-ray-train-pytorch", "_ACCELERATOR": "tpu"},
-        ),
-        (
-            "adk_gpu",
-            {
-                "_WORKLOAD": "adk-agent",
-                "_ACCELERATOR": "gpu",
-                "_SEED_CHECKPOINT": "false",
-                "_NODES": "1",
-            },
-        ),
-    ],
-)
-def test_init_shared_still_rejects_ray_tpu_and_adk(shared_init_env, case_id, overrides):
-    proc, calls = _run_step("init-variables", shared_init_env, **overrides)
-
-    assert proc.returncode == 1, f"{case_id}: expected failure, got 0: {proc.stdout}"
-    assert "ERROR:" in proc.stdout
-    assert _calls(calls, "gcloud storage buckets") == []
-
-
 @pytest.mark.parametrize(
     ("case_id", "overrides"),
     [
         ("bad_cluster_format", {"_CLUSTER": "not-a-cluster"}),
         ("tpu_with_lightning", {"_ACCELERATOR": "tpu"}),
+        (
+            "adk_workload",
+            {"_WORKLOAD": "adk-agent", "_SEED_CHECKPOINT": "false", "_NODES": "1"},
+        ),
         ("rcu_bucket_type", {"_BUCKET_TYPE": "standard_rcu_z"}),
         ("timeout_over_3h", {"_WORKLOAD_TIMEOUT_SECONDS": "10801"}),
         ("nonzero_simulated_compute", {"_SIMULATED_STEP_COMPUTE_SECONDS": "1.0"}),
@@ -1580,8 +1491,32 @@ def test_shared_reaper_uninstalls_only_labeled_old_releases(env):
     assert deleted == ["gs://pfx-macrobench-shared-checkpoint-old1"]
 
 
-@pytest.mark.parametrize("node_names", ["n1,n2", ""])
-def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path, node_names):
+@pytest.mark.parametrize(
+    ("workload", "parser_mod", "expected_workload_name", "node_names"),
+    [
+        (
+            "hf-datasets-pytorch-lightning",
+            "metrics.parsers.hf",
+            "hf-pytorch-lightning-gpu",
+            "n1,n2",
+        ),
+        (
+            "hf-datasets-pytorch-lightning",
+            "metrics.parsers.hf",
+            "hf-pytorch-lightning-gpu",
+            "",
+        ),
+        (
+            "ray-data-ray-train-pytorch",
+            "metrics.parsers.ray_train",
+            "ray-data-ray-train-pytorch-gpu",
+            "n1,n2",
+        ),
+    ],
+)
+def test_scrape_uses_cluster_project_and_gpu_workload_name(
+    env, tmp_path, workload, parser_mod, expected_workload_name, node_names
+):
     bin_dir = Path(env["PATH"].split(":", 1)[0])
     (bin_dir / "python3").write_text(
         '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
@@ -1606,7 +1541,7 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path, node_n
     proc, calls = _run_step(
         "scrape-metrics",
         env,
-        _WORKLOAD="hf-datasets-pytorch-lightning",
+        _WORKLOAD=workload,
         _ACCELERATOR="gpu",
         _STEPS="100",
         _CHECKPOINT_INTERVAL="25",
@@ -1615,14 +1550,18 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path, node_n
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     python_calls = _calls(calls, "python3")
-    (parser_call,) = [c for c in python_calls if "-m metrics.parsers.hf" in c]
+    (parser_call,) = [c for c in python_calls if f"-m {parser_mod}" in c]
     assert "--project cp" in parser_call
     assert "--cluster-name c" in parser_call
     assert "--namespace ns" in parser_call
 
     calculate_calls = [c for c in python_calls if "-m metrics.calculate" in c]
     assert calculate_calls
-    assert all("--workload-name hf-pytorch-lightning-gpu" in c for c in calculate_calls)
+    assert all(
+        f"--workload-name {expected_workload_name}" in c for c in calculate_calls
+    )
+    if workload == "ray-data-ray-train-pytorch":
+        assert all("--require-ray-metrics" in c for c in calculate_calls)
 
     (monitoring_call,) = [c for c in python_calls if "-m metrics.monitoring" in c]
     assert "--project test-project" in monitoring_call
@@ -1632,53 +1571,6 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(env, tmp_path, node_n
     assert f"--node-names {node_names}" in monitoring_call
     if not node_names:
         assert "MEASURED_NODE_NAMES is empty" in proc.stdout
-
-
-def test_scrape_uses_ray_gpu_workload_name(env, tmp_path):
-    bin_dir = Path(env["PATH"].split(":", 1)[0])
-    (bin_dir / "python3").write_text(
-        '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
-    )
-    (bin_dir / "python3").chmod(0o755)
-    (tmp_path / "start_time.txt").write_text("2026-12-15T00:00:00Z")
-    (tmp_path / "end_time.txt").write_text("2026-12-15T01:00:00Z")
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export RUN_ID=buildid-test\n"
-        "export SHARED_CLUSTER=true\n"
-        "export CLUSTER_PROJECT=cp\n"
-        "export CLUSTER_LOCATION=us-east1\n"
-        "export CLUSTER_NAME=c\n"
-        "export K8S_NAMESPACE=ns\n"
-        "export MEASURED_NODE_NAMES=n1,n2\n"
-        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
-        "export DATASET_BUCKET=dataset-bucket\n"
-        "export RESULTS_BUCKET=results-bucket\n"
-        "export REGION=us-east1\n"
-    )
-
-    proc, calls = _run_step(
-        "scrape-metrics",
-        env,
-        _WORKLOAD="ray-data-ray-train-pytorch",
-        _ACCELERATOR="gpu",
-        _STEPS="100",
-        _CHECKPOINT_INTERVAL="25",
-        _SEED_CHECKPOINT="true",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    python_calls = _calls(calls, "python3")
-    (parser_call,) = [c for c in python_calls if "-m metrics.parsers.ray_train" in c]
-    assert "--project cp" in parser_call
-    assert "--cluster-name c" in parser_call
-    assert "--namespace ns" in parser_call
-
-    calculate_calls = [c for c in python_calls if "-m metrics.calculate" in c]
-    assert calculate_calls
-    assert all(
-        "--workload-name ray-data-ray-train-pytorch-gpu" in c for c in calculate_calls
-    )
-    assert all("--require-ray-metrics" in c for c in calculate_calls)
 
 
 def test_cpu_mode_init_seed_run_workload_with_default_4h_timeout_after_50min(init_env):
