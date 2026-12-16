@@ -203,7 +203,7 @@ The defaults are `nodes: 2` and `ranksPerNode: 4`, which gives 8 ranks.
 | `model_parallel_full` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Unsupported (uses sharded DCP) | One file, written by rank 0 |
 | `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 6D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`, `EP`). TPU rejects `CP`. TPU Qwen3.5 also rejects `TP` and `PP` | One shard per rank |
 
-On TPU (`accelerator=tpu`), `ray-data-ray-train-pytorch` supports `ddp` and
+On TPU (`accelerator=tpu`), `ray-data-ray-train-pytorch` supports
 `fsdp_sharded` only.
 
 ## Checkpoints
