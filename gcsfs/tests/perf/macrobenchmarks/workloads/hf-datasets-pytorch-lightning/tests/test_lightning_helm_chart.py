@@ -206,3 +206,18 @@ def test_invalid_chart_values_fail(sets, expected_error):
     result = _render_raw(*sets)
     assert result.returncode != 0
     assert expected_error in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("sets", "expected"),
+    [
+        ((), None),
+        (("activeDeadlineSeconds=6000",), 6000),
+        # Kubernetes fails a Job with a zero deadline as soon as it starts.
+        (("activeDeadlineSeconds=0",), None),
+    ],
+    ids=["default", "set", "zero"],
+)
+def test_active_deadline_seconds_render(sets, expected):
+    job_spec = _jobset(_render(*sets))["spec"]["replicatedJobs"][0]["template"]["spec"]
+    assert job_spec.get("activeDeadlineSeconds") == expected

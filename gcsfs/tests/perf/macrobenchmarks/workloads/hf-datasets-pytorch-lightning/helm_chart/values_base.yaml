@@ -15,6 +15,9 @@ accelerator: cpu
 kueueQueue: ""
 # Pod template label declared-duration-minutes (empty omits the label).
 declaredDurationMinutes: ""
+# Job activeDeadlineSeconds. Empty or 0 omits the deadline; the shared-cluster
+# pipeline sets it just above its run timeout.
+activeDeadlineSeconds: ""
 # Extra labels added to the JobSet metadata.labels.
 jobsetLabels: {}
 

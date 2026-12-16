@@ -65,6 +65,8 @@ case "$*" in
     # BUCKET in STUB_CACHES stands for the listed bucket.
     b="${6#gs://}"; [ -n "$STUB_CACHES" ] && printf '%s\n' "${STUB_CACHES//BUCKET/$b}" ;;
   "storage buckets list"*) [ -n "$STUB_BUCKETS" ] && printf '%s\n' "$STUB_BUCKETS" ;;
+  "container clusters list"*) [ -n "$STUB_CLUSTERS" ] && printf '%s\n' "$STUB_CLUSTERS" ;;
+  "builds list"*) [ -n "$STUB_ONGOING_BUILDS" ] && printf '%s\n' "$STUB_ONGOING_BUILDS" ;;
   "storage du"*) [ -n "$STUB_DU" ] && printf '%s\n' "$STUB_DU" ;;
   "storage ls"*) [ -n "$STUB_LS" ] && printf '%s\n' "$STUB_LS" ;;
 esac

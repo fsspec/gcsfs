@@ -329,6 +329,11 @@ shared_workload_helm_args() {
       --set "nodeSelector.topology\.kubernetes\.io/zone=${_ZONE}"
       --set-string kueueQueue="${_KUEUE_QUEUE:-}"
       --set-string declaredDurationMinutes="${DECLARED_DURATION_MINUTES:-}"
+      # Backstop for a build that is cancelled or times out (no cleanup-helm):
+      # the Job stops itself 10 minutes after the pipeline's own run timeout
+      # would have. Kubernetes restarts this clock when a suspended Job
+      # resumes, so queue time and earlier evicted attempts do not count.
+      --set activeDeadlineSeconds="$(( ${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}} + 600 ))"
       --set-string gpu.rdmaClaimTemplate="${_GPU_RDMA_CLAIM_TEMPLATE:-}"
       --set-string workload.hostCachePath=""
       --set workload.exclusiveNode=true
@@ -363,7 +368,8 @@ seed_workload_helm_args() {
 }
 
 # Retry helm uninstall up to 3 times on transient API/webhook errors while
-# treating an already-deleted release ("not found") as done.
+# treating an already-deleted release ("not found") as done. Always returns 0;
+# a release it could not remove is reported as an ERROR line on stderr.
 helm_uninstall_retry() {
   local out rc attempt
   for attempt in 1 2 3; do
@@ -382,6 +388,8 @@ helm_uninstall_retry() {
       sleep 5
     fi
   done
+  # Best-effort for every caller, so say plainly that the release is still there.
+  echo "ERROR: helm uninstall $* still failed after 3 attempts (rc=${rc}); the release may be left on the cluster, and a JobSet it owns keeps its place in the queue or keeps running." >&2
   return 0
 }
 
@@ -395,6 +403,53 @@ _fail_wait_jobset() {
   fi
   record_failure "$step"
   return 1
+}
+
+# Read the pods of a completed JobSet. They belong to the final attempt only:
+# suspending a JobSet (a Kueue eviction) deletes its running pods, and
+# re-admission creates new ones.
+# Sets MEASURED_NODE_NAMES (comma-separated, deduplicated). When start_time_file
+# is given, moves it to the earliest pod start time, so the metrics window
+# covers the final attempt even when an eviction and re-admission fell between
+# two polls of wait_for_jobset and were never seen.
+# Never fails the step: a listing error (after 3 attempts) or missing start
+# times is reported on stderr and start_time_file keeps its poll-based value.
+# Usage: capture_final_attempt_pods <jobset-name> [<start-time-file>]
+capture_final_attempt_pods() {
+  local jobset="$1" start_time_file="${2:-}" pods="" attempt node started earliest=""
+  MEASURED_NODE_NAMES=""
+  for attempt in 1 2 3; do
+    if pods=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" \
+        -o jsonpath='{range .items[*]}{.spec.nodeName}{"\t"}{.status.startTime}{"\n"}{end}') \
+        && [[ -n "$pods" ]]; then
+      break
+    fi
+    pods=""
+    if (( attempt < 3 )); then
+      sleep 5
+    fi
+  done
+  if [[ -z "$pods" ]]; then
+    echo "WARNING: could not list the pods of JobSet ${jobset} after 3 attempts; node names are unknown (utilization columns will be N/A) and the metrics window keeps its poll-based start." >&2
+    return 0
+  fi
+  MEASURED_NODE_NAMES=$(printf '%s\n' "$pods" | cut -f1 | awk 'NF && !seen[$0]++' | paste -sd, -)
+  while IFS=$'\t' read -r node started; do
+    # RFC 3339 UTC timestamps of equal length order as plain strings.
+    if [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+        && [[ -z "$earliest" || "$started" < "$earliest" ]]; then
+      earliest="$started"
+    fi
+  done <<< "$pods"
+  if [[ -z "$start_time_file" ]]; then
+    return 0
+  fi
+  if [[ -z "$earliest" ]]; then
+    echo "WARNING: the pods of JobSet ${jobset} report no start time; the metrics window keeps its poll-based start." >&2
+    return 0
+  fi
+  printf '%s\n' "$earliest" > "$start_time_file"
+  echo "Metrics window starts at ${earliest}, the earliest pod start of JobSet ${jobset}'s final attempt."
 }
 
 # Maximum number of Kueue evictions tolerated per JobSet in shared-cluster mode
@@ -416,8 +471,9 @@ MAX_EVICTIONS="${MAX_EVICTIONS:-5}"
 # If Kueue evicts an admitted JobSet (.spec.suspend == true), returns to phase 1
 # up to MAX_EVICTIONS times; the next eviction (or any .status.restarts > 0 or
 # Failed condition) fails and uninstalls the release. When start_time_file is
-# given, stamps each admission's UTC time there so metrics cover only the final
-# attempt.
+# given, stamps each admission's UTC time there (the last poll that still saw
+# the JobSet suspended); capture_final_attempt_pods then tightens it to the
+# final attempt's pod start time, which also covers an eviction no poll saw.
 # Usage: wait_for_jobset <jobset-name> <step-id> [<reserve-seconds>] [<start-time-file>]
 wait_for_jobset() {
   local jobset="$1" step="$2" reserve_seconds="${3:-0}" start_time_file="${4:-}" complete failed i now

@@ -48,9 +48,15 @@ if ! wait_for_jobset "$RUN_ID" run-workload 2700 "${WORKSPACE_DIR}/start_time.tx
   exit 1
 fi
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${WORKSPACE_DIR}/end_time.txt"
-MEASURED_NODE_NAMES=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${RUN_ID}" \
-  -o jsonpath='{.items[*].spec.nodeName}' 2>/dev/null \
-  | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd, - || true)
+if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+  # Only the final attempt's pods are left, so they give both the measured
+  # nodes and the start of the metrics window (see capture_final_attempt_pods).
+  capture_final_attempt_pods "$RUN_ID" "${WORKSPACE_DIR}/start_time.txt"
+else
+  MEASURED_NODE_NAMES=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${RUN_ID}" \
+    -o jsonpath='{.items[*].spec.nodeName}' 2>/dev/null \
+    | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd, - || true)
+fi
 printf 'export MEASURED_NODE_NAMES=%q\n' "${MEASURED_NODE_NAMES}" >> "${BUILD_VARS_FILE}"
 # z rows measure RAPID saves; helper skips if no checkpoint was written (possible on short Ray runs).
 if [ "${RCU_STATE}" = "z" ]; then

@@ -151,9 +151,12 @@ steps:
     allowFailure: true
     env:
       - "PROJECT_ID=${PROJECT_ID}"
+      - "LOCATION=${LOCATION}"
       - "_INFRA_PREFIX=${_INFRA_PREFIX}"
       - "_CLUSTER=${_CLUSTER}"
       - "_ZONE=${_ZONE}"
+      # Keep in sync with the timeout at the bottom of this file.
+      - "BUILD_TIMEOUT_SECONDS=86400"
     args: ["cloudbuild/macrobenchmarks/scripts/cleanup_leaked_resources.sh"]
     waitFor: ["init-variables"]
 
@@ -195,6 +198,7 @@ steps:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
       - "_CLUSTER=${_CLUSTER}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
     args: ["cloudbuild/macrobenchmarks/scripts/check_cluster.sh"]
     waitFor: ["init-variables"]
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # check-cluster: in shared-cluster mode, verify connectivity, JobSet CRD
-# availability, and permission to create JobSets before running workloads.
+# availability, the namespace permissions the pipeline uses, and that the Kueue
+# LocalQueue exists, before any bucket is created or workload is queued.
 # No-ops in ephemeral CPU mode.
 set -eE
 source "$(dirname "$0")/lib.sh"
@@ -22,11 +23,51 @@ if ! JOBSET_API=$(kubectl get --raw /apis/jobset.x-k8s.io/v1alpha2 2>&1) \
   exit 1
 fi
 
-CAN_CREATE=$(kubectl auth can-i create jobsets.jobset.x-k8s.io 2>&1 || true)
-if [[ "${CAN_CREATE}" != "yes" ]]; then
-  echo "ERROR: missing permission to create jobsets.jobset.x-k8s.io in namespace ${K8S_NAMESPACE} (kubectl auth can-i returned: '${CAN_CREATE}')." >&2
+# What the pipeline does in the namespace: Helm (HELM_DRIVER=configmap) keeps
+# its release state in ConfigMaps and creates and deletes the chart's JobSet,
+# ConfigMaps and Service; the wait loop reads the JobSet; run-workload lists the
+# pods. A missing verb otherwise shows up late: without get on jobsets the wait
+# loop polls until the queue deadline.
+REQUIRED_PERMISSIONS=(
+  "create jobsets.jobset.x-k8s.io" "get jobsets.jobset.x-k8s.io"
+  "list jobsets.jobset.x-k8s.io" "delete jobsets.jobset.x-k8s.io"
+  "create services" "get services" "list services" "delete services"
+  "create configmaps" "get configmaps" "list configmaps"
+  "update configmaps" "delete configmaps"
+  "get pods" "list pods"
+)
+MISSING_PERMISSIONS=()
+for permission in "${REQUIRED_PERMISSIONS[@]}"; do
+  # Unquoted on purpose: "<verb> <resource>" is two arguments.
+  # shellcheck disable=SC2086
+  answer=$(kubectl auth can-i ${permission} 2>&1 || true)
+  if [[ "${answer}" != "yes" ]]; then
+    MISSING_PERMISSIONS+=("${permission} (kubectl auth can-i returned: '${answer}')")
+  fi
+done
+if (( ${#MISSING_PERMISSIONS[@]} > 0 )); then
+  echo "ERROR: missing permissions in namespace ${K8S_NAMESPACE} on cluster ${CLUSTER_NAME}:" >&2
+  printf '  %s\n' "${MISSING_PERMISSIONS[@]}" >&2
   record_failure check-cluster
   exit 1
+fi
+
+# A JobSet labeled with a LocalQueue that does not exist stays suspended until
+# the queue deadline. Reading LocalQueues is not a required permission, so the
+# lookup is skipped without it.
+if [[ -n "${_KUEUE_QUEUE:-}" ]]; then
+  if [[ "$(kubectl auth can-i get localqueues.kueue.x-k8s.io 2>/dev/null || true)" == "yes" ]]; then
+    if ! QUEUE_LOOKUP=$(kubectl get localqueues.kueue.x-k8s.io "${_KUEUE_QUEUE}" -o name 2>&1); then
+      if printf '%s\n' "${QUEUE_LOOKUP}" | grep -qiE 'notfound|not found'; then
+        echo "ERROR: Kueue LocalQueue '${_KUEUE_QUEUE}' does not exist in namespace ${K8S_NAMESPACE} on cluster ${CLUSTER_NAME}: ${QUEUE_LOOKUP}" >&2
+        record_failure check-cluster
+        exit 1
+      fi
+      echo "WARNING: could not look up Kueue LocalQueue '${_KUEUE_QUEUE}' in namespace ${K8S_NAMESPACE}: ${QUEUE_LOOKUP}" >&2
+    fi
+  else
+    echo "No permission to read Kueue LocalQueues in namespace ${K8S_NAMESPACE}; skipping the check that '${_KUEUE_QUEUE}' exists."
+  fi
 fi
 
 echo "Cluster ${CLUSTER_NAME} (namespace ${K8S_NAMESPACE}) ready for JobSets."

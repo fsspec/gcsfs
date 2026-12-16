@@ -44,11 +44,36 @@ if [[ -n "${_CLUSTER:-}" || "${SHARED_CLUSTER:-false}" == "true" ]]; then
   exit 0
 fi
 
-# Must be >= the ephemeral CPU budget (21600s). A concurrently-running CPU
-# build's cluster/bucket is always younger than that build's own elapsed time,
-# so it is never reaped mid-run; only resources from a build that has already
-# ended age past this.
+# A CPU run aims to finish within 6 h, but only its JobSet waits enforce that
+# (BUILD_DEADLINE_EPOCH); the build itself may run up to the pipeline timeout.
+# Age alone therefore does not show that a resource is orphaned, so anything
+# whose build is still QUEUED or WORKING is kept too. Resource names end in the
+# first 8 characters of the owning build's ID. If the running builds cannot be
+# listed, only an age past the pipeline timeout proves the build has ended.
 THRESHOLD=21600
+ONGOING_BUILD_IDS=""
+if [[ -z "${LOCATION:-}" ]] || ! ONGOING_BUILD_IDS=$(gcloud builds list --ongoing --limit=unlimited \
+    --project="${PROJECT_ID}" --region="${LOCATION}" --format="value(id)"); then
+  ONGOING_BUILD_IDS=""
+  THRESHOLD="${BUILD_TIMEOUT_SECONDS:-86400}"
+  echo "WARNING: could not list running builds; only reaping resources older than the pipeline timeout (${THRESHOLD}s)."
+fi
+
+# Usage: is_leaked <resource-name> <age-seconds>
+is_leaked() {
+  local name="$1" age="$2" owner="${1##*-}" id
+  if [ "$age" -le "$THRESHOLD" ]; then
+    return 1
+  fi
+  while read -r id; do
+    if [[ -n "$id" && -n "$owner" && "$id" == "$owner"* ]]; then
+      echo "Keeping $name (age: ${age}s): build $id is still running."
+      return 1
+    fi
+  done <<< "$ONGOING_BUILD_IDS"
+  return 0
+}
+
 CLUSTERS=$(gcloud container clusters list --project="${PROJECT_ID}" --filter="name~'${_INFRA_PREFIX}-gke-'" --format="value(name,location,createTime)")
 while read -r name location create_time; do
   if [ -z "$name" ]; then continue; fi
@@ -56,7 +81,7 @@ while read -r name location create_time; do
   # gcloud field-name change): a bad date would otherwise make AGE garbage.
   CREATED=$(date -d "$create_time" +%s 2>/dev/null) || continue
   AGE=$((CURRENT_TIME - CREATED))
-  if [ "$AGE" -gt "$THRESHOLD" ]; then
+  if is_leaked "$name" "$AGE"; then
     echo "Deleting leaked cluster $name"
     gcloud container clusters delete "$name" --location="$location" --project="${PROJECT_ID}" --quiet || true
   fi
@@ -72,7 +97,7 @@ while read -r name creation_time; do
   if [[ "$name" =~ ^${_INFRA_PREFIX}-macrobench-(checkpoint|dataset)- ]]; then
     CREATED=$(date -d "$creation_time" +%s 2>/dev/null) || continue
     AGE=$((CURRENT_TIME - CREATED))
-    if [ "$AGE" -gt "$THRESHOLD" ]; then
+    if is_leaked "$name" "$AGE"; then
       echo "Deleting leaked bucket gs://$name"
       delete_bucket_and_caches "$name"
     fi
@@ -85,7 +110,7 @@ while read -r name region creation_time; do
   if [ -z "$name" ]; then continue; fi
   CREATED=$(date -d "$creation_time" +%s 2>/dev/null) || continue
   AGE=$((CURRENT_TIME - CREATED))
-  if [ "$AGE" -gt "$THRESHOLD" ]; then
+  if is_leaked "$name" "$AGE"; then
     REGION_NAME=$(basename "$region")
     echo "Deleting leaked subnet $name in region $REGION_NAME"
     gcloud compute networks subnets delete "$name" --region="$REGION_NAME" --project="${PROJECT_ID}" --quiet || true
@@ -98,7 +123,7 @@ while read -r name creation_time; do
   if [ -z "$name" ]; then continue; fi
   CREATED=$(date -d "$creation_time" +%s 2>/dev/null) || continue
   AGE=$((CURRENT_TIME - CREATED))
-  if [ "$AGE" -gt "$THRESHOLD" ]; then
+  if is_leaked "$name" "$AGE"; then
     echo "Deleting firewall rules on leaked network $name"
     FIREWALLS=$(gcloud compute firewall-rules list --project="${PROJECT_ID}" --filter="network=$name" --format="value(name)" | tr '\n' ' ')
     if [ -n "$FIREWALLS" ]; then

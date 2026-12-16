@@ -78,6 +78,9 @@ Before creating the triggers, set up the following in your GCP project.
    * `roles/compute.networkAdmin` -- create the dedicated VPC and subnet.
    * `roles/storage.admin` -- create/describe/delete the run buckets and upload results.
    * `roles/logging.viewer` and `roles/monitoring.viewer` -- scrape metrics.
+   * `roles/cloudbuild.builds.viewer` (optional) -- lets
+     `cleanup-leaked-resources` see which builds are still running. Without it,
+     leaked CPU-run infra is reaped after 24 hours instead of 6.
    * `roles/iam.serviceAccountUser` on the GKE node service account -- so the
      build can attach it to the cluster.
    * `roles/bigquery.admin` (ingestion pipeline) -- create the dataset/tables and
@@ -119,10 +122,10 @@ Before creating the triggers, set up the following in your GCP project.
 | Step | What it does |
 | :--- | :----------- |
 | `init-variables` | Validates all substitutions and the operator-supplied buckets, derives the region and run identifiers. **Fails fast before anything is provisioned or billed.** |
-| `cleanup-leaked-resources` | Best-effort reap of orphaned infra from prior failed builds with the same `_INFRA_PREFIX`. In shared-cluster mode, never touches clusters, networks, or subnets; only reaps this pipeline's shared per-run buckets and labeled Helm releases older than 24 h. |
+| `cleanup-leaked-resources` | Best-effort reap of orphaned infra from prior failed builds with the same `_INFRA_PREFIX`: resources older than 6 h whose build (the ID suffix in their name) is no longer running. In shared-cluster mode, never touches clusters, networks, or subnets; only reaps this pipeline's shared per-run buckets and labeled Helm releases older than 24 h. |
 | `create-buckets` | Creates the per-run checkpoint bucket and per-run dataset bucket (copying `_DATASET_PATH` in), and ensures the shared results bucket exists. |
 | `create-cluster` | Ephemeral mode only (skipped when `_CLUSTER` is set): creates the dedicated VPC/subnet, the GKE cluster + a `_MACHINE_TYPE` node pool in `_ZONE` (with TIER_1 networking when enabled), and installs the JobSet controller. If the control plane can't be created in `_ZONE`, it retries in the region's other zones. |
-| `check-cluster` | Shared-cluster mode only (no-op in ephemeral mode): authenticates to `_CLUSTER`, verifies the `jobsets.jobset.x-k8s.io` CRD exists, and checks JobSet create permission in `_NAMESPACE`. |
+| `check-cluster` | Shared-cluster mode only (no-op in ephemeral mode): authenticates to `_CLUSTER`, verifies the `jobsets.jobset.x-k8s.io` CRD exists, checks the JobSet, ConfigMap, Service, and Pod permissions the pipeline uses in `_NAMESPACE`, and, when it may read LocalQueues, that `_KUEUE_QUEUE` exists. Runs before any bucket is created. |
 | `rcu-stage` | RCU bucket types only: stages the dataset in the state the type measures and checks its storage class (see [Rapid Cache Ultra bucket types](#rapid-cache-ultra-bucket-types)). |
 | `seed-checkpoint` | When `_SEED_CHECKPOINT=true` and no external checkpoint is given, generates a per-run checkpoint so the measured run exercises the **restore** path. In shared-cluster mode, runs on a CPU node pool (`_SEED_*`). |
 | `rcu-prepare-reads` | RCU bucket types only: checks the seed checkpoint's storage class, then warms the cache (warm) or replaces the objects the seed run read (cold). |
@@ -301,10 +304,13 @@ mismatch fails at `import torch` with an undefined NCCL symbol.
 ### Queueing, timeouts, and eviction
 
 * **Pipeline timeout**: `macrobenchmarks-cloudbuild.yaml` has a 24-hour
-  (`86400s`) timeout for all runs. Ephemeral CPU runs still enforce a 6-hour
-  self-limit: CPU JobSet waits stop 5 h 30 min after `init-variables`
-  (`BUILD_DEADLINE_EPOCH`), leaving 30 minutes for scrape and cleanup inside the
-  6-hour budget.
+  (`86400s`) timeout for all runs. Ephemeral CPU runs still aim for 6 hours:
+  CPU JobSet waits stop 5 h 30 min after `init-variables`
+  (`BUILD_DEADLINE_EPOCH`), which normally leaves enough time for scrape and
+  cleanup. The other steps are not capped, so a CPU build can run past 6 hours
+  (for example when the metrics scrape retries);
+  `cleanup-leaked-resources` therefore also keeps the resources of builds that
+  are still running.
 * **Two-phase wait**: in shared-cluster mode, a JobSet may wait in the Kueue
   queue for many hours before admission. The run timeout
   (`_WORKLOAD_TIMEOUT_SECONDS`) starts only after the JobSet is admitted
@@ -318,9 +324,20 @@ mismatch fails at `import torch` with an undefined NCCL symbol.
   checkpoint in place and returns to the queue to wait for re-admission with a
   fresh run timeout (still capped by the build deadline), up to 5 evictions;
   the next eviction fails the step and uninstalls the release. The seed
-  checkpoint is reused on re-admission, the measurement window start is moved
-  to the final admission, and `MEASURED_NODE_NAMES` is captured after
-  completion so the metrics scrape covers only the final, completed attempt.
+  checkpoint is reused on re-admission. After completion the step reads the
+  JobSet's pods, which belong to the final attempt only (an eviction deletes
+  the running pods): their node names become `MEASURED_NODE_NAMES` and their
+  earliest start time becomes the start of the measurement window, so the
+  metrics scrape covers only the final, completed attempt, even when an
+  eviction and re-admission fell between two 30-second polls.
+* **Job deadline**: Cloud Build skips the cleanup steps of a build that is
+  cancelled or times out, so each Job also carries `activeDeadlineSeconds` of
+  `_WORKLOAD_TIMEOUT_SECONDS` plus 10 minutes. A run that hangs after such a
+  build still stops by itself. Kubernetes restarts this clock when a
+  suspended Job resumes, so queue time and evicted attempts do not count. A
+  JobSet that is still queued when its build ends is not removed until a later
+  shared-cluster build with the same `_INFRA_PREFIX` reaps it (after 24 hours),
+  and may be admitted and run before then.
 
 ### Seeding on a CPU node pool
 
@@ -364,6 +381,11 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
     `update`, and `delete` on `configmaps` (Helm stores and updates release
     state in ConfigMaps via `HELM_DRIVER=configmap`, so no Secrets access is
     needed); plus `get`/`list` on `pods` and `get` on `pods/log`.
+    `check-cluster` fails the build up front when one of these is missing
+    (`pods/log` is only used for diagnostics and is not checked).
+  * Optional: `get` on `localqueues.kueue.x-k8s.io`, so `check-cluster` can
+    reject a `_KUEUE_QUEUE` that does not exist instead of leaving the JobSet
+    suspended until the queue timeout.
   * No cluster-scoped CRD RBAC is required (`check-cluster` verifies
     `jobset.x-k8s.io/v1alpha2` via standard Kubernetes API discovery).
 * **Pod identity** (the `default` Kubernetes service account in `_NAMESPACE`,

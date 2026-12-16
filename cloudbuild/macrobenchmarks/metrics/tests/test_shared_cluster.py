@@ -91,11 +91,26 @@ case "$*" in
     exit 1 ;;
   "auth can-i "*)
     ans="${STUB_CAN_I:-yes}"
+    # $STUB_CAN_I_DENY is a regex over "<verb> <resource>".
+    if [[ -n "${STUB_CAN_I_DENY:-}" && "$3 $4" =~ $STUB_CAN_I_DENY ]]; then
+      ans="no"
+    fi
     echo "$ans"
     [[ "$ans" == "yes" ]] || exit 1 ;;
+  "get localqueues.kueue.x-k8s.io "*)
+    if [[ "${STUB_LOCALQUEUE:-}" == "missing" ]]; then
+      echo "Error from server (NotFound): localqueues.kueue.x-k8s.io \"$3\" not found" >&2
+      exit 1
+    fi
+    echo "localqueue.kueue.x-k8s.io/$3" ;;
   "get pods "*"nodeName"*)
-    if [[ -n "${STUB_POD_NODES:-}" ]]; then
-      printf '%s' "$STUB_POD_NODES"
+    # $STUB_PODS holds one "<node>\t<startTime>" line per pod.
+    if [[ -n "${STUB_PODS_FAIL:-}" ]]; then
+      echo 'Error from server (Forbidden): pods is forbidden' >&2
+      exit 1
+    fi
+    if [[ -n "${STUB_PODS:-}" ]]; then
+      printf '%s\n' "$STUB_PODS"
     fi ;;
   "get jobsets "*)
     if [[ -n "${STUB_JOBSETS:-}" ]]; then
@@ -213,6 +228,10 @@ def _run_lib(script, env, **overrides):
     log = Path(run_env["STUB_LOG"])
     calls = log.read_text().splitlines() if log.exists() else []
     return proc, calls
+
+
+def _utc(epoch):
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _failures(env):
@@ -353,6 +372,55 @@ def test_shared_args_replace_nodepool_selector(env):
     env_map = {e["name"]: e.get("value") for e in container["env"]}
     assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env_map
+
+
+def test_shared_args_cap_job_runtime_above_the_run_timeout(env):
+    # A build that is cancelled or times out skips cleanup-helm, so the Job
+    # itself must stop a hung run. The cap sits above the pipeline's own run
+    # timeout, which should fire first and report the failure.
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export WORKLOAD_TIMEOUT_SECONDS=5400\n"
+    )
+    overrides = dict(
+        _ACCELERATOR="gpu",
+        _MACHINE_TYPE="a3-ultragpu-8g",
+        _NODES="2",
+        _RANKS_PER_NODE="8",
+        _SEED_NODES="4",
+        _SEED_RANKS_PER_NODE="4",
+        _SEED_MACHINE_TYPE="n2d-standard-64",
+        _KUEUE_QUEUE="q",
+    )
+    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
+        jobset = _render_lightning_jobset(_collect_helm_args(fn_name, env, **overrides))
+        job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
+        assert job_spec["activeDeadlineSeconds"] == 5400 + 600, fn_name
+
+
+def test_cpu_args_leave_job_runtime_uncapped(env):
+    jobset = _render_lightning_jobset(
+        _collect_helm_args("shared_workload_helm_args", env)
+    )
+    job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
+    assert "activeDeadlineSeconds" not in job_spec
+
+
+def test_helm_uninstall_retry_reports_a_release_it_could_not_remove(env):
+    helm = Path(env["PATH"].split(":", 1)[0]) / "helm"
+    helm.write_text(
+        _stub(
+            'echo "helm $*" >> "$STUB_LOG"\n'
+            'echo "Error: uninstall: timed out waiting for the condition" >&2\n'
+            "exit 1"
+        )
+    )
+    proc, calls = _run_lib("helm_uninstall_retry rel-1; echo rc=$?", env)
+
+    assert _calls(calls, "helm uninstall") == ["helm uninstall rel-1"] * 3
+    # Best-effort for every caller, so the leak has to be visible in the log.
+    assert "rc=0" in proc.stdout
+    assert "ERROR: helm uninstall rel-1" in proc.stderr
+    assert "after 3 attempts" in proc.stderr
 
 
 def test_seed_args_target_cpu_pool_and_mark_seed_target(env):
@@ -615,11 +683,10 @@ def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
 ):
     # Shared-cluster run-workload: admitted at epoch 1700000000, evicted at
     # 1700000030, queued for 2 polls (1700000060, 1700000090), re-admitted
-    # before the 1700000120 poll, then completes. start_time.txt is anchored to
-    # the last suspended poll (1700000090 -> 2023-11-14T22:14:50Z) so logs
-    # emitted in the up-to-30s gap after admission are never clipped while
-    # evicted attempt 1 remains excluded, and MEASURED_NODE_NAMES is captured
-    # after completion.
+    # before the 1700000120 poll, then completes. start_time.txt moves to the
+    # earliest start time of the final attempt's pods (1700000095), so evicted
+    # attempt 1 is excluded and nothing the final pods logged is clipped, and
+    # MEASURED_NODE_NAMES is captured after completion.
     Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export RUN_ID=buildid-test\n"
@@ -646,16 +713,17 @@ def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
         env,
         _SEED_CHECKPOINT="false",
         _WORKLOAD_TIMEOUT_SECONDS="600",
-        STUB_POD_NODES="node-final-1 node-final-2 node-final-1",
+        STUB_PODS=(
+            f"node-final-1\t{_utc(1700000097)}\n"
+            f"node-final-2\t{_utc(1700000095)}\n"
+            f"node-final-1\t{_utc(1700000099)}"
+        ),
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _failures(env) == []
     assert "JobSet buildid-test evictions: 1" in proc.stdout
-    expected_start = datetime.fromtimestamp(1700000090, tz=timezone.utc).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
-    assert (tmp_path / "start_time.txt").read_text().strip() == expected_start
+    assert (tmp_path / "start_time.txt").read_text().strip() == _utc(1700000095)
     assert (tmp_path / "end_time.txt").exists()
     assert _build_var(env, "MEASURED_NODE_NAMES") == "node-final-1,node-final-2"
     # Node capture must occur after the final Completed check (not before eviction).
@@ -669,6 +737,81 @@ def test_run_workload_moves_start_time_and_captures_final_nodes_after_eviction(
         and "nodeName" in c
     )
     assert node_query_idx > last_completed_idx
+
+
+SHARED_RUN_VARS = (
+    "export RUN_ID=buildid-test\n"
+    "export SHARED_CLUSTER=true\n"
+    "export CLUSTER_PROJECT=cp\n"
+    "export CLUSTER_LOCATION=us-east1\n"
+    "export CLUSTER_NAME=c1\n"
+    "export K8S_NAMESPACE=ns1\n"
+    "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+    "export DATASET_BUCKET=dataset-bucket\n"
+    "export RESULTS_BUCKET=results-bucket\n"
+    "export REGION=us-east1\n"
+    "export BUILD_DEADLINE_EPOCH=1700020000\n"
+)
+
+
+def test_run_workload_window_starts_at_final_pods_when_eviction_is_never_polled(
+    env, tmp_path
+):
+    # Kueue evicts and re-admits the JobSet between two 30s polls, so no poll
+    # ever sees .spec.suspend == true and no eviction is counted. The pods that
+    # exist after completion belong to the final attempt, so the metrics window
+    # must start at their earliest start time, not at the first admission.
+    Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_RUN_VARS)
+    Path(env["STUB_SEQ"]).write_text(
+        "suspend:false\n"
+        "completed:\nfailed:\nsuspend:false\nrestarts:0\n"
+        "completed:True\n"
+    )
+    proc, _ = _run_step(
+        "run-workload",
+        env,
+        _SEED_CHECKPOINT="false",
+        _WORKLOAD_TIMEOUT_SECONDS="600",
+        STUB_PODS=(f"node-a\t{_utc(1700001205)}\n" f"node-b\t{_utc(1700001200)}"),
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "JobSet buildid-test evictions: 0" in proc.stdout
+    assert (tmp_path / "start_time.txt").read_text().strip() == _utc(1700001200)
+    assert _build_var(env, "MEASURED_NODE_NAMES") == "node-a,node-b"
+
+
+@pytest.mark.parametrize(
+    "pod_stub",
+    [{"STUB_PODS_FAIL": "1"}, {"STUB_PODS": ""}, {"STUB_PODS": "node-a\t"}],
+    ids=["list-forbidden", "no-pods", "no-start-time"],
+)
+def test_run_workload_warns_and_keeps_poll_window_without_final_pod_times(
+    env, tmp_path, pod_stub
+):
+    # Suspended at the 1700000000 poll, admitted by the next one. When the final
+    # pods' start times cannot be read, start_time.txt keeps that poll anchor
+    # and the gap is reported instead of hidden.
+    Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_RUN_VARS)
+    Path(env["STUB_SEQ"]).write_text("suspend:true\nsuspend:false\ncompleted:True\n")
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _SEED_CHECKPOINT="false",
+        _WORKLOAD_TIMEOUT_SECONDS="600",
+        **pod_stub,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+    assert (tmp_path / "start_time.txt").read_text().strip() == _utc(1700000000)
+    assert "WARNING" in proc.stderr and "buildid-test" in proc.stderr
+    if "STUB_PODS_FAIL" in pod_stub:
+        assert "Forbidden" in proc.stderr
+        assert len(_calls(calls, "kubectl get pods")) == 3
+        assert _build_var(env, "MEASURED_NODE_NAMES") == ""
 
 
 def test_wait_for_jobset_fast_readmission_anchors_to_eviction_poll(env, tmp_path):
@@ -974,6 +1117,66 @@ def test_check_cluster_fails_without_jobset_permission(env):
     assert any("kubectl auth can-i create jobsets.jobset.x-k8s.io" in c for c in calls)
 
 
+SHARED_CHECK_VARS = (
+    "export SHARED_CLUSTER=true\n"
+    "export CLUSTER_PROJECT=cluster-proj\n"
+    "export CLUSTER_LOCATION=us-east1\n"
+    "export CLUSTER_NAME=c1\n"
+    "export K8S_NAMESPACE=ns1\n"
+)
+
+
+def test_check_cluster_names_every_missing_permission_the_pipeline_needs(env):
+    # create jobsets alone is not enough: Helm keeps its release in ConfigMaps,
+    # the wait loop reads the JobSet, and run-workload lists the pods. Without
+    # get on jobsets the wait loop would poll until the queue deadline.
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_CHECK_VARS)
+    proc, calls = _run_step(
+        "check-cluster",
+        env,
+        STUB_CAN_I_DENY="^(get jobsets|update configmaps|list pods)",
+    )
+
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert _failures(env) == ["check-cluster"]
+    for missing in (
+        "get jobsets.jobset.x-k8s.io",
+        "update configmaps",
+        "list pods",
+    ):
+        assert missing in output
+    assert "create jobsets.jobset.x-k8s.io" not in output
+    assert "ns1" in output
+
+
+@pytest.mark.parametrize(
+    ("queue", "stub", "returncode", "queue_lookups", "message"),
+    [
+        ("q", {}, 0, 1, ""),
+        ("q", {"STUB_LOCALQUEUE": "missing"}, 1, 1, "LocalQueue 'q'"),
+        # Reading LocalQueues is optional RBAC: skip the lookup, do not fail.
+        ("q", {"STUB_CAN_I_DENY": "localqueues"}, 0, 0, "skipping"),
+        ("", {"STUB_LOCALQUEUE": "missing"}, 0, 0, ""),
+    ],
+    ids=["queue-exists", "queue-missing", "cannot-read-queues", "no-queue"],
+)
+def test_check_cluster_rejects_a_kueue_queue_that_does_not_exist(
+    env, queue, stub, returncode, queue_lookups, message
+):
+    # A JobSet labeled with a LocalQueue that does not exist stays suspended
+    # until the queue deadline, hours after the buckets were created.
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_CHECK_VARS)
+    proc, calls = _run_step("check-cluster", env, _KUEUE_QUEUE=queue, **stub)
+
+    assert proc.returncode == returncode, proc.stdout + proc.stderr
+    assert _failures(env) == (["check-cluster"] if returncode else [])
+    lookups = _calls(calls, "kubectl get localqueues.kueue.x-k8s.io")
+    assert len(lookups) == queue_lookups
+    assert all(c.split()[3] == "q" for c in lookups)
+    assert message in (proc.stdout + proc.stderr)
+
+
 def test_cpu_reaper_never_matches_shared_bucket_names(env):
     now = datetime.now(timezone.utc)
     old = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%S+0000")
@@ -990,6 +1193,80 @@ def test_cpu_reaper_never_matches_shared_bucket_names(env):
     assert proc.returncode == 0, proc.stderr
     assert _calls(calls, "gcloud storage buckets delete") == []
     assert _calls(calls, "gcloud storage rm") == []
+
+
+def _cpu_reaper_inventory(ages_hours):
+    """Clusters and checkpoint buckets named after build IDs, with their ages."""
+    now = datetime.now(timezone.utc)
+    clusters, buckets = [], []
+    for short_id, hours in ages_hours.items():
+        created = (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S+0000")
+        clusters.append(f"pfx-gke-{short_id}\tus-central1-a\t{created}")
+        buckets.append(f"pfx-macrobench-checkpoint-{short_id}\t{created}")
+    return {"STUB_CLUSTERS": "\n".join(clusters), "STUB_BUCKETS": "\n".join(buckets)}
+
+
+def _reaped(calls):
+    clusters = [c.split()[4] for c in _calls(calls, "gcloud container clusters delete")]
+    buckets = [c.split()[4] for c in _calls(calls, "gcloud storage buckets delete")]
+    return clusters, buckets
+
+
+def test_cpu_reaper_keeps_resources_of_builds_still_running(env):
+    # The pipeline timeout is 24h, and only the JobSet waits hold a CPU run to
+    # its 6h budget, so a build can still be running (scraping, say) when its
+    # cluster and buckets pass the 6h reap age. Names end in the first 8
+    # characters of the owning build's ID.
+    Path(env["PATH"].split(":", 1)[0]).joinpath("date").unlink()
+    proc, calls = _run_step(
+        "cleanup-leaked-resources",
+        env,
+        LOCATION="us-central1",
+        STUB_ONGOING_BUILDS=(
+            "aaaaaaaa-1111-2222-3333-444444444444\n"
+            "cccccccc-1111-2222-3333-444444444444"
+        ),
+        **_cpu_reaper_inventory({"aaaaaaaa": 7, "bbbbbbbb": 7, "cccccccc": 1}),
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (builds_list,) = _calls(calls, "gcloud builds list")
+    assert "--ongoing" in builds_list
+    assert "--region=us-central1" in builds_list
+    assert "--limit=unlimited" in builds_list
+    assert _reaped(calls) == (
+        ["pfx-gke-bbbbbbbb"],
+        ["gs://pfx-macrobench-checkpoint-bbbbbbbb"],
+    )
+    assert "pfx-gke-aaaaaaaa" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"LOCATION": "us-central1", "STUB_FAIL": "builds list"},
+        {"LOCATION": ""},
+    ],
+    ids=["list-fails", "no-region"],
+)
+def test_cpu_reaper_waits_for_pipeline_timeout_when_builds_are_unknown(env, overrides):
+    # Without the list of running builds, only an age past the pipeline timeout
+    # proves that the owning build has ended.
+    Path(env["PATH"].split(":", 1)[0]).joinpath("date").unlink()
+    proc, calls = _run_step(
+        "cleanup-leaked-resources",
+        env,
+        STUB_FAIL_MESSAGE="ERROR: PERMISSION_DENIED",
+        **overrides,
+        **_cpu_reaper_inventory({"aaaaaaaa": 7, "bbbbbbbb": 30}),
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _reaped(calls) == (
+        ["pfx-gke-bbbbbbbb"],
+        ["gs://pfx-macrobench-checkpoint-bbbbbbbb"],
+    )
+    assert "WARNING" in proc.stdout + proc.stderr
 
 
 def test_shared_reaper_uninstalls_only_labeled_old_releases(env):
