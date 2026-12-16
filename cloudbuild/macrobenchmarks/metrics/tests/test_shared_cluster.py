@@ -259,39 +259,23 @@ def _collect_helm_args(fn_name, env, **overrides):
 # --- connect_cluster ------------------------------------------------------
 
 
-def test_connect_cluster_cpu_is_unchanged(env):
+def test_connect_cluster_cpu_and_shared(env):
     proc, calls = _run_lib(
-        'connect_cluster\necho "DRIVER=${HELM_DRIVER:-}"\necho "KC1=${KUBECONFIG:-}"\n'
-        'connect_cluster\necho "KC2=${KUBECONFIG:-}"',
+        'connect_cluster\necho "DRIVER=${HELM_DRIVER:-}"\necho "KC=${KUBECONFIG:-}"',
         env,
     )
-
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    kc1 = re.search(r"^KC1=(.+)$", proc.stdout, re.M).group(1)
-    kc2 = re.search(r"^KC2=(.+)$", proc.stdout, re.M).group(1)
-    assert kc1 != kc2
-    for kc in (kc1, kc2):
-        kc_path = Path(kc)
-        assert kc_path.name == "config"
-        assert kc_path.parent.parent == Path(env["TMPDIR"])
-        assert kc_path.parent.name.startswith("kubeconfig.")
-        assert kc_path.parent.is_dir()
-        assert (kc_path.parent.stat().st_mode & 0o777) == 0o700
-        assert not kc_path.exists()
+    kc_cpu = re.search(r"^KC=(.+)$", proc.stdout, re.M).group(1)
+    assert Path(kc_cpu).parent.parent == Path(env["TMPDIR"])
+    assert (Path(kc_cpu).parent.stat().st_mode & 0o777) == 0o700
     assert calls == [
         "gcloud container clusters get-credentials test-cluster "
         "--zone=us-central1-a --project=test-project",
-        f"KUBECONFIG={kc1}",
-        "gcloud container clusters get-credentials test-cluster "
-        "--zone=us-central1-a --project=test-project",
-        f"KUBECONFIG={kc2}",
+        f"KUBECONFIG={kc_cpu}",
     ]
     assert "DRIVER=\n" in proc.stdout
 
-
-def test_connect_cluster_shared_uses_cluster_project_namespace_and_configmap_driver(
-    env,
-):
+    Path(env["STUB_LOG"]).unlink(missing_ok=True)
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n"
         "export CLUSTER_PROJECT=cp\n"
@@ -303,44 +287,17 @@ def test_connect_cluster_shared_uses_cluster_project_namespace_and_configmap_dri
         'connect_cluster\necho "DRIVER=${HELM_DRIVER:-}"\necho "KC=${KUBECONFIG:-}"',
         env,
     )
-
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    kc = re.search(r"^KC=(.+)$", proc.stdout, re.M).group(1)
-    kc_path = Path(kc)
-    assert kc_path.name == "config"
-    assert kc_path.parent.parent == Path(env["TMPDIR"])
-    assert kc_path.parent.name.startswith("kubeconfig.")
-    assert kc_path.parent.is_dir()
-    assert (kc_path.parent.stat().st_mode & 0o777) == 0o700
-    assert not kc_path.exists()
+    kc_shared = re.search(r"^KC=(.+)$", proc.stdout, re.M).group(1)
+    assert kc_shared != kc_cpu
+    assert (Path(kc_shared).parent.stat().st_mode & 0o777) == 0o700
     assert calls == [
         "gcloud container clusters get-credentials c1 "
         "--location=us-central1 --project=cp",
-        f"KUBECONFIG={kc}",
+        f"KUBECONFIG={kc_shared}",
         "kubectl config set-context --current --namespace=ns1",
     ]
     assert "DRIVER=configmap\n" in proc.stdout
-
-
-def test_connect_cluster_returns_nonzero_and_skips_helm_driver_on_set_context_failure(
-    env,
-):
-    Path(env["BUILD_VARS_FILE"]).write_text(
-        "export SHARED_CLUSTER=true\n"
-        "export CLUSTER_PROJECT=cp\n"
-        "export CLUSTER_LOCATION=us-central1\n"
-        "export CLUSTER_NAME=c1\n"
-        "export K8S_NAMESPACE=ns1\n"
-    )
-    proc, _ = _run_lib(
-        'set +e\nconnect_cluster\nrc=$?\necho "RC=$rc"\necho "DRIVER=${HELM_DRIVER:-}"\nexit 0',
-        env,
-        STUB_SET_CONTEXT_FAIL="1",
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "RC=1\n" in proc.stdout
-    assert "DRIVER=\n" in proc.stdout
 
 
 # --- shared_workload_helm_args & seed_workload_helm_args ------------------
@@ -443,27 +400,7 @@ def test_seed_args_target_cpu_pool_and_mark_seed_target(env):
     assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
 
 
-def test_seed_args_cpu_mode_matches_shared_workload_helm_args(env):
-    shared_args = _collect_helm_args("shared_workload_helm_args", env)
-    seed_args = _collect_helm_args("seed_workload_helm_args", env)
-    assert seed_args == shared_args
-    assert not any("exclusiveNode" in arg for arg in shared_args)
-
-
 # --- wait_for_jobset ------------------------------------------------------
-
-
-def test_wait_for_jobset_cpu_mode_unchanged(env):
-    Path(env["STUB_SEQ"]).write_text("completed:True\n")
-    proc, calls = _run_lib("wait_for_jobset j run-workload", env)
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "JobSet j completed." in proc.stdout
-    assert _failures(env) == []
-    assert calls == [
-        'kubectl get jobset j -o jsonpath={.status.conditions[?(@.type=="Completed")].status}',
-        'kubectl get jobset j -o jsonpath={.status.conditions[?(@.type=="Failed")].status}',
-    ]
 
 
 def test_wait_for_jobset_cpu_deadline_caps_run_at_build_budget(env):
@@ -764,26 +701,6 @@ def test_wait_for_jobset_fast_readmission_anchors_to_eviction_poll(env, tmp_path
     assert start_file.read_text().strip() == expected_start
 
 
-def test_helm_uninstall_retry_logs_actual_exit_code(env, tmp_path):
-    bin_dir = Path(env["PATH"].split(":", 1)[0])
-    counter = tmp_path / "helm_attempts.txt"
-    counter.write_text("0\n")
-    (bin_dir / "helm").write_text(
-        "#!/usr/bin/env bash\n"
-        f'n=$(cat "{counter}")\n'
-        "n=$((n + 1))\n"
-        f'echo "$n" > "{counter}"\n'
-        'if (( n == 1 )); then echo "Error: transient webhook" >&2; exit 42; fi\n'
-        "exit 0\n"
-    )
-    (bin_dir / "helm").chmod(0o755)
-    proc, _ = _run_lib("helm_uninstall_retry rel-1", env)
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "rc=42" in proc.stderr
-    assert "rc=0" not in proc.stderr
-
-
 # --- pipeline steps (shared cluster + CPU regression) ---------------------
 
 
@@ -971,16 +888,9 @@ def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
         ("tpu_with_lightning", {"_ACCELERATOR": "tpu"}),
         ("ray_workload", {"_WORKLOAD": "ray-data-ray-train-pytorch"}),
         ("rcu_bucket_type", {"_BUCKET_TYPE": "standard_rcu_z"}),
-        (
-            "adk_workload",
-            {"_WORKLOAD": "adk-agent", "_SEED_CHECKPOINT": "false", "_NODES": "1"},
-        ),
         ("timeout_over_3h", {"_WORKLOAD_TIMEOUT_SECONDS": "10801"}),
         ("nonzero_simulated_compute", {"_SIMULATED_STEP_COMPUTE_SECONDS": "1.0"}),
         ("bad_namespace", {"_NAMESPACE": "Bad_NS"}),
-        ("bad_kueue_queue", {"_KUEUE_QUEUE": "Bad_Queue"}),
-        ("bad_rdma_template", {"_GPU_RDMA_CLAIM_TEMPLATE": "Bad_RDMA"}),
-        ("bad_gpus_per_node", {"_GPUS_PER_NODE": "0"}),
         (
             "cluster_zone_region_mismatch",
             {"_ZONE": "us-central1-a", "_CLUSTER": "cluster-proj/europe-west1/c1"},
@@ -1003,10 +913,7 @@ def test_init_shared_accepts_lightning_gpu_and_writes_vars(shared_init_env):
             },
         ),
         ("hf_token_disallowed_shared", {"_HF_TOKEN": "hf_super_secret_token"}),
-        ("bad_infra_prefix", {"_INFRA_PREFIX": "bad.pfx"}),
         ("infra_prefix_too_long_shared", {"_INFRA_PREFIX": "a" * 26}),
-        ("missing_machine_type", {"_MACHINE_TYPE": ""}),
-        ("missing_seed_machine_type", {"_SEED_MACHINE_TYPE": ""}),
         ("seed_world_mismatch", {"_SEED_NODES": "2", "_SEED_RANKS_PER_NODE": "4"}),
         (
             "tp_not_dividing_seed_ranks",

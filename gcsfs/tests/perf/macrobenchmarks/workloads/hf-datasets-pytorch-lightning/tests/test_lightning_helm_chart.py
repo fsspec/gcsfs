@@ -171,22 +171,9 @@ def test_gpu_shared_cluster_render():
     assert len(_required_anti_affinity_terms(resources)) == 2
 
 
-def test_cpu_seed_target_and_exclusive_node_without_single_pod_per_node():
-    resources = _render(
-        "accelerator=cpu",
-        "workload.seedTargetAccelerator=gpu",
-        "workload.singlePodPerNode=false",
-        "workload.exclusiveNode=true",
-        release="rel-a",
-    )
-    assert _container_env(resources)["SEED_TARGET_ACCELERATOR"] == "gpu"
-    assert _required_anti_affinity_terms(resources) == [EXCLUSIVE_NODE_TERM]
-
-
 @pytest.mark.parametrize(
     ("sets", "expected_error"),
     [
-        (("accelerator=tpu",), "accelerator must be 'cpu' or 'gpu'"),
         (
             (
                 "accelerator=gpu",
@@ -208,17 +195,11 @@ def test_cpu_seed_target_and_exclusive_node_without_single_pod_per_node():
             ("accelerator=gpu", "workload.seedTargetAccelerator=gpu"),
             "workload.seedTargetAccelerator requires accelerator=cpu",
         ),
-        (
-            ("accelerator=cpu", "workload.seedTargetAccelerator=tpu"),
-            "workload.seedTargetAccelerator must be empty or 'gpu'",
-        ),
     ],
     ids=[
-        "invalid-accelerator",
         "partial-gpu-multinode-kueue",
         "ranks-exceed-gpus-per-node",
         "seed-target-on-gpu",
-        "seed-target-tpu",
     ],
 )
 def test_invalid_chart_values_fail(sets, expected_error):

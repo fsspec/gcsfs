@@ -295,17 +295,8 @@ def test_build_filter_includes_all_patterns():
     for pattern in hf.ALL_PATTERNS:
         assert pattern in filter_str
     assert hf.CHECKPOINT_SIZE_PATTERN in hf.ALL_PATTERNS
-
-
-def test_build_filter_adds_cluster_and_namespace_when_given():
-    default_filter = hf.build_filter(
-        project="p",
-        run_id="r",
-        start_time="2026-01-01T00:00:00Z",
-        end_time="2026-01-01T01:00:00Z",
-    )
-    assert "cluster_name" not in default_filter
-    assert "namespace_name" not in default_filter
+    assert "cluster_name" not in filter_str
+    assert "namespace_name" not in filter_str
 
     scoped_filter = hf.build_filter(
         project="p",

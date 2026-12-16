@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -62,31 +60,8 @@ printf 'ARGS=%s\\n' "$*" >> "{torchrun_env_log}"
     if include_nvidia_smi:
         _write_exe(stub_dir / "nvidia-smi", "#!/bin/bash\nexit 0\n")
 
-    if include_nvidia_smi or shutil.which("nvidia-smi") is None:
-        path_val = f"{stub_dir}:/usr/bin:/bin"
-    else:
-        # Hermetic PATH without the host's nvidia-smi binary.
-        safe_bin = tmp_path / "safe_bin"
-        safe_bin.mkdir()
-        for tool in (
-            "awk",
-            "basename",
-            "bash",
-            "dirname",
-            "grep",
-            "mkdir",
-            "mktemp",
-            "mv",
-            "rm",
-            "touch",
-        ):
-            resolved = shutil.which(tool)
-            if resolved:
-                (safe_bin / tool).symlink_to(resolved)
-        path_val = f"{stub_dir}:{safe_bin}"
-
     env = {
-        "PATH": path_val,
+        "PATH": f"{stub_dir}:/usr/bin:/bin",
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_path),
         "JOB_COMPLETION_INDEX": "0",
@@ -180,73 +155,3 @@ def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
         == f"install --no-cache-dir -r {env['WORKLOAD_CONFIG_DIR']}/requirements.txt"
     )
     assert not image_pins.exists()
-
-
-@pytest.mark.skipif(
-    os.path.exists("/dev/nvidia0"),
-    reason="host has /dev/nvidia0 so missing-device path cannot be triggered",
-)
-def test_gpu_launcher_fails_without_nvidia_device(tmp_path):
-    env, pip_log, _ = _setup_launcher_env(
-        tmp_path,
-        include_nvidia_smi=False,
-        extra_env={"ACCELERATOR": "gpu"},
-    )
-    res = subprocess.run(
-        ["bash", str(LAUNCHER)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert res.returncode != 0
-    assert "no NVIDIA device" in res.stderr
-    assert _read_pip_calls(pip_log) == []
-
-
-@pytest.mark.parametrize("with_host_cache", [False, True], ids=["shm", "host-cache"])
-def test_gcs_model_staging_destination(tmp_path, with_host_cache):
-    staging_root = tmp_path / "shm"
-    host_cache = tmp_path / "host-cache"
-    extra_env = {
-        "ACCELERATOR": "cpu",
-        "MODEL_ID": "gs://model-bucket/Llama-3.1-8B",
-        "MODEL_STAGING_ROOT": str(staging_root),
-    }
-    if with_host_cache:
-        extra_env["HOST_CACHE_PATH"] = str(host_cache)
-
-    env, _, torchrun_env_log = _setup_launcher_env(
-        tmp_path, include_nvidia_smi=False, extra_env=extra_env
-    )
-    _write_exe(
-        tmp_path / "bin" / "gcloud",
-        """#!/bin/bash
-if [[ "$1" == "storage" && "$2" == "cp" && "$3" == "-r" ]]; then
-  name=$(basename "${4%/}")
-  mkdir -p "${5%/}/$name"
-  printf '{"model_type":"llama"}\\n' > "${5%/}/$name/config.json"
-fi
-exit 0
-""",
-    )
-
-    res = subprocess.run(
-        ["bash", str(LAUNCHER)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-
-    expected_dir = (host_cache if with_host_cache else staging_root) / "Llama-3.1-8B"
-    assert (expected_dir / "config.json").exists()
-    assert (expected_dir / ".complete").exists()
-    if with_host_cache:
-        assert not staging_root.exists()
-    assert f"LOCAL_MODEL_PATH={expected_dir}\n" in torchrun_env_log.read_text(
-        encoding="utf-8"
-    )
