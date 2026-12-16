@@ -277,17 +277,21 @@ def test_tpu_rejects_unsupported_strategy():
     ns = _extract_from_script(_PURE_DEFS, constants=_PURE_CONSTANTS)
     WorkloadConfig = ns["WorkloadConfig"]
 
-    for strategy in ("ddp", "fsdp_sharded"):
-        cfg = WorkloadConfig(
-            **_base_config_kwargs(
-                strategy=strategy,
-                accelerator="tpu",
-                tpu_topology="2x2x2",
-            )
+    cfg = WorkloadConfig(
+        **_base_config_kwargs(
+            strategy="fsdp_sharded",
+            accelerator="tpu",
+            tpu_topology="2x2x2",
         )
-        cfg.validate()
+    )
+    cfg.validate()
 
-    for strategy in ("fsdp_full", "model_parallel_sharded", "model_parallel_full"):
+    for strategy in (
+        "ddp",
+        "fsdp_full",
+        "model_parallel_sharded",
+        "model_parallel_full",
+    ):
         cfg = WorkloadConfig(
             **_base_config_kwargs(
                 strategy=strategy,
@@ -300,7 +304,7 @@ def test_tpu_rejects_unsupported_strategy():
 
     missing_topology = WorkloadConfig(
         **_base_config_kwargs(
-            strategy="ddp",
+            strategy="fsdp_sharded",
             accelerator="tpu",
             tpu_topology=None,
         )
@@ -325,15 +329,14 @@ def test_active_training_module_uses_payload_on_tpu_and_gpu():
     ddp_cfg = WorkloadConfig(
         **_base_config_kwargs(
             strategy="ddp",
-            accelerator="tpu",
-            tpu_topology="2x2x2",
+            accelerator="gpu",
         )
     )
 
     assert active_training_module(model, fsdp_cfg, accelerator="tpu") == "PAYLOAD"
     assert active_training_module(model, fsdp_cfg, accelerator="gpu") == "PAYLOAD"
     assert active_training_module(model, fsdp_cfg, accelerator="cpu") == "PROBE"
-    assert active_training_module(model, ddp_cfg, accelerator="tpu") is model
+    assert active_training_module(model, ddp_cfg, accelerator="gpu") is model
 
 
 def test_build_optimizer_tpu_avoids_fused_and_frozen_materialization(monkeypatch):
@@ -502,3 +505,57 @@ def test_rng_state_skips_cuda_when_disabled(monkeypatch):
     state = _capture_rng_state(use_cuda=False)
     assert state["cuda"] == []
     _restore_rng_state(state, use_cuda=False)
+
+
+def test_fully_shard_bottom_up_isolates_norms_and_handles_tied_embeddings(monkeypatch):
+    import sys
+
+    ns = _extract_from_script(("_fully_shard_bottom_up",))
+    _fully_shard_bottom_up = ns["_fully_shard_bottom_up"]
+
+    sharded: list[object] = []
+
+    def _fake_fully_shard(module, **kwargs):
+        sharded.append((module, kwargs))
+        return module
+
+    fake_fsdp = types.ModuleType("torch.distributed.fsdp")
+    fake_fsdp.fully_shard = _fake_fully_shard
+    monkeypatch.setitem(sys.modules, "torch.distributed.fsdp", fake_fsdp)
+
+    def _make_model(*, tied: bool):
+        layer0 = types.SimpleNamespace(self_attn="attn0", mlp="mlp0")
+        layer1 = types.SimpleNamespace(self_attn="attn1", mlp="mlp1")
+        embed_weight = object()
+        embed = types.SimpleNamespace(name="embed_tokens", weight=embed_weight)
+        lm_head = types.SimpleNamespace(
+            name="lm_head", weight=embed_weight if tied else object()
+        )
+        inner = types.SimpleNamespace(layers=[layer0, layer1], embed_tokens=embed)
+        payload = types.SimpleNamespace(model=inner, lm_head=lm_head)
+        return types.SimpleNamespace(payload=payload, probe="probe")
+
+    untied = _make_model(tied=False)
+    _fully_shard_bottom_up(untied, dp_mesh="mesh", mp_policy="mp")
+    assert [m for m, _ in sharded] == [
+        "attn0",
+        "mlp0",
+        untied.payload.model.layers[0],
+        "attn1",
+        "mlp1",
+        untied.payload.model.layers[1],
+        untied.payload.model.embed_tokens,
+        untied.payload.lm_head,
+        untied.payload,
+        "probe",
+    ]
+    assert all(
+        kw == {"mesh": "mesh", "mp_policy": "mp", "reshard_after_forward": True}
+        for _, kw in sharded
+    )
+
+    sharded.clear()
+    tied = _make_model(tied=True)
+    _fully_shard_bottom_up(tied, dp_mesh="mesh", mp_policy="mp")
+    assert any(m is tied.payload.model.embed_tokens for m, _ in sharded)
+    assert all(m is not tied.payload.lm_head for m, _ in sharded)

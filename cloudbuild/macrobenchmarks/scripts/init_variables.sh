@@ -33,6 +33,16 @@ if [ -z "${_CLUSTER:-}" ]; then
     echo "ERROR: _SEED_TOLERATIONS is only supported in shared-cluster mode (_CLUSTER must be set)."; exit 1
   fi
 fi
+if [ "${ACCELERATOR}" != "tpu" ]; then
+  for pair in "_TPU_ACCELERATOR=${_TPU_ACCELERATOR:-}" \
+    "_TPU_TOPOLOGY=${_TPU_TOPOLOGY:-}" \
+    "_TPU_PRIORITY=${_TPU_PRIORITY:-}"; do
+    key=${pair%%=*}; val=${pair#*=}
+    if [ -n "$val" ]; then
+      echo "ERROR: $key is only supported when _ACCELERATOR=tpu (got '${val}' with _ACCELERATOR=${ACCELERATOR})."; exit 1
+    fi
+  done
+fi
 # Reject an unknown workload before provisioning anything (lib.sh defaults
 # _WORKLOAD and normalizes legacy hf-pytorch-lightning-cpu to
 # hf-datasets-pytorch-lightning).
@@ -229,11 +239,11 @@ if [ -n "${_CLUSTER:-}" ]; then
     if [ -z "${_TPU_ACCELERATOR:-}" ]; then
       echo "ERROR: _TPU_ACCELERATOR is required when _ACCELERATOR=tpu."; exit 1
     fi
-    if ! [[ "${_TPU_ACCELERATOR}" =~ ${K8S_NAME_RE} ]]; then
-      echo "ERROR: _TPU_ACCELERATOR must be a valid DNS label (got '${_TPU_ACCELERATOR}')."; exit 1
+    if [ "${_TPU_ACCELERATOR}" != "tpu7x" ]; then
+      echo "ERROR: _TPU_ACCELERATOR must be tpu7x when _ACCELERATOR=tpu (got '${_TPU_ACCELERATOR}')."; exit 1
     fi
-    if ! [[ "${_TPU_TOPOLOGY:-}" =~ ^[1-9][0-9]*(x[1-9][0-9]*){1,2}$ ]]; then
-      echo "ERROR: _TPU_TOPOLOGY must match WxH or WxHxD positive integers when _ACCELERATOR=tpu (got '${_TPU_TOPOLOGY:-}')."; exit 1
+    if ! [[ "${_TPU_TOPOLOGY:-}" =~ ^[1-9][0-9]*x[1-9][0-9]*x[1-9][0-9]*$ ]]; then
+      echo "ERROR: _TPU_TOPOLOGY must match WxHxD positive integers when _ACCELERATOR=tpu (got '${_TPU_TOPOLOGY:-}')."; exit 1
     fi
     TPU_CHIPS_PER_NODE_VAL="${_TPU_CHIPS_PER_NODE:-4}"
     if ! [[ "${TPU_CHIPS_PER_NODE_VAL}" =~ ^[1-9][0-9]*$ ]]; then
@@ -248,13 +258,14 @@ if [ -n "${_CLUSTER:-}" ]; then
     if [ "${TPU_TOPO_CHIPS}" -ne "${EXPECTED_TPU_CHIPS}" ]; then
       echo "ERROR: _TPU_TOPOLOGY=${_TPU_TOPOLOGY} (${TPU_TOPO_CHIPS} chips) does not match _NODES * _TPU_CHIPS_PER_NODE (${_NODES} * ${TPU_CHIPS_PER_NODE_VAL} = ${EXPECTED_TPU_CHIPS})."; exit 1
     fi
-    if [ "${_RANKS_PER_NODE}" -ne "${TPU_CHIPS_PER_NODE_VAL}" ] && [ "${_RANKS_PER_NODE}" -ne $(( TPU_CHIPS_PER_NODE_VAL * 2 )) ]; then
-      echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) must equal _TPU_CHIPS_PER_NODE (${TPU_CHIPS_PER_NODE_VAL}) or twice it ($(( TPU_CHIPS_PER_NODE_VAL * 2 ))) when _ACCELERATOR=tpu."; exit 1
+    EXPECTED_TPU_RANKS=$(( TPU_CHIPS_PER_NODE_VAL * 2 ))
+    if [ "${_RANKS_PER_NODE}" -ne "${EXPECTED_TPU_RANKS}" ]; then
+      echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) must equal 2 * _TPU_CHIPS_PER_NODE (${EXPECTED_TPU_RANKS}) when _ACCELERATOR=tpu."; exit 1
     fi
     case "${_TRAINING_STRATEGY:-ddp}" in
-      ddp|fsdp_sharded) ;;
+      fsdp_sharded) ;;
       *)
-        echo "ERROR: _ACCELERATOR=tpu supports _TRAINING_STRATEGY ddp or fsdp_sharded (got '${_TRAINING_STRATEGY:-ddp}')."; exit 1
+        echo "ERROR: _ACCELERATOR=tpu supports _TRAINING_STRATEGY=fsdp_sharded (got '${_TRAINING_STRATEGY:-ddp}')."; exit 1
         ;;
     esac
     if [ -n "${_GPU_RDMA_CLAIM_TEMPLATE:-}" ]; then

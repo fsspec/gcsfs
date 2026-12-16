@@ -62,15 +62,14 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   GPUs (`nvidia.com/gpu`) per pod and adds GPU, impending-node-termination, and
   GKE-managed-components tolerations.
 - **TPU mode (`accelerator=tpu`):** real Llama-3.1-8B training over TorchTPU
-  (`tpu_dist` backend) with `ddp` or `fsdp_sharded`, bf16 weights and bf16
-  autocast (no `GradScaler`, non-fused `AdamW`). The chart requests
-  `tpu.chipsPerNode` TPU chips (`google.com/tpu`, default `4`) per pod, accepts
-  `workload.ranksPerNode` equal to `tpu.chipsPerNode` (one rank per chip) or
-  `2 × tpu.chipsPerNode` (one rank per TensorCore, e.g. `8` on 4-chip hosts),
-  adds `cloud.google.com/gke-tpu-accelerator` and
-  `cloud.google.com/gke-tpu-topology` node selectors plus a
-  `google.com/tpu:NoSchedule` toleration, and enforces a 20-character release
-  name limit.
+  (`tpu_dist` backend) with `fsdp_sharded`, bf16 weights and bf16 autocast (no
+  `GradScaler`, non-fused `AdamW`). The chart targets `tpu7x`, requests
+  `tpu.chipsPerNode` TPU chips (`google.com/tpu`, default `4`) per pod, requires
+  3D `WxHxD` `tpu.topology` and `workload.ranksPerNode == 2 × tpu.chipsPerNode`
+  (one rank per TensorCore, e.g. `8` on 4-chip hosts), adds
+  `cloud.google.com/gke-tpu-accelerator` and `cloud.google.com/gke-tpu-topology`
+  node selectors plus a `google.com/tpu:NoSchedule` toleration, and enforces a
+  20-character release name limit.
 - **Declared accelerator check:** `ACCELERATOR` and `USE_GPU` are passed to
   every pod. On GPU pods, `launcher.sh` fails fast if neither `nvidia-smi` nor
   `/dev/nvidia0` is present. In `llama_3_1_8b_ray_train.py`, every worker checks
@@ -343,12 +342,13 @@ README).
     `gpu.rdmaClaimTemplate` (default `""`; when set on GPU, attaches a DRA
     `ResourceClaimTemplate` named `rdma` while preserving pod networking and
     Workload Identity; rejected on CPU and TPU), `tpu.accelerator` (default
-    `"tpu7x"`), `tpu.chipsPerNode` (default `4`), `tpu.topology` (default `""`;
-    required for `tpu`, `WxH` or `WxHxD` chip dimensions whose product must
-    equal `workload.nodes × tpu.chipsPerNode`), `tpu.priority` (default `""`;
-    `""`, `medium`, `low`, or `very-low`; when set on TPU, sets both JobSet
-    label `kueue.x-k8s.io/priority-class` and pod `priorityClassName`),
-    `tpu.rayAcceleratorType` (default `"TPU-V7X"`), `kueueQueue` (default
+    `"tpu7x"`, must be `"tpu7x"`), `tpu.chipsPerNode` (default `4`),
+    `tpu.topology` (default `""`; required for `tpu`, 3D `WxHxD` chip
+    dimensions whose product must equal `workload.nodes × tpu.chipsPerNode`),
+    `tpu.priority` (default `""`; `""`, `medium`, `low`, or `very-low`; when
+    set on TPU, sets both JobSet label `kueue.x-k8s.io/priority-class` and pod
+    `priorityClassName`), `tpu.rayAcceleratorType` (default `"TPU-V7X"`),
+    `kueueQueue` (default
     `""`; sets `kueue.x-k8s.io/queue-name` on the JobSet and
     `kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname` on GPU
     pods), `declaredDurationMinutes` (default `""`; sets the pod label
@@ -362,20 +362,17 @@ README).
     (`workload.ranksPerNode` at least `gpu.gpusPerNode`, default `8`); Helm
     rejects partial-node multi-node configurations.
   - **TPU slice preparation (`accelerator=tpu`):**
-    - The chart requests `tpu.chipsPerNode` (`google.com/tpu`, default `4`) per
-      pod, requires `workload.ranksPerNode` to equal `tpu.chipsPerNode` (one
-      rank per chip) or `2 × tpu.chipsPerNode` (one rank per TensorCore, e.g.
-      `8` ranks per 4-chip host), and enforces a release name of at most 20
-      characters. The pipeline's `init-variables` step and
-      `llama_3_1_8b_ray_train.py` restrict `workload.trainingStrategy` to `ddp`
-      or `fsdp_sharded`.
+    - The chart requires `tpu.accelerator=tpu7x`, `workload.trainingStrategy=fsdp_sharded`,
+      3D `WxHxD` `tpu.topology`, `workload.ranksPerNode == 2 × tpu.chipsPerNode`
+      (one rank per TensorCore, e.g. `8` ranks per 4-chip host), and a release
+      name of at most 20 characters, and requests `tpu.chipsPerNode`
+      (`google.com/tpu`, default `4`) per pod.
     - Sets the raylet and TorchTPU environment that KubeRay's TPU webhook
       normally injects: the chart sets `TPU_NAME` (release name),
       `TPU_TOPOLOGY`, `TPU_ACCELERATOR_TYPE`
       (`<tpu.accelerator>-<nodes × chipsPerNode × 2>`), `TPU_TOPOLOGY_HINT`
-      (comma-separated chip topology, plus `,<ranksPerNode / chipsPerNode>` when
-      `ranksPerNode > chipsPerNode`, e.g. `2,2,2,2` for `2x2x2` at 8 ranks/node),
-      `RAY_TPU_RESOURCE_PER_CHIP` (`ranksPerNode / chipsPerNode`), and
+      (comma-separated 3D chip topology plus `,2`, e.g. `2,2,2,2` for `2x2x2` at
+      8 ranks/node), `RAY_TPU_RESOURCE_PER_CHIP` (`2`), and
       `RAY_TPU_ACCELERATOR_TYPE` (`tpu.rayAcceleratorType`).
     - Before `ray start`, `launcher.sh` defaults `TPU_WORKER_ID` to
       `JOB_COMPLETION_INDEX`, runs `python3 -m torch.tpu.distributed` (with

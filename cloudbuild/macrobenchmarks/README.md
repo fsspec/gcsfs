@@ -187,9 +187,9 @@ Before creating the triggers, set up the following in your GCP project.
 | `_KUEUE_QUEUE` | `""` | Kueue `LocalQueue` name for shared-cluster scheduling (empty disables Kueue). |
 | `_GPU_RDMA_CLAIM_TEMPLATE` | `""` | DRA `ResourceClaimTemplate` name for GPU RDMA NICs (empty disables DRA; must be empty when `_ACCELERATOR=tpu`). |
 | `_GPUS_PER_NODE` | `8` | Physical GPUs per node on the shared GPU pool (enforces `_RANKS_PER_NODE <= _GPUS_PER_NODE` and full-node multi-node Kueue runs). |
-| `_TPU_ACCELERATOR` | `""` | Shared-cluster TPU only: GKE TPU accelerator selector (`cloud.google.com/gke-tpu-accelerator`, e.g. `tpu7x`). Required when `_ACCELERATOR=tpu`. |
-| `_TPU_TOPOLOGY` | `""` | Shared-cluster TPU only: GKE TPU chip topology (`cloud.google.com/gke-tpu-topology`, e.g. `2x2x2` or `2x2`). Required when `_ACCELERATOR=tpu`; product must equal `_NODES × _TPU_CHIPS_PER_NODE`. |
-| `_TPU_PRIORITY` | `""` | Shared-cluster TPU only: optional Kueue priority class (`""`, `medium`, `low`, or `very-low`). When set, sets both `kueue.x-k8s.io/priority-class` on the JobSet and `priorityClassName` on pods. |
+| `_TPU_ACCELERATOR` | `""` | Shared-cluster TPU only: GKE TPU accelerator selector (`cloud.google.com/gke-tpu-accelerator`, must be `tpu7x`). Required when `_ACCELERATOR=tpu`; must be empty in CPU/GPU modes. |
+| `_TPU_TOPOLOGY` | `""` | Shared-cluster TPU only: 3D GKE TPU chip topology (`cloud.google.com/gke-tpu-topology`, `WxHxD` such as `2x2x2`). Required when `_ACCELERATOR=tpu` (product must equal `_NODES × _TPU_CHIPS_PER_NODE`); must be empty in CPU/GPU modes. |
+| `_TPU_PRIORITY` | `""` | Shared-cluster TPU only: optional Kueue priority class (`""`, `medium`, `low`, or `very-low`). When set, sets both `kueue.x-k8s.io/priority-class` on the JobSet and `priorityClassName` on pods; must be empty in CPU/GPU modes. |
 | `_TPU_CHIPS_PER_NODE` | `4` | Shared-cluster TPU only: TPU chips (`google.com/tpu`) requested per pod. |
 | `_SEED_MACHINE_TYPE` | `""` | Shared-cluster mode with seeding enabled: GCE instance type of the CPU node pool in `_ZONE` that runs `seed-checkpoint` (e.g. `n2d-standard-64`). |
 | `_SEED_NODES` | `""` | Shared-cluster mode with seeding enabled: node count for `seed-checkpoint`. |
@@ -327,11 +327,11 @@ substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pyt
 | :----------- | :------------------------------------- |
 | `_WORKLOAD` | Must be `ray-data-ray-train-pytorch`. |
 | `_MACHINE_TYPE` | TPU host instance type (e.g. `tpu7x-standard-4t`), matched via `node.kubernetes.io/instance-type`. |
-| `_TPU_ACCELERATOR` | Required. GKE TPU accelerator label (`cloud.google.com/gke-tpu-accelerator`, e.g. `tpu7x`). |
-| `_TPU_TOPOLOGY` | Required. Chip topology (`cloud.google.com/gke-tpu-topology`, `WxH` or `WxHxD` positive integers such as `2x2x2`). Its product must equal `_NODES × _TPU_CHIPS_PER_NODE`. |
+| `_TPU_ACCELERATOR` | Required. GKE TPU accelerator label (`cloud.google.com/gke-tpu-accelerator`, must be `tpu7x`). |
+| `_TPU_TOPOLOGY` | Required. 3D chip topology (`cloud.google.com/gke-tpu-topology`, `WxHxD` positive integers such as `2x2x2`). Its product must equal `_NODES × _TPU_CHIPS_PER_NODE`. |
 | `_TPU_CHIPS_PER_NODE` | Positive integer (default `4`). Sets `google.com/tpu` requests/limits per pod. |
-| `_RANKS_PER_NODE` | Must equal `_TPU_CHIPS_PER_NODE` (one rank per chip) or `2 × _TPU_CHIPS_PER_NODE` (one rank per TensorCore, e.g. `8` on 4-chip hosts). |
-| `_TRAINING_STRATEGY` | Must be `ddp` or `fsdp_sharded`. |
+| `_RANKS_PER_NODE` | Must equal `2 × _TPU_CHIPS_PER_NODE` (one rank per TensorCore, e.g. `8` on 4-chip hosts). |
+| `_TRAINING_STRATEGY` | Must be `fsdp_sharded`. |
 | `_TPU_PRIORITY` | Optional (`""`, `medium`, `low`, or `very-low`). When set, adds `kueue.x-k8s.io/priority-class` on the JobSet and `priorityClassName` on pods; the cluster must define a matching `PriorityClass`. |
 | `_GPU_RDMA_CLAIM_TEMPLATE` | Must be empty. |
 | `_IMAGE` | TorchTPU container image bundling `torch`, `torch-tpu`, and `libtpu` (the launcher pins those packages so `pip` does not replace them). |
@@ -343,15 +343,15 @@ substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pyt
 
 * **Fail-fast validation (`init-variables`)**: before creating buckets or
   touching the cluster, `init-variables` verifies `_WORKLOAD=ray-data-ray-train-pytorch`,
-  non-empty `_TPU_ACCELERATOR`, `_TPU_TOPOLOGY` format (`WxH` or `WxHxD`) and
+  `_TPU_ACCELERATOR=tpu7x`, 3D `_TPU_TOPOLOGY` format (`WxHxD`) and
   chip-count match (`product(_TPU_TOPOLOGY) == _NODES × _TPU_CHIPS_PER_NODE`),
-  positive `_TPU_CHIPS_PER_NODE`, `_RANKS_PER_NODE` equal to
-  `_TPU_CHIPS_PER_NODE` or `2 × _TPU_CHIPS_PER_NODE`, `_TRAINING_STRATEGY` in
-  `{ddp, fsdp_sharded}`, empty `_GPU_RDMA_CLAIM_TEMPLATE`, `_TPU_PRIORITY` in
-  `{"", medium, low, very-low}`, plus the standard shared-cluster checks
-  (`_BUCKET_TYPE` in `{regional, zonal, hns}`, `_WORKLOAD_TIMEOUT_SECONDS <= 10800`,
-  `_SIMULATED_STEP_COMPUTE_SECONDS == 0`, and matching seed world size when
-  seeding is enabled).
+  positive `_TPU_CHIPS_PER_NODE`, `_RANKS_PER_NODE == 2 × _TPU_CHIPS_PER_NODE`,
+  `_TRAINING_STRATEGY=fsdp_sharded`, empty `_GPU_RDMA_CLAIM_TEMPLATE`,
+  `_TPU_PRIORITY` in `{"", medium, low, very-low}`, plus the standard
+  shared-cluster checks (`_BUCKET_TYPE` in `{regional, zonal, hns}`,
+  `_WORKLOAD_TIMEOUT_SECONDS <= 10800`, `_SIMULATED_STEP_COMPUTE_SECONDS == 0`,
+  and matching seed world size when seeding is enabled). In CPU and GPU modes,
+  setting `_TPU_ACCELERATOR`, `_TPU_TOPOLOGY`, or `_TPU_PRIORITY` is rejected.
 * **Cluster requirements**: the target cluster must have the JobSet CRD
   (`jobsets.jobset.x-k8s.io`), TPU nodes matching
   `node.kubernetes.io/instance-type`, `topology.kubernetes.io/zone`,
@@ -390,7 +390,7 @@ _TPU_CHIPS_PER_NODE=4,\
 _TPU_PRIORITY=low,\
 _NODES=2,\
 _RANKS_PER_NODE=8,\
-_TRAINING_STRATEGY=ddp,\
+_TRAINING_STRATEGY=fsdp_sharded,\
 _SIMULATED_STEP_COMPUTE_SECONDS=0,\
 _WORKLOAD_TIMEOUT_SECONDS=3600,\
 _SEED_MACHINE_TYPE=c4-standard-96,\

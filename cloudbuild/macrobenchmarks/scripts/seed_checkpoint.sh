@@ -52,7 +52,11 @@ helm install "$SEED_RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
 
 SEED_RESERVE=$(( ${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}} + 2700 ))
 if ! wait_for_jobset "$SEED_RUN_ID" seed-checkpoint "$SEED_RESERVE"; then
-  uninstall_release "$SEED_RUN_ID" || true
+  # In shared-cluster mode with BUILD_DEADLINE_EPOCH set, wait_for_jobset's
+  # failure handler already ran foreground uninstall_release.
+  if [[ "${SHARED_CLUSTER:-false}" != "true" || -z "${BUILD_DEADLINE_EPOCH:-}" ]]; then
+    uninstall_release "$SEED_RUN_ID" || true
+  fi
   exit 1
 fi
 

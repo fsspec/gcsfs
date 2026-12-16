@@ -254,6 +254,7 @@ def test_gpu_shared_cluster_render():
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
                 "workload.seedTargetAccelerator=gpu",
             ),
             "workload.seedTargetAccelerator requires accelerator=cpu",
@@ -296,6 +297,7 @@ def test_tpu_requests_chips_selectors_and_toleration():
         "tpu.topology=2x2x2",
         "workload.nodes=2",
         "workload.ranksPerNode=8",
+        "workload.trainingStrategy=fsdp_sharded",
     )
     pod_spec = _pod_template(resources)["spec"]
     container = _container(resources)
@@ -321,6 +323,7 @@ def test_tpu_env():
         "tpu.topology=2x2x2",
         "workload.nodes=2",
         "workload.ranksPerNode=8",
+        "workload.trainingStrategy=fsdp_sharded",
     )
     env = _container_env(resources)
 
@@ -333,28 +336,19 @@ def test_tpu_env():
     assert env["ACCELERATOR"] == "tpu"
     assert env["USE_GPU"] == "false"
 
-    one_rank_per_chip_env = _container_env(
+    single_node_env = _container_env(
         _render(
             "accelerator=tpu",
-            "tpu.topology=2x2x2",
-            "workload.nodes=2",
-            "workload.ranksPerNode=4",
-        )
-    )
-    assert one_rank_per_chip_env["TPU_TOPOLOGY_HINT"] == "2,2,2"
-    assert one_rank_per_chip_env["RAY_TPU_RESOURCE_PER_CHIP"] == "1"
-
-    two_dim_env = _container_env(
-        _render(
-            "accelerator=tpu",
-            "tpu.topology=2x2",
+            "tpu.topology=2x2x1",
             "workload.nodes=1",
             "workload.ranksPerNode=8",
+            "workload.trainingStrategy=fsdp_sharded",
         )
     )
-    assert two_dim_env["TPU_TOPOLOGY"] == "2x2"
-    assert two_dim_env["TPU_TOPOLOGY_HINT"] == "2,2,2"
-    assert two_dim_env["TPU_ACCELERATOR_TYPE"] == "tpu7x-8"
+    assert single_node_env["TPU_TOPOLOGY"] == "2x2x1"
+    assert single_node_env["TPU_TOPOLOGY_HINT"] == "2,2,1,2"
+    assert single_node_env["TPU_ACCELERATOR_TYPE"] == "tpu7x-8"
+    assert single_node_env["RAY_TPU_RESOURCE_PER_CHIP"] == "2"
 
 
 def test_tpu_priority_sets_label_and_priority_class():
@@ -363,6 +357,7 @@ def test_tpu_priority_sets_label_and_priority_class():
         "tpu.topology=2x2x2",
         "workload.nodes=2",
         "workload.ranksPerNode=8",
+        "workload.trainingStrategy=fsdp_sharded",
     )
     default_jobset = _jobset(default_resources)
     default_pod_spec = _pod_template(default_resources)["spec"]
@@ -376,6 +371,7 @@ def test_tpu_priority_sets_label_and_priority_class():
         "tpu.topology=2x2x2",
         "workload.nodes=2",
         "workload.ranksPerNode=8",
+        "workload.trainingStrategy=fsdp_sharded",
         "tpu.priority=low",
     )
     prio_jobset = _jobset(prio_resources)
@@ -388,7 +384,12 @@ def test_tpu_priority_sets_label_and_priority_class():
     ("sets", "release", "expected_error"),
     [
         (
-            ("accelerator=tpu", "workload.nodes=2", "workload.ranksPerNode=8"),
+            (
+                "accelerator=tpu",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
+            ),
             "t",
             "tpu.topology is required",
         ),
@@ -397,10 +398,54 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "accelerator=tpu",
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
-                "workload.ranksPerNode=6",
+                "workload.ranksPerNode=8",
             ),
             "t",
-            "must equal tpu.chipsPerNode or 2x it",
+            "TPU accelerator supports workload.trainingStrategy='fsdp_sharded' only",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_full",
+            ),
+            "t",
+            "TPU accelerator supports workload.trainingStrategy='fsdp_sharded' only",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=model_parallel_sharded",
+            ),
+            "t",
+            "TPU accelerator supports workload.trainingStrategy='fsdp_sharded' only",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=4",
+                "workload.trainingStrategy=fsdp_sharded",
+            ),
+            "t",
+            "must equal 2x tpu.chipsPerNode",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=6",
+                "workload.trainingStrategy=fsdp_sharded",
+            ),
+            "t",
+            "must equal 2x tpu.chipsPerNode",
         ),
         (
             (
@@ -408,6 +453,7 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "tpu.topology=2x2x4",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
             ),
             "t",
             "does not match workload.nodes",
@@ -418,6 +464,7 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
             ),
             "a" * 21,
             "must be <= 20 characters",
@@ -428,6 +475,7 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
                 "gpu.rdmaClaimTemplate=x",
             ),
             "t",
@@ -439,6 +487,7 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
                 "workload.gpu=true",
             ),
             "t",
@@ -450,6 +499,7 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
                 "tpu.priority=high",
             ),
             "t",
@@ -458,12 +508,24 @@ def test_tpu_priority_sets_label_and_priority_class():
         (
             (
                 "accelerator=tpu",
+                "tpu.topology=2x2",
+                "workload.nodes=1",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
+            ),
+            "t",
+            "tpu.topology must be WxHxD chip dimensions",
+        ),
+        (
+            (
+                "accelerator=tpu",
                 "tpu.topology=2x2x1x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
             ),
             "t",
-            "tpu.topology must be WxH or WxHxD chip dimensions",
+            "tpu.topology must be WxHxD chip dimensions",
         ),
         (
             (
@@ -472,6 +534,7 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
             ),
             "t",
             "tpu.accelerator is required when accelerator=tpu",
@@ -479,9 +542,34 @@ def test_tpu_priority_sets_label_and_priority_class():
         (
             (
                 "accelerator=tpu",
+                "tpu.accelerator=tpu-v6e-slice",
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
+            ),
+            "t",
+            "tpu.accelerator must be 'tpu7x' when accelerator=tpu",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.rayAcceleratorType=",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
+            ),
+            "t",
+            "tpu.rayAcceleratorType is required when accelerator=tpu",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
                 r"nodeSelector.cloud\.google\.com/gke-tpu-accelerator=tpu-v6e-slice",
             ),
             "t",
@@ -493,10 +581,11 @@ def test_tpu_priority_sets_label_and_priority_class():
                 "tpu.topology=2x2x2",
                 "workload.nodes=2",
                 "workload.ranksPerNode=8",
-                r"nodeSelector.cloud\.google\.com/gke-tpu-topology=2x2",
+                "workload.trainingStrategy=fsdp_sharded",
+                r"nodeSelector.cloud\.google\.com/gke-tpu-topology=2x2x1",
             ),
             "t",
-            'nodeSelector cloud.google.com/gke-tpu-topology="2x2" conflicts with the chart\'s "2x2x2"',
+            'nodeSelector cloud.google.com/gke-tpu-topology="2x2x1" conflicts with the chart\'s "2x2x2"',
         ),
     ],
 )
@@ -537,6 +626,7 @@ def test_ray_default_tolerations_unchanged():
             "tpu.topology=2x2x2",
             "workload.nodes=2",
             "workload.ranksPerNode=8",
+            "workload.trainingStrategy=fsdp_sharded",
         )
     )["spec"]
     assert tpu_pod_spec["tolerations"] == [
@@ -575,6 +665,7 @@ def test_ray_extra_tolerations_added_in_cpu_and_appended_in_gpu_and_tpu():
             "tpu.topology=2x2x2",
             "workload.nodes=2",
             "workload.ranksPerNode=8",
+            "workload.trainingStrategy=fsdp_sharded",
             set_json=(extra_json,),
         )
     )["spec"]

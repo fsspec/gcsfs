@@ -634,6 +634,7 @@ def test_shared_args_render_ray_chart_on_tpu(env):
         _ZONE="us-west1-a",
         _NODES="2",
         _RANKS_PER_NODE="8",
+        _TRAINING_STRATEGY="fsdp_sharded",
         _TPU_ACCELERATOR="tpu7x",
         _TPU_TOPOLOGY="2x2x2",
         _TPU_PRIORITY="low",
@@ -683,6 +684,7 @@ def test_shared_and_seed_args_enable_exclusive_node_on_ray_tpu_chart(env):
         "_ZONE": "us-west1-a",
         "_NODES": "2",
         "_RANKS_PER_NODE": "8",
+        "_TRAINING_STRATEGY": "fsdp_sharded",
         "_SEED_NODES": "4",
         "_SEED_RANKS_PER_NODE": "4",
         "_SEED_MACHINE_TYPE": "n2d-standard-64",
@@ -1417,7 +1419,7 @@ def shared_tpu_init_env(shared_init_env):
         "_SEED_MACHINE_TYPE": "c4-standard-96",
         "_SEED_NODES": "4",
         "_SEED_RANKS_PER_NODE": "4",
-        "_TRAINING_STRATEGY": "ddp",
+        "_TRAINING_STRATEGY": "fsdp_sharded",
     }
 
 
@@ -1443,33 +1445,13 @@ def test_init_shared_accepts_ray_tpu(shared_tpu_init_env):
     deadline = int(_build_var(shared_tpu_init_env, "BUILD_DEADLINE_EPOCH"))
     assert 94500 <= deadline <= 94700
 
-    # fsdp_sharded is also supported on TPU (D6).
-    Path(shared_tpu_init_env["BUILD_VARS_FILE"]).write_text("")
-    proc, _ = _run_step(
-        "init-variables",
-        shared_tpu_init_env,
-        _TRAINING_STRATEGY="fsdp_sharded",
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-
-    # 1 rank per chip (_RANKS_PER_NODE == _TPU_CHIPS_PER_NODE) is accepted.
-    Path(shared_tpu_init_env["BUILD_VARS_FILE"]).write_text("")
-    proc, _ = _run_step(
-        "init-variables",
-        shared_tpu_init_env,
-        _RANKS_PER_NODE="4",
-        _SEED_NODES="2",
-        _SEED_RANKS_PER_NODE="4",
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-
-    # 1-node 2D topology (2x2 = 4 chips) is accepted.
+    # 1-node 3D topology (2x2x1 = 4 chips, 8 TensorCore ranks) is accepted.
     Path(shared_tpu_init_env["BUILD_VARS_FILE"]).write_text("")
     proc, _ = _run_step(
         "init-variables",
         shared_tpu_init_env,
         _NODES="1",
-        _TPU_TOPOLOGY="2x2",
+        _TPU_TOPOLOGY="2x2x1",
         _RANKS_PER_NODE="8",
         _SEED_NODES="2",
         _SEED_RANKS_PER_NODE="4",
@@ -1536,31 +1518,60 @@ def test_init_shared_rejects_tpu_topology_node_mismatch(shared_tpu_init_env):
         (
             "bad_tpu_accelerator_format",
             {"_TPU_ACCELERATOR": "Bad_Accel"},
-            "_TPU_ACCELERATOR must be a valid DNS label",
+            "_TPU_ACCELERATOR must be tpu7x",
+        ),
+        (
+            "unsupported_tpu_accelerator",
+            {"_TPU_ACCELERATOR": "tpu-v6e-slice"},
+            "_TPU_ACCELERATOR must be tpu7x",
+        ),
+        (
+            "two_dim_tpu_topology",
+            {
+                "_NODES": "1",
+                "_TPU_TOPOLOGY": "2x2",
+                "_SEED_NODES": "2",
+                "_SEED_RANKS_PER_NODE": "4",
+            },
+            "_TPU_TOPOLOGY must match WxHxD",
         ),
         (
             "bad_tpu_topology_format",
             {"_TPU_TOPOLOGY": "2x2x2x2"},
-            "_TPU_TOPOLOGY must match",
+            "_TPU_TOPOLOGY must match WxHxD",
         ),
         (
-            "ranks_not_chips_or_2x",
+            "one_rank_per_chip_rejected",
+            {
+                "_RANKS_PER_NODE": "4",
+                "_SEED_NODES": "2",
+                "_SEED_RANKS_PER_NODE": "4",
+            },
+            "_RANKS_PER_NODE (4) must equal 2 * _TPU_CHIPS_PER_NODE",
+        ),
+        (
+            "ranks_not_2x_chips",
             {
                 "_RANKS_PER_NODE": "6",
                 "_SEED_NODES": "3",
                 "_SEED_RANKS_PER_NODE": "4",
             },
-            "_RANKS_PER_NODE (6) must equal _TPU_CHIPS_PER_NODE",
+            "_RANKS_PER_NODE (6) must equal 2 * _TPU_CHIPS_PER_NODE",
+        ),
+        (
+            "unsupported_strategy_ddp",
+            {"_TRAINING_STRATEGY": "ddp"},
+            "supports _TRAINING_STRATEGY=fsdp_sharded",
         ),
         (
             "unsupported_strategy_model_parallel",
             {"_TRAINING_STRATEGY": "model_parallel_sharded"},
-            "supports _TRAINING_STRATEGY ddp or fsdp_sharded",
+            "supports _TRAINING_STRATEGY=fsdp_sharded",
         ),
         (
             "unsupported_strategy_fsdp_full",
             {"_TRAINING_STRATEGY": "fsdp_full"},
-            "supports _TRAINING_STRATEGY ddp or fsdp_sharded",
+            "supports _TRAINING_STRATEGY=fsdp_sharded",
         ),
         (
             "rdma_claim_set",
@@ -2176,6 +2187,87 @@ def test_init_cpu_rejects_seed_tolerations(init_env):
 
 
 @pytest.mark.parametrize(
+    ("var_name", "value"),
+    [
+        ("_TPU_ACCELERATOR", "tpu7x"),
+        ("_TPU_TOPOLOGY", "2x2x2"),
+        ("_TPU_PRIORITY", "low"),
+    ],
+)
+def test_init_rejects_tpu_only_substitutions_in_cpu_and_gpu_modes(
+    init_env, shared_init_env, var_name, value
+):
+    for mode, base_env in (("cpu", init_env), ("gpu", shared_init_env)):
+        proc, calls = _run_step("init-variables", base_env, **{var_name: value})
+        assert (
+            proc.returncode == 1
+        ), f"{mode}/{var_name}: expected failure: {proc.stdout}"
+        assert "ERROR:" in proc.stdout
+        assert f"{var_name} is only supported when _ACCELERATOR=tpu" in proc.stdout
+        assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_seed_checkpoint_uninstalls_once_on_wait_failure(env):
+    # Shared-cluster mode: wait_for_jobset already runs foreground uninstall on
+    # failure, so seed-checkpoint must not issue a second helm uninstall.
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SEED_RELEASE=buildid-test-s\n"
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-west1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export BUILD_DEADLINE_EPOCH=90000\n"
+        "export WORKLOAD_TIMEOUT_SECONDS=3600\n"
+    )
+    Path(env["STUB_SEQ"]).write_text("suspend:false\nfailed:True\n")
+    proc, calls = _run_step(
+        "seed-checkpoint",
+        env,
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+        _ACCELERATOR="tpu",
+        _WORKLOAD="ray-data-ray-train-pytorch",
+        _TRAINING_STRATEGY="fsdp_sharded",
+        _SEED_NODES="4",
+        _SEED_RANKS_PER_NODE="4",
+        _SEED_MACHINE_TYPE="c4-standard-96",
+        _TPU_ACCELERATOR="tpu7x",
+        _TPU_TOPOLOGY="2x2x2",
+        _TPU_PRIORITY="low",
+        _TPU_CHIPS_PER_NODE="4",
+    )
+    assert proc.returncode == 1
+    assert _calls(calls, "helm uninstall") == [
+        "helm uninstall buildid-test-s --cascade=foreground --wait --timeout 10m"
+    ]
+
+    # CPU mode: wait_for_jobset does not uninstall on failure, so
+    # seed-checkpoint still cleans up its seed release once.
+    Path(env["FAILED_FILE"]).unlink()
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SEED_RELEASE=buildid-test-s\n"
+        "export CLUSTER_NAME=test-cluster\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export BUILD_DEADLINE_EPOCH=30000\n"
+        "export WORKLOAD_TIMEOUT_SECONDS=3600\n"
+    )
+    Path(env["STUB_SEQ"]).write_text("failed:True\n")
+    proc, calls = _run_step(
+        "seed-checkpoint",
+        env,
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+        _CLUSTER="",
+    )
+    assert proc.returncode == 1
+    assert _calls(calls, "helm uninstall") == ["helm uninstall buildid-test-s"]
+
+
+@pytest.mark.parametrize(
     ("renderer", "accelerator"),
     [
         (_render_lightning_jobset, "gpu"),
@@ -2206,6 +2298,7 @@ def test_seed_args_render_seed_tolerations_on_real_charts(env, renderer, acceler
     if accelerator == "tpu":
         overrides.update(
             {
+                "_TRAINING_STRATEGY": "fsdp_sharded",
                 "_TPU_ACCELERATOR": "tpu7x",
                 "_TPU_TOPOLOGY": "2x2x2",
                 "_TPU_PRIORITY": "low",

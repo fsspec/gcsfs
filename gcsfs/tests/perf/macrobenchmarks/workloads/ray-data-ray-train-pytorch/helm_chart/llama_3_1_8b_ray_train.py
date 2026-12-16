@@ -52,7 +52,7 @@ SUPPORTED_STRATEGIES = frozenset(
     }
 )
 SUPPORTED_ACCELERATORS = frozenset({"cpu", "gpu", "tpu"})
-TPU_SUPPORTED_STRATEGIES = frozenset({"ddp", "fsdp_sharded"})
+TPU_SUPPORTED_STRATEGIES = frozenset({"fsdp_sharded"})
 
 _METRIC_LOGGER = None
 
@@ -782,25 +782,30 @@ def apply_llama_tp(model, tp_mesh):
 def _fully_shard_bottom_up(model, *, dp_mesh, mp_policy):
     from torch.distributed.fsdp import fully_shard
 
+    fsdp_kwargs = {
+        "mesh": dp_mesh,
+        "mp_policy": mp_policy,
+        "reshard_after_forward": True,
+    }
+    # Wrap large 2D weight groups separately from tiny 1D RMSNorms so every
+    # large FSDP2 all-gather shard stays a multiple of 1024 elements across
+    # 8..64 ranks (avoiding slow XLA 1D-gather reshape normalization on TPU)
+    # while keeping identical parameter FQNs and Shard(0) layouts across CPU,
+    # GPU, and TPU.
     for layer in model.payload.model.layers:
-        fully_shard(
-            layer,
-            mesh=dp_mesh,
-            mp_policy=mp_policy,
-            reshard_after_forward=True,
-        )
-    fully_shard(
-        model.payload,
-        mesh=dp_mesh,
-        mp_policy=mp_policy,
-        reshard_after_forward=True,
-    )
-    fully_shard(
-        model.probe,
-        mesh=dp_mesh,
-        mp_policy=mp_policy,
-        reshard_after_forward=True,
-    )
+        fully_shard(layer.self_attn, **fsdp_kwargs)
+        fully_shard(layer.mlp, **fsdp_kwargs)
+        fully_shard(layer, **fsdp_kwargs)
+    embed_tokens = getattr(model.payload.model, "embed_tokens", None)
+    lm_head = getattr(model.payload, "lm_head", None)
+    if embed_tokens is not None:
+        fully_shard(embed_tokens, **fsdp_kwargs)
+    if lm_head is not None and (
+        embed_tokens is None or lm_head.weight is not embed_tokens.weight
+    ):
+        fully_shard(lm_head, **fsdp_kwargs)
+    fully_shard(model.payload, **fsdp_kwargs)
+    fully_shard(model.probe, **fsdp_kwargs)
 
 
 def parallelize_benchmark_model(model, config, *, device, mp_dtype):
