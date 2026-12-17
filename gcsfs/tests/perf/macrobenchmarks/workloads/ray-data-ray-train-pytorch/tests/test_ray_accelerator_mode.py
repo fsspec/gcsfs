@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import hashlib
+import logging
 import os
 import types
 from pathlib import Path
@@ -242,6 +243,65 @@ def test_validate_tpu_rank_alignment_rejects_misordered_hosts():
 
     with pytest.raises(ValueError, match="TPU rank"):
         validate_tpu_rank_alignment([0, 1] * 8, ranks_per_node=8)
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "expected_worker_ids"),
+    [
+        # Ray orders nodes by placement-group bundle, so its node 0 can be the
+        # pod with TPU_WORKER_ID=1. TorchTPU runs correctly in either order.
+        ("tpu", ["1"] * 8 + ["0"] * 8),
+        ("gpu", None),
+    ],
+)
+def test_rank_placement_log_shows_tpu_pod_index(
+    accelerator, expected_worker_ids, monkeypatch, caplog
+):
+    node_ranks = [0] * 8 + [1] * 8
+    worker_ids = expected_worker_ids or [None] * 16
+    gathered_by_this_rank = []
+
+    def all_gather_object(output, mine):
+        gathered_by_this_rank.append(mine)
+        output[:] = list(zip(node_ranks, worker_ids))
+
+    context = types.SimpleNamespace(
+        get_world_size=lambda: 16,
+        get_world_rank=lambda: 0,
+        get_node_rank=lambda: 0,
+    )
+    ns = _extract_from_script(
+        (
+            "validate_tpu_rank_alignment",
+            "validate_tp_node_ids",
+            "gather_and_validate_placement",
+        ),
+        extra_ns={
+            "logging": logging,
+            "ray": types.SimpleNamespace(
+                train=types.SimpleNamespace(get_context=lambda: context)
+            ),
+            "torch": types.SimpleNamespace(
+                distributed=types.SimpleNamespace(all_gather_object=all_gather_object)
+            ),
+        },
+    )
+    config = types.SimpleNamespace(
+        accelerator=accelerator,
+        ranks_per_node=8,
+        is_model_parallel=False,
+        tensor_parallel_size=1,
+    )
+    monkeypatch.setenv("TPU_WORKER_ID", "1")
+
+    with caplog.at_level(logging.INFO):
+        assert ns["gather_and_validate_placement"](config) == node_ranks
+
+    assert gathered_by_this_rank == [(0, worker_ids[0])]
+    (placements,) = caplog.records[-1].args
+    assert [p["node_rank"] for p in placements] == node_ranks
+    assert [p.get("tpu_worker_id") for p in placements] == worker_ids
+    assert ("tpu_worker_id" in placements[0]) == (accelerator == "tpu")
 
 
 def test_tpu_rejects_unsupported_strategy():

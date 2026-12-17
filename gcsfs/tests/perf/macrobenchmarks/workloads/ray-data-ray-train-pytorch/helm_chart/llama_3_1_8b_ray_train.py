@@ -702,9 +702,17 @@ def validate_tp_node_ids(node_ids, *, tp_size):
 
 def gather_and_validate_placement(config):
     context = ray.train.get_context()
-    node_ranks = [None] * context.get_world_size()
-    torch.distributed.all_gather_object(node_ranks, context.get_node_rank())
-    if config.accelerator == "tpu":
+    is_tpu = config.accelerator == "tpu"
+    # Ray numbers nodes in placement-group bundle order, so its node 0 is not
+    # always the pod with TPU_WORKER_ID=0. TorchTPU works in either order; the
+    # pod index is gathered only to show the mapping in the placement log.
+    gathered = [None] * context.get_world_size()
+    torch.distributed.all_gather_object(
+        gathered,
+        (context.get_node_rank(), os.environ.get("TPU_WORKER_ID") if is_tpu else None),
+    )
+    node_ranks = [node_rank for node_rank, _ in gathered]
+    if is_tpu:
         validate_tpu_rank_alignment(
             node_ranks,
             ranks_per_node=config.ranks_per_node,
@@ -716,6 +724,7 @@ def gather_and_validate_placement(config):
             {
                 "rank": rank,
                 "node_rank": node_rank,
+                **({"tpu_worker_id": tpu_worker_id} if is_tpu else {}),
                 "dp_rank": (
                     rank // config.tensor_parallel_size
                     if config.is_model_parallel
@@ -727,7 +736,7 @@ def gather_and_validate_placement(config):
                     else 0
                 ),
             }
-            for rank, node_rank in enumerate(node_ranks)
+            for rank, (node_rank, tpu_worker_id) in enumerate(gathered)
         ]
         logging.info("Ray Train rank placement: %s", placements)
     return node_ranks

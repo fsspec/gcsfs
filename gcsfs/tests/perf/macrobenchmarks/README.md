@@ -394,7 +394,10 @@ README).
       `TORCH_DEVICE_BACKEND_AUTOLOAD=0` so parent processes do not initialize
       the TPU before Ray Train workers claim devices; workers verify device
       `tpu` and check that each host's ranks are contiguous by Ray Train's
-      `node_rank` (`rank // ranks_per_node == node_rank`).
+      `node_rank` (`rank // ranks_per_node == node_rank`). Ray numbers nodes in
+      placement-group order, so its node 0 is not always the pod with
+      `TPU_WORKER_ID=0`; TorchTPU runs in either order, and the
+      `Ray Train rank placement` log line shows each rank's `tpu_worker_id`.
     - When uninstalling TPU releases directly, use foreground cascade
       (`helm uninstall <release> --cascade=foreground --wait --timeout 10m`;
       never force-delete TPU pods).
