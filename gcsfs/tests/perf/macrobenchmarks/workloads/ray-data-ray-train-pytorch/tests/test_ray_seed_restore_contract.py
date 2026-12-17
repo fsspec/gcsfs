@@ -183,6 +183,7 @@ def _build_sharded_components(
     config = types.SimpleNamespace(
         checkpoint_format=checkpoint_format,
         strategy=strategy,
+        use_gpu=use_gpu,
     )
     manager = ns["CheckpointManager"](
         model=model,
@@ -419,7 +420,12 @@ def _load_prepare_checkpoint_ns() -> dict:
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "SUPPORTED_STRATEGIES"
+            and node.targets[0].id
+            in {
+                "SUPPORTED_STRATEGIES",
+                "SUPPORTED_ACCELERATORS",
+                "TPU_SUPPORTED_STRATEGIES",
+            }
         ):
             nodes.append(node)
     found = {
@@ -689,3 +695,50 @@ def test_clip_grad_norm_handles_mixed_2d_and_1d_dtensor_meshes(tmp_path):
         nprocs=4,
         join=True,
     )
+
+
+def test_cpu_seed_sharded_checkpoint_restores_without_cuda(monkeypatch, tmp_path):
+    ns = _load_sharded_checkpoint_ns(monkeypatch)
+    cpu_model, _, cpu_scheduler, prepared = _save_cpu_seed(ns, monkeypatch, tmp_path)
+
+    def _forbid_cuda(*_args, **_kwargs):
+        raise AssertionError("torch.cuda.* must not be called when use_gpu=False")
+
+    torch_proxy = ns["_torch_proxy"]
+    torch_proxy.cuda = types.SimpleNamespace(
+        is_available=_forbid_cuda,
+        get_rng_state_all=_forbid_cuda,
+        set_rng_state_all=_forbid_cuda,
+    )
+
+    # Non-CUDA accelerator (e.g. TPU): payload trainable, probe frozen,
+    # scaler=None, use_gpu=False.
+    torch.manual_seed(99)
+    tpu_model = _TinyBenchmarkModel()
+    tpu_model.payload.requires_grad_(True)
+    tpu_model.probe.requires_grad_(False)
+    tpu_optimizer = torch.optim.AdamW(tpu_model.parameters(), lr=1e-2)
+    tpu_scheduler = torch.optim.lr_scheduler.LambdaLR(
+        tpu_optimizer, lambda step: 0.9**step
+    )
+    tpu_config = types.SimpleNamespace(
+        checkpoint_format="sharded",
+        strategy="fsdp_sharded",
+        use_gpu=False,
+    )
+    tpu_manager = ns["CheckpointManager"](
+        model=tpu_model,
+        optimizer=tpu_optimizer,
+        scheduler=tpu_scheduler,
+        scaler=None,
+        config=tpu_config,
+    )
+
+    tpu_manager.restore(prepared.checkpoint)
+
+    assert tpu_scheduler.last_epoch == cpu_scheduler.last_epoch
+    for name, cpu_param in cpu_model.named_parameters():
+        torch.testing.assert_close(dict(tpu_model.named_parameters())[name], cpu_param)
+    for _, param in tpu_model.payload.named_parameters():
+        expected = torch.ones_like(param) * torch.finfo(param.dtype).eps
+        torch.testing.assert_close(tpu_optimizer.state[param]["exp_avg"], expected)

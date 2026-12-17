@@ -13,6 +13,9 @@
     {{- fail (printf "kueueQueue with workload.nodes > 1 needs full nodes (workload.ranksPerNode=%d is below gpu.gpusPerNode=%d)" $ranks $gpusPerNode) -}}
   {{- end -}}
 {{- end -}}
+{{- if and (hasKey .Values "extraTolerations") (not (kindIs "slice" .Values.extraTolerations)) -}}
+  {{- fail (printf "extraTolerations must be a list (got %s)" (kindOf .Values.extraTolerations)) -}}
+{{- end -}}
 {{- $seedTarget := .Values.workload.seedTargetAccelerator | default "" | toString -}}
 {{- if $seedTarget -}}
   {{- if ne $acc "cpu" -}}

@@ -622,6 +622,189 @@ def test_seed_args_render_ray_chart_on_cpu(env):
     assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
 
 
+def test_shared_args_render_ray_chart_on_tpu(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
+    )
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
+        _ACCELERATOR="tpu",
+        _MACHINE_TYPE="tpu7x-standard-4t",
+        _ZONE="us-west1-a",
+        _NODES="2",
+        _RANKS_PER_NODE="8",
+        _TRAINING_STRATEGY="fsdp_sharded",
+        _TPU_ACCELERATOR="tpu7x",
+        _TPU_TOPOLOGY="2x2x2",
+        _TPU_PRIORITY="low",
+        _TPU_CHIPS_PER_NODE="4",
+        _KUEUE_QUEUE="",
+        _GPU_RDMA_CLAIM_TEMPLATE="",
+        _INFRA_PREFIX="pfx",
+    )
+
+    jobset = _render_ray_jobset(helm_args)
+    pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+    pod_spec = pod_tmpl["spec"]
+    node_selector = pod_spec["nodeSelector"]
+    (container,) = pod_spec["containers"]
+    env_map = {e["name"]: e.get("value") for e in container["env"]}
+
+    assert "cloud.google.com/gke-nodepool" not in node_selector
+    assert node_selector["node.kubernetes.io/instance-type"] == "tpu7x-standard-4t"
+    assert node_selector["topology.kubernetes.io/zone"] == "us-west1-a"
+    assert node_selector["cloud.google.com/gke-tpu-accelerator"] == "tpu7x"
+    assert node_selector["cloud.google.com/gke-tpu-topology"] == "2x2x2"
+    assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert jobset["metadata"]["labels"]["kueue.x-k8s.io/priority-class"] == "low"
+    assert pod_spec["priorityClassName"] == "low"
+    assert pod_tmpl["metadata"]["labels"]["declared-duration-minutes"] == "60"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+    assert (
+        len(
+            pod_spec["affinity"]["podAntiAffinity"][
+                "requiredDuringSchedulingIgnoredDuringExecution"
+            ]
+        )
+        == 2
+    )
+    assert "resourceClaims" not in pod_spec
+    assert all(v["name"] != "host-cache" for v in pod_spec["volumes"])
+    assert container["resources"]["requests"]["google.com/tpu"] == 4
+    assert container["resources"]["limits"]["google.com/tpu"] == 4
+    assert "nvidia.com/gpu" not in container["resources"]["requests"]
+    assert env_map["ACCELERATOR"] == "tpu"
+    assert env_map["USE_GPU"] == "false"
+    assert env_map["TPU_TOPOLOGY"] == "2x2x2"
+    assert env_map["TPU_ACCELERATOR_TYPE"] == "tpu7x-16"
+    assert env_map["TPU_TOPOLOGY_HINT"] == "2,2,2,2"
+    assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
+    assert "HOST_CACHE_PATH" not in env_map
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
+
+
+def test_seed_args_render_ray_chart_on_cpu_for_tpu(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=30\n"
+    )
+    helm_args = _collect_helm_args(
+        "seed_workload_helm_args",
+        env,
+        _WORKLOAD="ray-data-ray-train-pytorch",
+        _ACCELERATOR="tpu",
+        _MACHINE_TYPE="tpu7x-standard-4t",
+        _ZONE="us-west1-a",
+        _NODES="2",
+        _RANKS_PER_NODE="8",
+        _TPU_ACCELERATOR="tpu7x",
+        _TPU_TOPOLOGY="2x2x2",
+        _TPU_PRIORITY="low",
+        _TPU_CHIPS_PER_NODE="4",
+        _SEED_NODES="4",
+        _SEED_RANKS_PER_NODE="4",
+        _SEED_MACHINE_TYPE="c4-standard-96",
+        _KUEUE_QUEUE="",
+        _GPU_RDMA_CLAIM_TEMPLATE="",
+        _INFRA_PREFIX="pfx",
+    )
+
+    assert not any("tpu." in arg for arg in helm_args)
+    jobset = _render_ray_jobset(helm_args)
+    job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
+    pod_tmpl = job_spec["template"]
+    pod_spec = pod_tmpl["spec"]
+    node_selector = pod_spec["nodeSelector"]
+    (container,) = pod_spec["containers"]
+    env_map = {e["name"]: e.get("value") for e in container["env"]}
+
+    resources = container.get("resources") or {}
+    assert "google.com/tpu" not in (resources.get("requests") or {})
+    assert "google.com/tpu" not in (resources.get("limits") or {})
+    assert "nvidia.com/gpu" not in (resources.get("requests") or {})
+    assert "nvidia.com/gpu" not in (resources.get("limits") or {})
+    assert "resourceClaims" not in pod_spec
+    assert "priorityClassName" not in pod_spec
+    assert "kueue.x-k8s.io/priority-class" not in jobset["metadata"].get("labels", {})
+    assert "cloud.google.com/gke-tpu-accelerator" not in node_selector
+    assert "cloud.google.com/gke-tpu-topology" not in node_selector
+    assert "cloud.google.com/gke-nodepool" not in node_selector
+    assert node_selector["node.kubernetes.io/instance-type"] == "c4-standard-96"
+    assert job_spec["parallelism"] == 4
+    assert job_spec["completions"] == 4
+    assert env_map["NNODES"] == "4"
+    assert env_map["RANKS_PER_NODE"] == "4"
+    assert env_map["USE_GPU"] == "false"
+    assert env_map["ACCELERATOR"] == "cpu"
+    assert env_map["SEED_TARGET_ACCELERATOR"] == "tpu"
+    assert env_map["MODEL_STAGING_ROOT"] == "/dev/shm"
+    assert "HOST_CACHE_PATH" not in env_map
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
+    assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+
+
+# --- uninstall_release ----------------------------------------------------
+
+
+def test_uninstall_release_uses_foreground_cascade_in_shared_mode(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SEED_RELEASE=buildid-test-s\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-west1\n"
+        "export CLUSTER_NAME=my-cluster\n"
+        "export K8S_NAMESPACE=default\n"
+    )
+    proc, calls = _run_lib("uninstall_release rel-1", env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls == ["helm uninstall rel-1 --cascade=foreground --wait --timeout 10m"]
+
+    proc, calls = _run_step("cleanup-helm", env, _SKIP_CLEANUP="false")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "helm uninstall") == [
+        "helm uninstall buildid-test --cascade=foreground --wait --timeout 10m",
+        "helm uninstall buildid-test-s --cascade=foreground --wait --timeout 10m",
+    ]
+
+    Path(env["STUB_SEQ"]).write_text("completed:True\n")
+    proc, calls = _run_step(
+        "seed-checkpoint",
+        env,
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+        _SEED_NODES="4",
+        _SEED_RANKS_PER_NODE="4",
+        _SEED_MACHINE_TYPE="c4-standard-96",
+        STUB_LS="gs://ckpt-bucket/seed/buildid-test-s/step-1.ckpt",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "helm uninstall") == [
+        "helm uninstall buildid-test-s --cascade=foreground --wait --timeout 10m",
+    ]
+
+
+def test_uninstall_release_cpu_mode_unchanged(env):
+    proc, calls = _run_lib("uninstall_release rel-1", env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls == ["helm uninstall rel-1"]
+
+    Path(env["STUB_LOG"]).unlink()
+    proc, calls = _run_lib("uninstall_release rel-1 --wait", env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls == ["helm uninstall --wait rel-1"]
+
+    proc, calls = _run_step("cleanup-helm", env, _SKIP_CLEANUP="false")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "helm uninstall") == [
+        "helm uninstall buildid-test",
+        "helm uninstall buildid-test-s",
+    ]
+
+
 # --- wait_for_jobset ------------------------------------------------------
 
 
@@ -665,7 +848,7 @@ def test_wait_for_jobset_queue_deadline_uninstalls(env):
     assert proc.returncode == 1
     assert "Timed out waiting in the queue for JobSet j" in proc.stdout
     assert _failures(env) == ["run-workload"]
-    assert "helm uninstall j" in calls
+    assert "helm uninstall j --cascade=foreground --wait --timeout 10m" in calls
     assert "kubectl describe jobset j" in calls
 
 
@@ -768,7 +951,7 @@ def test_wait_for_jobset_succeeds_at_eviction_cap_and_fails_above_cap(env):
     assert "evicted 3 times (limit: 2)" in proc.stdout
     assert "JobSet j evictions: 3" in proc.stdout
     assert _failures(env) == ["run-workload"]
-    assert "helm uninstall j" in calls
+    assert "helm uninstall j --cascade=foreground --wait --timeout 10m" in calls
 
 
 @pytest.mark.parametrize(
@@ -805,7 +988,7 @@ def test_wait_for_jobset_shared_fail_fast(env, seq, expected_msg, expected_sleep
     assert expected_msg in proc.stdout
     assert _failures(env) == ["run-workload"]
     assert len([c for c in calls if c == "sleep 30"]) == expected_sleeps
-    assert "helm uninstall j" in calls
+    assert "helm uninstall j --cascade=foreground --wait --timeout 10m" in calls
 
 
 def test_wait_for_jobset_tolerates_transient_kubectl_errors(env):
@@ -1187,6 +1370,144 @@ def test_init_shared_accepts_gpu_workloads_and_writes_vars(shared_init_env, work
     assert 94500 <= deadline <= 94700
 
 
+@pytest.fixture
+def shared_tpu_init_env(shared_init_env):
+    return {
+        **shared_init_env,
+        "_CLUSTER": "my-project/us-west1/my-cluster",
+        "_ZONE": "us-west1-a",
+        "_WORKLOAD": "ray-data-ray-train-pytorch",
+        "_ACCELERATOR": "tpu",
+        "_MACHINE_TYPE": "tpu7x-standard-4t",
+        "_TPU_ACCELERATOR": "tpu7x",
+        "_TPU_TOPOLOGY": "2x2x2",
+        "_TPU_PRIORITY": "low",
+        "_TPU_CHIPS_PER_NODE": "4",
+        "_KUEUE_QUEUE": "",
+        "_GPU_RDMA_CLAIM_TEMPLATE": "",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "8",
+        "_SEED_MACHINE_TYPE": "c4-standard-96",
+        "_SEED_NODES": "4",
+        "_SEED_RANKS_PER_NODE": "4",
+        "_TRAINING_STRATEGY": "fsdp_sharded",
+    }
+
+
+def test_init_shared_accepts_ray_tpu(shared_tpu_init_env):
+    proc, _ = _run_step("init-variables", shared_tpu_init_env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _build_var(shared_tpu_init_env, "SHARED_CLUSTER") == "true"
+    assert _build_var(shared_tpu_init_env, "CLUSTER_PROJECT") == "my-project"
+    assert _build_var(shared_tpu_init_env, "CLUSTER_LOCATION") == "us-west1"
+    assert _build_var(shared_tpu_init_env, "CLUSTER_NAME") == "my-cluster"
+    assert _build_var(shared_tpu_init_env, "K8S_NAMESPACE") == "ns1"
+    assert _build_var(shared_tpu_init_env, "DECLARED_DURATION_MINUTES") == "120"
+    assert _build_var(shared_tpu_init_env, "SEED_RELEASE") == "buildid-1234abcd-s"
+    assert (
+        _build_var(shared_tpu_init_env, "CHECKPOINT_BUCKET")
+        == "pfx-macrobench-shared-checkpoint-1234abcd"
+    )
+    assert (
+        _build_var(shared_tpu_init_env, "DATASET_BUCKET")
+        == "pfx-macrobench-shared-dataset-1234abcd"
+    )
+    deadline = int(_build_var(shared_tpu_init_env, "BUILD_DEADLINE_EPOCH"))
+    assert 94500 <= deadline <= 94700
+
+    # 1-node 3D topology (2x2x1 = 4 chips, 8 TensorCore ranks) is accepted.
+    Path(shared_tpu_init_env["BUILD_VARS_FILE"]).write_text("")
+    proc, _ = _run_step(
+        "init-variables",
+        shared_tpu_init_env,
+        _NODES="1",
+        _TPU_TOPOLOGY="2x2x1",
+        _RANKS_PER_NODE="8",
+        _SEED_NODES="2",
+        _SEED_RANKS_PER_NODE="4",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("case_id", "overrides", "expected_msg"),
+    [
+        (
+            "lightning_on_tpu",
+            {"_WORKLOAD": "hf-datasets-pytorch-lightning"},
+            "requires _WORKLOAD=ray-data-ray-train-pytorch",
+        ),
+        (
+            "missing_tpu_topology",
+            {"_TPU_TOPOLOGY": ""},
+            "_TPU_TOPOLOGY must match",
+        ),
+        (
+            "missing_tpu_accelerator",
+            {"_TPU_ACCELERATOR": ""},
+            "_TPU_ACCELERATOR is required",
+        ),
+        (
+            "unsupported_tpu_accelerator",
+            {"_TPU_ACCELERATOR": "tpu-v6e-slice"},
+            "_TPU_ACCELERATOR must be tpu7x",
+        ),
+        (
+            "two_dim_tpu_topology",
+            {
+                "_NODES": "1",
+                "_TPU_TOPOLOGY": "2x2",
+                "_SEED_NODES": "2",
+                "_SEED_RANKS_PER_NODE": "4",
+            },
+            "_TPU_TOPOLOGY must match WxHxD",
+        ),
+        (
+            "topology_node_mismatch",
+            {"_TPU_TOPOLOGY": "2x2x4", "_NODES": "2"},
+            "does not match _NODES * _TPU_CHIPS_PER_NODE",
+        ),
+        (
+            "one_rank_per_chip_rejected",
+            {
+                "_RANKS_PER_NODE": "4",
+                "_SEED_NODES": "2",
+                "_SEED_RANKS_PER_NODE": "4",
+            },
+            "_RANKS_PER_NODE (4) must equal 2 * _TPU_CHIPS_PER_NODE",
+        ),
+        (
+            "unsupported_strategy_ddp",
+            {"_TRAINING_STRATEGY": "ddp"},
+            "supports _TRAINING_STRATEGY=fsdp_sharded",
+        ),
+        (
+            "rdma_claim_set",
+            {"_GPU_RDMA_CLAIM_TEMPLATE": "rdma-tmpl"},
+            "_GPU_RDMA_CLAIM_TEMPLATE must be empty",
+        ),
+        (
+            "unknown_tpu_priority_high",
+            {"_TPU_PRIORITY": "high"},
+            "_TPU_PRIORITY must be empty or one of medium, low, very-low",
+        ),
+        (
+            "bad_tpu_chips_per_node",
+            {"_TPU_CHIPS_PER_NODE": "0"},
+            "_TPU_CHIPS_PER_NODE must be a positive integer",
+        ),
+    ],
+)
+def test_init_shared_rejects_tpu(shared_tpu_init_env, case_id, overrides, expected_msg):
+    proc, calls = _run_step("init-variables", shared_tpu_init_env, **overrides)
+
+    assert proc.returncode == 1, f"{case_id}: expected failure, got 0: {proc.stdout}"
+    assert "ERROR:" in proc.stdout
+    assert expected_msg in proc.stdout, f"{case_id}: unexpected error: {proc.stdout}"
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
 @pytest.mark.parametrize(
     ("case_id", "overrides"),
     [
@@ -1495,36 +1816,48 @@ def test_shared_reaper_uninstalls_only_labeled_old_releases(env):
     get_jobsets = _calls(calls, "kubectl get jobsets")
     assert len(get_jobsets) == 1
     assert "-l gcsfs-macrobench/infra-prefix=pfx" in get_jobsets[0]
-    assert _calls(calls, "helm uninstall") == ["helm uninstall buildid-old1"]
+    assert _calls(calls, "helm uninstall") == [
+        "helm uninstall buildid-old1 --cascade=foreground --wait --timeout 10m"
+    ]
     deleted = [c.split()[4] for c in _calls(calls, "gcloud storage buckets delete")]
     assert deleted == ["gs://pfx-macrobench-shared-checkpoint-old1"]
 
 
 @pytest.mark.parametrize(
-    ("workload", "parser_mod", "expected_workload_name", "node_names"),
+    ("workload", "accelerator", "parser_mod", "expected_workload_name", "node_names"),
     [
         (
             "hf-datasets-pytorch-lightning",
+            "gpu",
             "metrics.parsers.hf",
             "hf-pytorch-lightning-gpu",
             "n1,n2",
         ),
         (
             "hf-datasets-pytorch-lightning",
+            "gpu",
             "metrics.parsers.hf",
             "hf-pytorch-lightning-gpu",
             "",
         ),
         (
             "ray-data-ray-train-pytorch",
+            "gpu",
             "metrics.parsers.ray_train",
             "ray-data-ray-train-pytorch-gpu",
+            "n1,n2",
+        ),
+        (
+            "ray-data-ray-train-pytorch",
+            "tpu",
+            "metrics.parsers.ray_train",
+            "ray-data-ray-train-pytorch-tpu",
             "n1,n2",
         ),
     ],
 )
 def test_scrape_uses_cluster_project_and_gpu_workload_name(
-    env, tmp_path, workload, parser_mod, expected_workload_name, node_names
+    env, tmp_path, workload, accelerator, parser_mod, expected_workload_name, node_names
 ):
     bin_dir = Path(env["PATH"].split(":", 1)[0])
     (bin_dir / "python3").write_text(
@@ -1551,7 +1884,7 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(
         "scrape-metrics",
         env,
         _WORKLOAD=workload,
-        _ACCELERATOR="gpu",
+        _ACCELERATOR=accelerator,
         _STEPS="100",
         _CHECKPOINT_INTERVAL="25",
         _SEED_CHECKPOINT="true",
@@ -1679,3 +2012,210 @@ def test_cleanup_steps_skip_kubectl_and_helm_when_connect_cluster_fails(
     assert _calls(calls, "kubectl config set-context")
     assert _calls(calls, "kubectl get") == []
     assert _calls(calls, "helm uninstall") == []
+
+
+# --- _SEED_TOLERATIONS ----------------------------------------------------
+
+
+def test_init_shared_accepts_seed_tolerations(shared_init_env):
+    proc, _ = _run_step(
+        "init-variables",
+        shared_init_env,
+        _SEED_TOLERATIONS="a.example/pool=cpu-np,pool=cpu-np,example.com/dedicated=",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("case_id", "value", "bad_item"),
+    [
+        ("missing_equals", "a.example/pool", "a.example/pool"),
+        ("multiple_equals", "a.example/pool=a=b", "a.example/pool=a=b"),
+        ("trailing_comma", "a.example/pool=cpu-np,", ""),
+        ("uppercase_prefix", "Bad.Example/pool=cpu-np", "Bad.Example/pool=cpu-np"),
+        ("multiple_slashes", "a/b/c=cpu-np", "a/b/c=cpu-np"),
+        ("bad_name_char", "a.example/pool$1=cpu-np", "a.example/pool$1=cpu-np"),
+        ("bad_value_char", "a.example/pool=cpu/np", "a.example/pool=cpu/np"),
+        (
+            "second_item_bad",
+            "a.example/pool=cpu-np,bad$key=v",
+            "bad$key=v",
+        ),
+    ],
+)
+def test_init_shared_rejects_bad_seed_tolerations(
+    shared_init_env, case_id, value, bad_item
+):
+    proc, calls = _run_step("init-variables", shared_init_env, _SEED_TOLERATIONS=value)
+    assert proc.returncode == 1, f"{case_id}: expected failure, got 0: {proc.stdout}"
+    assert "ERROR:" in proc.stdout
+    if bad_item:
+        assert bad_item in proc.stdout, f"{case_id}: bad item not named: {proc.stdout}"
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_init_cpu_rejects_seed_tolerations(init_env):
+    proc, calls = _run_step(
+        "init-variables", init_env, _SEED_TOLERATIONS="a.example/pool=cpu-np"
+    )
+    assert proc.returncode == 1, f"expected failure, got 0: {proc.stdout}"
+    assert "ERROR:" in proc.stdout
+    assert "_SEED_TOLERATIONS" in proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+@pytest.mark.parametrize(
+    ("var_name", "value"),
+    [
+        ("_TPU_ACCELERATOR", "tpu7x"),
+        ("_TPU_TOPOLOGY", "2x2x2"),
+        ("_TPU_PRIORITY", "low"),
+    ],
+)
+def test_init_rejects_tpu_only_substitutions_in_cpu_and_gpu_modes(
+    init_env, shared_init_env, var_name, value
+):
+    for mode, base_env in (("cpu", init_env), ("gpu", shared_init_env)):
+        proc, calls = _run_step("init-variables", base_env, **{var_name: value})
+        assert (
+            proc.returncode == 1
+        ), f"{mode}/{var_name}: expected failure: {proc.stdout}"
+        assert "ERROR:" in proc.stdout
+        assert f"{var_name} is only supported when _ACCELERATOR=tpu" in proc.stdout
+        assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_seed_checkpoint_uninstalls_once_on_wait_failure(env):
+    # Shared-cluster mode: wait_for_jobset already runs foreground uninstall on
+    # failure, so seed-checkpoint must not issue a second helm uninstall.
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SEED_RELEASE=buildid-test-s\n"
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cluster-proj\n"
+        "export CLUSTER_LOCATION=us-west1\n"
+        "export CLUSTER_NAME=c1\n"
+        "export K8S_NAMESPACE=ns1\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export BUILD_DEADLINE_EPOCH=90000\n"
+        "export WORKLOAD_TIMEOUT_SECONDS=3600\n"
+    )
+    Path(env["STUB_SEQ"]).write_text("suspend:false\nfailed:True\n")
+    proc, calls = _run_step(
+        "seed-checkpoint",
+        env,
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+        _ACCELERATOR="tpu",
+        _WORKLOAD="ray-data-ray-train-pytorch",
+        _TRAINING_STRATEGY="fsdp_sharded",
+        _SEED_NODES="4",
+        _SEED_RANKS_PER_NODE="4",
+        _SEED_MACHINE_TYPE="c4-standard-96",
+        _TPU_ACCELERATOR="tpu7x",
+        _TPU_TOPOLOGY="2x2x2",
+        _TPU_PRIORITY="low",
+        _TPU_CHIPS_PER_NODE="4",
+    )
+    assert proc.returncode == 1
+    assert _calls(calls, "helm uninstall") == [
+        "helm uninstall buildid-test-s --cascade=foreground --wait --timeout 10m"
+    ]
+
+    # CPU mode: wait_for_jobset does not uninstall on failure, so
+    # seed-checkpoint still cleans up its seed release once.
+    Path(env["FAILED_FILE"]).unlink()
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SEED_RELEASE=buildid-test-s\n"
+        "export CLUSTER_NAME=test-cluster\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export BUILD_DEADLINE_EPOCH=30000\n"
+        "export WORKLOAD_TIMEOUT_SECONDS=3600\n"
+    )
+    Path(env["STUB_SEQ"]).write_text("failed:True\n")
+    proc, calls = _run_step(
+        "seed-checkpoint",
+        env,
+        _SEED_CHECKPOINT="true",
+        _CHECKPOINT_LOAD_PATH="",
+        _CLUSTER="",
+    )
+    assert proc.returncode == 1
+    assert _calls(calls, "helm uninstall") == ["helm uninstall buildid-test-s"]
+
+
+@pytest.mark.parametrize(
+    ("renderer", "accelerator"),
+    [
+        (_render_lightning_jobset, "gpu"),
+        (_render_ray_jobset, "gpu"),
+        (_render_ray_jobset, "tpu"),
+    ],
+)
+def test_seed_args_render_seed_tolerations_on_real_charts(env, renderer, accelerator):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=30\n"
+    )
+    overrides = {
+        "_ACCELERATOR": accelerator,
+        "_MACHINE_TYPE": (
+            "a3-ultragpu-8g" if accelerator == "gpu" else "tpu7x-standard-4t"
+        ),
+        "_ZONE": "us-central1-a",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "8",
+        "_SEED_NODES": "4",
+        "_SEED_RANKS_PER_NODE": "4",
+        "_SEED_MACHINE_TYPE": "c4-standard-96",
+        "_SEED_TOLERATIONS": "a.example/pool=cpu-np,example.com/dedicated=seed-1",
+        "_KUEUE_QUEUE": "",
+        "_GPU_RDMA_CLAIM_TEMPLATE": "",
+        "_INFRA_PREFIX": "pfx",
+    }
+    if accelerator == "tpu":
+        overrides.update(
+            {
+                "_TRAINING_STRATEGY": "fsdp_sharded",
+                "_TPU_ACCELERATOR": "tpu7x",
+                "_TPU_TOPOLOGY": "2x2x2",
+                "_TPU_PRIORITY": "low",
+                "_TPU_CHIPS_PER_NODE": "4",
+            }
+        )
+
+    seed_args = _collect_helm_args("seed_workload_helm_args", env, **overrides)
+    jobset = renderer(seed_args)
+    pod_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+        "spec"
+    ]
+    assert pod_spec["tolerations"] == [
+        {
+            "key": "a.example/pool",
+            "operator": "Equal",
+            "value": "cpu-np",
+            "effect": "NoSchedule",
+        },
+        {
+            "key": "example.com/dedicated",
+            "operator": "Equal",
+            "value": "seed-1",
+            "effect": "NoSchedule",
+        },
+    ]
+
+    # Measured run must never receive extraTolerations from _SEED_TOLERATIONS.
+    measured_args = _collect_helm_args("shared_workload_helm_args", env, **overrides)
+    assert not any("extraTolerations" in arg for arg in measured_args)
+
+
+def test_pipeline_wires_seed_tolerations_to_init_and_seed_only():
+    pipeline = _load_pipeline()
+    assert pipeline["substitutions"]["_SEED_TOLERATIONS"] == ""
+    steps = {s["id"]: s for s in pipeline["steps"]}
+    for step_id in ("init-variables", "seed-checkpoint"):
+        assert "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}" in steps[step_id].get("env", [])
+    run_env_keys = {
+        entry.split("=", 1)[0] for entry in steps["run-workload"].get("env", [])
+    }
+    assert "_SEED_TOLERATIONS" not in run_env_keys

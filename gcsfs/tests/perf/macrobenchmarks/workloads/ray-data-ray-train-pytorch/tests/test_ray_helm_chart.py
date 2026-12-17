@@ -24,6 +24,7 @@ def _render_raw(
     *sets: str,
     release: str = "t",
     namespace: str | None = None,
+    set_json: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     cmd = [
         _helm_bin(),
@@ -37,6 +38,8 @@ def _render_raw(
         cmd += ["--namespace", namespace]
     for value in sets:
         cmd += ["--set", value]
+    for value in set_json:
+        cmd += ["--set-json", value]
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -44,8 +47,9 @@ def _render(
     *sets: str,
     release: str = "t",
     namespace: str | None = None,
+    set_json: tuple[str, ...] = (),
 ) -> list[dict]:
-    result = _render_raw(*sets, release=release, namespace=namespace)
+    result = _render_raw(*sets, release=release, namespace=namespace, set_json=set_json)
     assert result.returncode == 0, result.stderr
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
@@ -97,11 +101,13 @@ def test_cpu_default_render():
     assert "nvidia.com/gpu" not in (resources_block.get("requests") or {})
     assert "nvidia.com/gpu" not in (resources_block.get("limits") or {})
     assert "resourceClaims" not in pod_spec
+    assert "tolerations" not in pod_spec
     assert "kueue.x-k8s.io/queue-name" not in (jobset["metadata"].get("labels") or {})
     assert "declared-duration-minutes" not in (pod_meta.get("labels") or {})
     assert "gcsfs-macrobench/exclusive-node" not in (pod_meta.get("labels") or {})
     assert env["ACCELERATOR"] == "cpu"
     assert env["USE_GPU"] == "false"
+    assert not any(k.startswith(("TPU_", "RAY_TPU_")) for k in env)
     assert env["HOST_CACHE_PATH"] == "/workload/cache"
     assert "MODEL_STAGING_ROOT" not in env
     assert "SEED_TARGET_ACCELERATOR" not in env
@@ -190,6 +196,7 @@ def test_gpu_shared_cluster_render():
     )
     assert env["MODEL_STAGING_ROOT"] == "/dev/shm"
     assert "HOST_CACHE_PATH" not in env
+    assert not any(k.startswith(("TPU_", "RAY_TPU_")) for k in env)
     assert _required_anti_affinity_terms(resources) == [
         {
             "topologyKey": "kubernetes.io/hostname",
@@ -205,8 +212,8 @@ def test_gpu_shared_cluster_render():
     ("sets", "expected_error"),
     [
         (
-            ("accelerator=tpu", "workload.gpu=true"),
-            "accelerator must be 'cpu' or 'gpu' (got \"tpu\")",
+            ("accelerator=bogus", "workload.gpu=true"),
+            "accelerator must be 'cpu', 'gpu' or 'tpu' (got \"bogus\")",
         ),
         (
             (
@@ -244,6 +251,21 @@ def test_gpu_shared_cluster_render():
             ("workload.gpu=true", "workload.seedTargetAccelerator=gpu"),
             "workload.seedTargetAccelerator requires accelerator=cpu",
         ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
+                "workload.seedTargetAccelerator=gpu",
+            ),
+            "workload.seedTargetAccelerator requires accelerator=cpu",
+        ),
+        (
+            ("extraTolerations=not-a-list",),
+            "extraTolerations must be a list",
+        ),
     ],
     ids=[
         "invalid-accelerator-even-with-gpu-alias",
@@ -252,6 +274,8 @@ def test_gpu_shared_cluster_render():
         "zero-ranks-multinode-kueue",
         "seed-target-on-gpu",
         "seed-target-on-gpu-alias",
+        "seed-target-on-tpu",
+        "extra-tolerations-non-list",
     ],
 )
 def test_invalid_chart_values_fail(sets, expected_error):
@@ -273,3 +297,217 @@ def test_invalid_chart_values_fail(sets, expected_error):
 def test_active_deadline_seconds_render(sets, expected):
     job_spec = _jobset(_render(*sets))["spec"]["replicatedJobs"][0]["template"]["spec"]
     assert job_spec.get("activeDeadlineSeconds") == expected
+
+
+_TPU_BASE = (
+    "accelerator=tpu",
+    "tpu.topology=2x2x2",
+    "workload.nodes=2",
+    "workload.ranksPerNode=8",
+    "workload.trainingStrategy=fsdp_sharded",
+)
+
+
+def test_tpu_render():
+    # 2-node 2x2x2 default (no priority class) + exclusiveNode.
+    resources = _render(*_TPU_BASE, "workload.exclusiveNode=true", release="rel-a")
+    jobset = _jobset(resources)
+    pod_tmpl = _pod_template(resources)
+    pod_spec = pod_tmpl["spec"]
+    container = _container(resources)
+    env = _container_env(resources)
+
+    assert container["resources"]["requests"] == {"google.com/tpu": 4}
+    assert container["resources"]["limits"] == {"google.com/tpu": 4}
+    assert "nvidia.com/gpu" not in container["resources"]["requests"]
+    assert "claims" not in container["resources"]
+    assert "resourceClaims" not in pod_spec
+    assert pod_spec["nodeSelector"]["cloud.google.com/gke-tpu-accelerator"] == "tpu7x"
+    assert pod_spec["nodeSelector"]["cloud.google.com/gke-tpu-topology"] == "2x2x2"
+    assert pod_spec["tolerations"] == [
+        {"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}
+    ]
+    assert "kueue.x-k8s.io/priority-class" not in (
+        jobset["metadata"].get("labels") or {}
+    )
+    assert "priorityClassName" not in pod_spec
+    assert not any(k.startswith("TORCH_NCCL_") for k in env)
+    assert env["TPU_NAME"] == "rel-a"
+    assert env["TPU_TOPOLOGY"] == "2x2x2"
+    assert env["TPU_ACCELERATOR_TYPE"] == "tpu7x-16"
+    assert env["TPU_TOPOLOGY_HINT"] == "2,2,2,2"
+    assert env["RAY_TPU_RESOURCE_PER_CHIP"] == "2"
+    assert env["RAY_TPU_ACCELERATOR_TYPE"] == "TPU-V7X"
+    assert env["ACCELERATOR"] == "tpu"
+    assert env["USE_GPU"] == "false"
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+    assert EXCLUSIVE_NODE_TERM in _required_anti_affinity_terms(resources)
+    assert len(_required_anti_affinity_terms(resources)) == 2
+
+    # 1-node 2x2x1 with priority class.
+    single_resources = _render(
+        "accelerator=tpu",
+        "tpu.topology=2x2x1",
+        "workload.nodes=1",
+        "workload.ranksPerNode=8",
+        "workload.trainingStrategy=fsdp_sharded",
+        "tpu.priority=low",
+    )
+    single_env = _container_env(single_resources)
+    assert single_env["TPU_TOPOLOGY"] == "2x2x1"
+    assert single_env["TPU_TOPOLOGY_HINT"] == "2,2,1,2"
+    assert single_env["TPU_ACCELERATOR_TYPE"] == "tpu7x-8"
+    assert (
+        _jobset(single_resources)["metadata"]["labels"]["kueue.x-k8s.io/priority-class"]
+        == "low"
+    )
+    assert _pod_template(single_resources)["spec"]["priorityClassName"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("sets", "release", "expected_error"),
+    [
+        (
+            (
+                "accelerator=tpu",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+                "workload.trainingStrategy=fsdp_sharded",
+            ),
+            "t",
+            "tpu.topology is required",
+        ),
+        (
+            (
+                "accelerator=tpu",
+                "tpu.topology=2x2x2",
+                "workload.nodes=2",
+                "workload.ranksPerNode=8",
+            ),
+            "t",
+            "TPU accelerator supports workload.trainingStrategy='fsdp_sharded' only",
+        ),
+        (
+            (*_TPU_BASE, "workload.ranksPerNode=4"),
+            "t",
+            "must equal 2x tpu.chipsPerNode",
+        ),
+        (
+            (*_TPU_BASE, "tpu.topology=2x2x4"),
+            "t",
+            "does not match workload.nodes",
+        ),
+        (
+            _TPU_BASE,
+            "a" * 21,
+            "must be <= 20 characters",
+        ),
+        (
+            (*_TPU_BASE, "gpu.rdmaClaimTemplate=x"),
+            "t",
+            "only supported when accelerator=gpu",
+        ),
+        (
+            (*_TPU_BASE, "workload.gpu=true"),
+            "t",
+            "workload.gpu is only supported when accelerator is cpu or gpu",
+        ),
+        (
+            (*_TPU_BASE, "tpu.priority=high"),
+            "t",
+            "tpu.priority must be empty or one of medium, low, very-low",
+        ),
+        (
+            (*_TPU_BASE, "tpu.topology=2x2", "workload.nodes=1"),
+            "t",
+            "tpu.topology must be WxHxD chip dimensions",
+        ),
+        (
+            (*_TPU_BASE, "tpu.accelerator=tpu-v6e-slice"),
+            "t",
+            "tpu.accelerator must be 'tpu7x' when accelerator=tpu",
+        ),
+        (
+            (*_TPU_BASE, "tpu.rayAcceleratorType="),
+            "t",
+            "tpu.rayAcceleratorType is required when accelerator=tpu",
+        ),
+        (
+            (*_TPU_BASE, r"nodeSelector.cloud\.google\.com/gke-tpu-topology=2x2x1"),
+            "t",
+            'nodeSelector cloud.google.com/gke-tpu-topology="2x2x1" conflicts with the chart\'s "2x2x2"',
+        ),
+    ],
+)
+def test_tpu_validation(sets, release, expected_error):
+    result = _render_raw(*sets, release=release)
+
+    assert result.returncode != 0
+    assert expected_error in result.stderr
+
+
+_JOBSET_EXCLUSIVE_TOPOLOGY = "alpha.jobset.sigs.k8s.io/exclusive-topology"
+_KUEUE_REQUIRED_TOPOLOGY = "kueue.x-k8s.io/podset-required-topology"
+_NODE_POOL_LABEL = "cloud.google.com/gke-nodepool"
+
+_TPU_SINGLE_HOST = (
+    "accelerator=tpu",
+    "tpu.topology=2x2x1",
+    "workload.nodes=1",
+    "workload.ranksPerNode=8",
+    "workload.trainingStrategy=fsdp_sharded",
+)
+
+
+@pytest.mark.parametrize(
+    ("sets", "expected_jobset", "expected_pod"),
+    [
+        # A multi-host slice is one node pool: JobSet pins it without Kueue,
+        # Kueue topology-aware scheduling pins it when a queue is set.
+        (_TPU_BASE, _NODE_POOL_LABEL, None),
+        ((*_TPU_BASE, "kueueQueue=q"), None, _NODE_POOL_LABEL),
+        (_TPU_SINGLE_HOST, None, None),
+        ((*_TPU_SINGLE_HOST, "kueueQueue=q"), None, None),
+        ((), None, None),
+        (("accelerator=gpu", "workload.ranksPerNode=8", "kueueQueue=q"), None, None),
+    ],
+)
+def test_tpu_multi_host_pods_stay_in_one_node_pool(sets, expected_jobset, expected_pod):
+    resources = _render(*sets)
+    jobset_annotations = _jobset(resources)["metadata"].get("annotations") or {}
+    pod_annotations = _pod_template(resources)["metadata"]["annotations"]
+
+    assert jobset_annotations.get(_JOBSET_EXCLUSIVE_TOPOLOGY) == expected_jobset
+    assert pod_annotations.get(_KUEUE_REQUIRED_TOPOLOGY) == expected_pod
+
+
+def test_ray_extra_tolerations_added_in_cpu_and_appended_in_gpu_and_tpu():
+    extra_json = (
+        'extraTolerations=[{"key":"example.com/pool","operator":"Equal",'
+        '"value":"cpu-pool","effect":"NoSchedule"}]'
+    )
+    expected_extra = {
+        "key": "example.com/pool",
+        "operator": "Equal",
+        "value": "cpu-pool",
+        "effect": "NoSchedule",
+    }
+
+    cpu_pod_spec = _pod_template(_render(set_json=(extra_json,)))["spec"]
+    assert cpu_pod_spec["tolerations"] == [expected_extra]
+
+    gpu_pod_spec = _pod_template(
+        _render("accelerator=gpu", "workload.ranksPerNode=8", set_json=(extra_json,))
+    )["spec"]
+    assert gpu_pod_spec["tolerations"] == [
+        {"key": "nvidia.com/gpu", "operator": "Exists"},
+        {"key": "cloud.google.com/impending-node-termination", "operator": "Exists"},
+        {"key": "components.gke.io/gke-managed-components", "operator": "Exists"},
+        expected_extra,
+    ]
+
+    tpu_pod_spec = _pod_template(_render(*_TPU_BASE, set_json=(extra_json,)))["spec"]
+    assert tpu_pod_spec["tolerations"] == [
+        {"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"},
+        expected_extra,
+    ]

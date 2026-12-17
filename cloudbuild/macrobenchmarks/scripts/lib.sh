@@ -298,6 +298,7 @@ connect_cluster() {
 }
 
 shared_workload_helm_args() {
+  local acc="${1:-${_ACCELERATOR:-}}"
   SHARED_HELM_ARGS=(
     --set gcsfs.datasetPath="${RUN_DATASET_PATH:-${_DATASET_PATH}}"
     --set gcsfs.rcuRapidWrite="${RCU_RAPID_WRITE}"
@@ -322,7 +323,7 @@ shared_workload_helm_args() {
     # Replace values_base.yaml's nodeSelector map via --set-json (Helm leaves
     # null values intact when overriding -f files without a chart values.yaml).
     SHARED_HELM_ARGS+=(
-      --set accelerator="${_ACCELERATOR:-}"
+      --set accelerator="${acc}"
       --set gpu.gpusPerNode="${_GPUS_PER_NODE:-8}"
       --set-json 'nodeSelector={}'
       --set "nodeSelector.node\.kubernetes\.io/instance-type=${_MACHINE_TYPE}"
@@ -344,6 +345,14 @@ shared_workload_helm_args() {
       # clear any partial run directory from a prior attempt before starting.
       SHARED_HELM_ARGS+=(--set workload.overwriteExistingRun=true)
     fi
+    if [[ "${acc}" == "tpu" ]]; then
+      SHARED_HELM_ARGS+=(
+        --set-string tpu.accelerator="${_TPU_ACCELERATOR:-}"
+        --set-string tpu.topology="${_TPU_TOPOLOGY:-}"
+        --set-string tpu.priority="${_TPU_PRIORITY:-}"
+        --set tpu.chipsPerNode="${_TPU_CHIPS_PER_NODE:-4}"
+      )
+    fi
   else
     SHARED_HELM_ARGS+=(
       --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"
@@ -351,14 +360,68 @@ shared_workload_helm_args() {
   fi
 }
 
+# Validate a comma-separated list of key=value seed-pool taints and set
+# SEED_TOLERATIONS_JSON to the matching Kubernetes toleration list (Equal /
+# NoSchedule). Clears SEED_TOLERATIONS_JSON and returns 0 when empty; prints an
+# ERROR naming the bad item and returns 1 on invalid input.
+seed_tolerations_json() {
+  local LC_ALL=C raw="$1"
+  SEED_TOLERATIONS_JSON=""
+  if [[ -z "${raw}" ]]; then
+    return 0
+  fi
+  local dns_sub_re='^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+  local name_re='^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$'
+  local rest="${raw}," item key val prefix name
+  local json="[" sep=""
+  while [[ -n "${rest}" ]]; do
+    item="${rest%%,*}"
+    rest="${rest#*,}"
+    if [[ -z "${item}" ]]; then
+      echo "ERROR: _SEED_TOLERATIONS contains an empty item (got '${raw}')."
+      return 1
+    fi
+    if [[ "${item}" != *=* ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' must have the form key=value."
+      return 1
+    fi
+    key="${item%%=*}"
+    val="${item#*=}"
+    if [[ "${val}" == *=* ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' must contain exactly one '='."
+      return 1
+    fi
+    if [[ "${key}" == */* ]]; then
+      prefix="${key%%/*}"
+      name="${key#*/}"
+      if [[ "${name}" == */* ]] || (( ${#prefix} < 1 || ${#prefix} > 253 )) || ! [[ "${prefix}" =~ ${dns_sub_re} ]]; then
+        echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid key prefix '${prefix}'."
+        return 1
+      fi
+    else
+      name="${key}"
+    fi
+    if (( ${#name} < 1 || ${#name} > 63 )) || ! [[ "${name}" =~ ${name_re} ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid key name '${name}'."
+      return 1
+    fi
+    if [[ -n "${val}" ]] && { (( ${#val} > 63 )) || ! [[ "${val}" =~ ${name_re} ]]; }; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid value '${val}'."
+      return 1
+    fi
+    json+="${sep}{\"key\":\"${key}\",\"operator\":\"Equal\",\"value\":\"${val}\",\"effect\":\"NoSchedule\"}"
+    sep=","
+  done
+  SEED_TOLERATIONS_JSON="${json}]"
+}
+
 # Build SHARED_HELM_ARGS for the seed-checkpoint JobSet. In shared-cluster mode,
-# seeds run on a CPU node pool (no GPUs or RDMA) and tag the target accelerator
-# so checkpoint format matches the measured run.
+# seeds run on a CPU node pool (no GPUs, TPUs, or RDMA) and tag the target
+# accelerator so checkpoint format matches the measured run.
 seed_workload_helm_args() {
-  shared_workload_helm_args
   if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+    shared_workload_helm_args cpu
     SHARED_HELM_ARGS+=(
-      --set accelerator=cpu
       --set workload.nodes="${_SEED_NODES}"
       --set workload.ranksPerNode="${_SEED_RANKS_PER_NODE}"
       --set "nodeSelector.node\.kubernetes\.io/instance-type=${_SEED_MACHINE_TYPE}"
@@ -369,6 +432,26 @@ seed_workload_helm_args() {
         --set-string workload.seedTargetAccelerator="${_ACCELERATOR}"
       )
     fi
+    if [[ -n "${_SEED_TOLERATIONS:-}" ]]; then
+      seed_tolerations_json "${_SEED_TOLERATIONS}" || return 1
+      SHARED_HELM_ARGS+=(
+        --set-json "extraTolerations=${SEED_TOLERATIONS_JSON}"
+      )
+    fi
+  else
+    shared_workload_helm_args
+  fi
+}
+
+# Uninstall a Helm release. In shared-cluster mode, use foreground cascading
+# deletion and wait so accelerator pods terminate cleanly (never force-deleted).
+uninstall_release() {
+  local name="$1"
+  shift
+  if [[ "${SHARED_CLUSTER:-false}" == "true" || -n "${_CLUSTER:-}" ]]; then
+    helm_uninstall_retry "$name" --cascade=foreground --wait --timeout 10m
+  else
+    helm_uninstall_retry "$@" "$name"
   fi
 }
 
@@ -404,7 +487,7 @@ _fail_wait_jobset() {
   kubectl describe jobset "$jobset" || true
   kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
   if [[ "$uninstall" == "true" ]]; then
-    helm_uninstall_retry "$jobset"
+    uninstall_release "$jobset" || true
   fi
   record_failure "$step"
   return 1
