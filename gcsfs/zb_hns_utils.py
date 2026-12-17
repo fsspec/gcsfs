@@ -444,7 +444,11 @@ def _defer_task(
     prevent asyncio garbage collection from discarding pending tasks mid-flight,
     and ensures unhandled task exceptions are retrieved and logged.
     """
-    task = loop.create_task(coro)
+    try:
+        task = loop.create_task(coro)
+    except BaseException:
+        coro.close()
+        raise
     with _deferred_close_lock:
         _deferred_close_tasks.add(task)
 

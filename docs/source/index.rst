@@ -193,8 +193,9 @@ await the client creation before making any GCS call.
 
 Await ``aclose_session()`` on the HTTP session's event loop after outstanding
 requests finish and before stopping the loop. Do not rely on garbage collection
-to close a session during loop shutdown. Use a new filesystem for later
-requests. This method closes only the HTTP session, not borrowed connectors.
+to close a session during loop shutdown. Calling ``aclose_session()`` clears
+the closed HTTP session so a later request on a running loop opens a fresh one.
+This method closes only the HTTP session, not borrowed connectors.
 
 Concurrent async operations are also used internally for bulk operations
 such as ``pipe/cat``, ``get/put``, ``cp/mv/rm``. The async calls are
