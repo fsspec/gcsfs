@@ -35,6 +35,7 @@ from gcsfs import __version__ as version
 from gcsfs.core import GCSFile
 from gcsfs.core import GCSFileSystem as CoreGCSFileSystem
 from gcsfs.credentials import GoogleCredentials
+from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from gcsfs.retry import GenerationMismatchError, HttpError
 from gcsfs.tests.conftest import (
     a,
@@ -518,6 +519,270 @@ def test_streaming_upload_unaligned_flush_real_gcs(gcs):
             gcs.rm(path)
         except FileNotFoundError:
             pass
+
+
+async def _upload_by_method(fs, tmp_path, method_name, payload, chunksize):
+    """Invoke ``_pipe_file`` or ``_put_file`` with the given payload and chunksize."""
+    if method_name == "pipe_file":
+        return await fs._pipe_file(
+            "b/key", payload, chunksize=chunksize, consistency="size"
+        )
+    local_file = tmp_path / "upload.bin"
+    local_file.write_bytes(payload)
+    return await fs._put_file(
+        str(local_file), "b/key", chunksize=chunksize, consistency="size"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method_name,payload_size",
+    [("pipe_file", 2**19 + 10_000), ("put_file", 5 * 2**20 + 10_000)],
+)
+@pytest.mark.parametrize(
+    "requested_chunksize,expected_chunksize,warning_match",
+    [
+        (100_000, gcsfs.core.GCS_MIN_BLOCK_SIZE, "Rounding chunksize 100000 up"),
+        (2**19 + 7122, 2**19, "Rounding chunksize 531410 down"),
+    ],
+)
+async def test_resumable_upload_aligns_unaligned_chunksize(
+    tmp_path,
+    method_name,
+    payload_size,
+    requested_chunksize,
+    expected_chunksize,
+    warning_match,
+):
+    """_pipe_file and _put_file align non-final chunks and shortfall resends to 256 KiB."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    payload = (bytes(range(251)) * (payload_size // 251 + 1))[:payload_size]
+    location = "https://storage.googleapis.com/upload/storage/v1/b/b/o?upload_id=abc"
+    received = bytearray()
+    chunk_lengths = []
+    partial_once = False
+
+    async def fake_call(method, path, headers=None, data=None, **kwargs):
+        nonlocal partial_once
+        if kwargs.get("uploadType") == "resumable":
+            return {"Location": location}, b""
+        assert method == "POST" and path == location
+        body = bytes(data)
+        chunk_lengths.append(len(body))
+        range_spec, total_str = headers["Content-Range"].split(" ")[1].split("/")
+        start, end = map(int, range_spec.split("-"))
+        total = int(total_str)
+        assert start == len(received) and end == start + len(body) - 1
+        if end + 1 == total:
+            received.extend(body)
+            return {}, json.dumps({"size": str(total)}).encode()
+        if len(body) < gcsfs.core.GCS_MIN_BLOCK_SIZE:
+            raise HttpError({"code": 400, "message": "non-final chunk below 256 KiB"})
+        # Persist one aligned block on the first >256 KiB chunk to drive shortfall recursion.
+        stored = (
+            gcsfs.core.GCS_MIN_BLOCK_SIZE
+            if not partial_once and len(body) > gcsfs.core.GCS_MIN_BLOCK_SIZE
+            else len(body)
+        )
+        partial_once = partial_once or stored < len(body)
+        received.extend(body[:stored])
+        return {"Range": f"bytes=0-{len(received) - 1}"}, b""
+
+    with (
+        mock.patch.object(fs, "_call", side_effect=fake_call),
+        mock.patch.object(fs, "_write_file_cache_update", new_callable=mock.AsyncMock),
+        pytest.warns(UserWarning, match=warning_match),
+    ):
+        await _upload_by_method(fs, tmp_path, method_name, payload, requested_chunksize)
+
+    assert bytes(received) == payload
+    assert chunk_lengths[0] == expected_chunksize
+    assert all(
+        length % gcsfs.core.GCS_MIN_BLOCK_SIZE == 0 for length in chunk_lengths[:-1]
+    )
+    if expected_chunksize > gcsfs.core.GCS_MIN_BLOCK_SIZE:
+        assert partial_once
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method_name,payload_size",
+    [("pipe_file", 2**19 + 10_000), ("put_file", 5 * 2**20 + 10_000)],
+)
+async def test_resumable_upload_unaligned_chunksize_recovers_after_dropped_308(
+    tmp_path, method_name, payload_size
+):
+    """Aligned chunksize prevents HTTP 400 when retry_request resends after a dropped 308."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    payload = (bytes(range(251)) * (payload_size // 251 + 1))[:payload_size]
+    location = "https://storage.googleapis.com/upload/storage/v1/b/b/o?upload_id=retry"
+    received = bytearray()
+    chunk_attempts = 0
+    dropped_once = False
+
+    class FakeResp:
+        """Minimal async aiohttp response stub for resumable upload retry tests."""
+
+        def __init__(self, status, headers, body=b""):
+            self.status, self.headers, self.request_info, self._body = (
+                status,
+                headers,
+                None,
+                body,
+            )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def read(self):
+            return self._body
+
+    def fake_request(method, url, headers=None, data=None, params=None, **kwargs):
+        nonlocal chunk_attempts, dropped_once
+        if params and params.get("uploadType") == "resumable":
+            return FakeResp(200, {"Location": location})
+        assert method == "POST" and url == location
+        chunk_attempts += 1
+        body = bytes(data)
+        range_spec, total_str = headers["Content-Range"].split(" ")[1].split("/")
+        start, end = map(int, range_spec.split("-"))
+        total = int(total_str)
+        assert start <= len(received) <= end + 1
+        unstored = body[len(received) - start :]
+        is_final = end + 1 == total
+        if not is_final and 0 < len(unstored) < gcsfs.core.GCS_MIN_BLOCK_SIZE:
+            return FakeResp(400, {}, b"Unaligned resumable upload chunk")
+        if not is_final:
+            aligned_len = (
+                len(unstored) // gcsfs.core.GCS_MIN_BLOCK_SIZE
+            ) * gcsfs.core.GCS_MIN_BLOCK_SIZE
+            received.extend(unstored[:aligned_len])
+            if not dropped_once:
+                dropped_once = True
+                raise aiohttp.ClientConnectionError("dropped 308 response")
+            return FakeResp(308, {"Range": f"bytes=0-{len(received) - 1}"})
+        received.extend(unstored)
+        return FakeResp(200, {}, json.dumps({"size": str(total)}).encode())
+
+    fs._session = mock.MagicMock()
+    fs._session.request = fake_request
+    with (
+        mock.patch.object(fs, "_set_session", new_callable=mock.AsyncMock),
+        mock.patch.object(fs, "_write_file_cache_update", new_callable=mock.AsyncMock),
+        mock.patch("gcsfs.retry.asyncio.sleep", new_callable=mock.AsyncMock),
+        pytest.warns(UserWarning, match="Rounding chunksize 531410 down"),
+    ):
+        await _upload_by_method(fs, tmp_path, method_name, payload, 2**19 + 7122)
+
+    expected_chunks = (payload_size + 2**19 - 1) // 2**19
+    assert dropped_once and chunk_attempts == expected_chunks + 1
+    assert bytes(received) == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, ExtendedGcsFileSystem])
+@pytest.mark.parametrize("bad_chunksize", [0, -(2**18), True, None, 262144.0])
+async def test_pipe_and_put_file_reject_invalid_chunksize(
+    tmp_path, fs_cls, bad_chunksize
+):
+    """_pipe_file and _put_file reject non-positive or non-int chunksize before I/O."""
+    fs = fs_cls(token="anon", skip_instance_cache=True)
+    local_file = tmp_path / "sample.bin"
+    local_file.write_bytes(b"abc")
+
+    with (
+        mock.patch.object(fs, "_call", new_callable=mock.AsyncMock) as mock_call,
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new_callable=mock.AsyncMock, create=True
+        ) as mock_layout,
+        mock.patch.object(
+            fs, "_init_aaow", new_callable=mock.AsyncMock, create=True
+        ) as mock_aaow,
+    ):
+        with pytest.raises(ValueError, match="chunksize must be a positive integer"):
+            await fs._pipe_file("b/key", b"abc", chunksize=bad_chunksize)
+        with pytest.raises(ValueError, match="chunksize must be a positive integer"):
+            await fs._put_file(str(local_file), "b/key", chunksize=bad_chunksize)
+        mock_call.assert_not_called()
+        mock_layout.assert_not_called()
+        mock_aaow.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pipe_and_put_file_accept_integral_chunksize(tmp_path):
+    """_pipe_file and _put_file accept non-int numbers.Integral chunksizes."""
+    np_chunk = _numpy().int64(gcsfs.core.GCS_MIN_BLOCK_SIZE)
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    local_file = tmp_path / "sample.bin"
+    local_file.write_bytes(b"abc")
+    with (
+        mock.patch.object(
+            fs, "_call", new_callable=mock.AsyncMock, return_value={"size": "3"}
+        ),
+        mock.patch.object(fs, "_write_file_cache_update", new_callable=mock.AsyncMock),
+    ):
+        await fs._pipe_file("b/p", b"abc", chunksize=np_chunk, consistency="size")
+        await fs._put_file(
+            str(local_file), "b/q", chunksize=np_chunk, consistency="size"
+        )
+
+
+@pytest.mark.asyncio
+async def test_upload_chunksize_skips_warning_when_simple_or_aligned(tmp_path, recwarn):
+    """Simple uploads and aligned resumable chunksizes emit no alignment warning."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+
+    async def fake_call(method, path, headers=None, data=None, **kwargs):
+        if kwargs.get("uploadType") == "multipart":
+            return {"size": "3"}
+        if kwargs.get("uploadType") == "resumable":
+            return {"Location": "https://storage.googleapis.com/upload/ok"}, b""
+        range_spec, total_str = headers["Content-Range"].split(" ")[1].split("/")
+        _, end = map(int, range_spec.split("-"))
+        if end + 1 < int(total_str):
+            return {"Range": f"bytes=0-{end}"}, b""
+        return {}, json.dumps({"size": total_str}).encode()
+
+    with (
+        mock.patch.object(fs, "_call", side_effect=fake_call),
+        mock.patch.object(fs, "_write_file_cache_update", new_callable=mock.AsyncMock),
+    ):
+        for method_name, size, chunk in [
+            ("pipe_file", 3, 100_000),
+            ("put_file", 3, 100_000),
+            (
+                "pipe_file",
+                gcsfs.core.GCS_MIN_BLOCK_SIZE + 100,
+                gcsfs.core.GCS_MIN_BLOCK_SIZE,
+            ),
+            ("put_file", 5 * 2**20 + 100, 2**20),
+        ]:
+            await _upload_by_method(fs, tmp_path, method_name, b"a" * size, chunk)
+
+    assert not [w for w in recwarn if "Rounding chunksize" in str(w.message)]
+
+
+def test_pipe_and_put_file_unaligned_chunksize_emulator(gcs, skip_if_zonal, tmp_path):
+    """End-to-end emulator check for pipe_file and put_file with unaligned chunksize."""
+    pipe_payload = b"p" * (2**19 + 100)
+    put_payload = b"q" * (5 * 2**20 + 100)
+    local_file = tmp_path / "unaligned.bin"
+    local_file.write_bytes(put_payload)
+    pipe_path = f"{TEST_BUCKET}/unaligned_pipe_{uuid.uuid4().hex}"
+    put_path = f"{TEST_BUCKET}/unaligned_put_{uuid.uuid4().hex}"
+
+    with pytest.warns(UserWarning, match="Rounding chunksize 100000 up"):
+        gcs.pipe_file(pipe_path, pipe_payload, chunksize=100_000, consistency="size")
+    with pytest.warns(UserWarning, match="Rounding chunksize 531410 down"):
+        gcs.put_file(
+            str(local_file), put_path, chunksize=2**19 + 7122, consistency="size"
+        )
+
+    assert gcs.cat_file(pipe_path) == pipe_payload
+    assert gcs.cat_file(put_path) == put_payload
 
 
 def test_multi_upload_with_kms(gcs):
