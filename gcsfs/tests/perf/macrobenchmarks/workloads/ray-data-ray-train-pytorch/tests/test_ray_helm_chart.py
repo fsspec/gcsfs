@@ -446,6 +446,41 @@ def test_tpu_validation(sets, release, expected_error):
     assert expected_error in result.stderr
 
 
+_JOBSET_EXCLUSIVE_TOPOLOGY = "alpha.jobset.sigs.k8s.io/exclusive-topology"
+_KUEUE_REQUIRED_TOPOLOGY = "kueue.x-k8s.io/podset-required-topology"
+_NODE_POOL_LABEL = "cloud.google.com/gke-nodepool"
+
+_TPU_SINGLE_HOST = (
+    "accelerator=tpu",
+    "tpu.topology=2x2x1",
+    "workload.nodes=1",
+    "workload.ranksPerNode=8",
+    "workload.trainingStrategy=fsdp_sharded",
+)
+
+
+@pytest.mark.parametrize(
+    ("sets", "expected_jobset", "expected_pod"),
+    [
+        # A multi-host slice is one node pool: JobSet pins it without Kueue,
+        # Kueue topology-aware scheduling pins it when a queue is set.
+        (_TPU_BASE, _NODE_POOL_LABEL, None),
+        ((*_TPU_BASE, "kueueQueue=q"), None, _NODE_POOL_LABEL),
+        (_TPU_SINGLE_HOST, None, None),
+        ((*_TPU_SINGLE_HOST, "kueueQueue=q"), None, None),
+        ((), None, None),
+        (("accelerator=gpu", "workload.ranksPerNode=8", "kueueQueue=q"), None, None),
+    ],
+)
+def test_tpu_multi_host_pods_stay_in_one_node_pool(sets, expected_jobset, expected_pod):
+    resources = _render(*sets)
+    jobset_annotations = _jobset(resources)["metadata"].get("annotations") or {}
+    pod_annotations = _pod_template(resources)["metadata"]["annotations"]
+
+    assert jobset_annotations.get(_JOBSET_EXCLUSIVE_TOPOLOGY) == expected_jobset
+    assert pod_annotations.get(_KUEUE_REQUIRED_TOPOLOGY) == expected_pod
+
+
 def test_ray_extra_tolerations_added_in_cpu_and_appended_in_gpu_and_tpu():
     extra_json = (
         'extraTolerations=[{"key":"example.com/pool","operator":"Equal",'

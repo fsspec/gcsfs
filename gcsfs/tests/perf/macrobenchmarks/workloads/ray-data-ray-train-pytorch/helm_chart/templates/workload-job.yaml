@@ -23,6 +23,8 @@
 {{ $jobuuid := uuidv4 }}
 {{ $nodes := .Values.workload.nodes }}
 {{ $ranksPerNode := .Values.workload.ranksPerNode }}
+{{- /* A multi-host TPU slice is one GKE node pool; its hosts share the ICI mesh. */ -}}
+{{- $tpuSlice := and $useTpu (gt (int $nodes) 1) -}}
 
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
@@ -34,6 +36,11 @@ metadata:
     {{- range $k, $v := $jobsetLabels }}
     {{ $k | toString | quote }}: {{ $v | toString | quote }}
     {{- end }}
+  {{- end }}
+  {{- if and $tpuSlice (not .Values.kueueQueue) }}
+  annotations:
+    # Without Kueue, JobSet keeps every pod of the slice in one node pool.
+    alpha.jobset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
   {{- end }}
 spec:
   failurePolicy:
@@ -69,6 +76,10 @@ spec:
               kubectl.kubernetes.io/default-container: workload
               {{- if and $useGpu $root.Values.kueueQueue }}
               kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname
+              {{- end }}
+              {{- if and $tpuSlice $root.Values.kueueQueue }}
+              # Kueue assigns the nodes, so it must keep the slice in one node pool.
+              kueue.x-k8s.io/podset-required-topology: cloud.google.com/gke-nodepool
               {{- end }}
           spec:
             serviceAccountName: {{ $root.Values.serviceAccount }}

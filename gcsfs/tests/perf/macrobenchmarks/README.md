@@ -367,6 +367,12 @@ README).
       (one rank per TensorCore, e.g. `8` ranks per 4-chip host), and a release
       name of at most 20 characters, and requests `tpu.chipsPerNode`
       (`google.com/tpu`, default `4`) per pod.
+    - A multi-host slice (`workload.nodes > 1`) is one GKE node pool, so the
+      chart keeps every pod in one node pool: with `kueueQueue` set, pods get
+      `kueue.x-k8s.io/podset-required-topology: cloud.google.com/gke-nodepool`
+      (the queue's TPU `ResourceFlavor` needs a Kueue `Topology` with a
+      `cloud.google.com/gke-nodepool` level); otherwise the JobSet gets
+      `alpha.jobset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool`.
     - Sets the raylet and TorchTPU environment that KubeRay's TPU webhook
       normally injects: the chart sets `TPU_NAME` (release name),
       `TPU_TOPOLOGY`, `TPU_ACCELERATOR_TYPE`

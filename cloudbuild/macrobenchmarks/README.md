@@ -359,7 +359,11 @@ substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pyt
   exposing `google.com/tpu` (the chart tolerates `google.com/tpu:NoSchedule`),
   a CPU node pool in `_ZONE` matching `_SEED_MACHINE_TYPE` when seeding is
   enabled, and (if set) the `_KUEUE_QUEUE` `LocalQueue` and `_TPU_PRIORITY`
-  `PriorityClass`.
+  `PriorityClass`. Multi-host slices (`_NODES > 1`) are kept in one node pool:
+  with `_KUEUE_QUEUE` set, the queue's TPU `ResourceFlavor` needs a Kueue
+  `Topology` with a `cloud.google.com/gke-nodepool` level (the chart requests
+  `kueue.x-k8s.io/podset-required-topology`); without it, the chart uses
+  JobSet's `alpha.jobset.sigs.k8s.io/exclusive-topology`.
 * **20-character release name limit**: TPU JobSet release names must be at most
   20 characters (enforced by the Ray chart). Cloud Build's `RUN_ID`
   (`buildid-<8-char build id>`, 16 characters) and `SEED_RELEASE`
