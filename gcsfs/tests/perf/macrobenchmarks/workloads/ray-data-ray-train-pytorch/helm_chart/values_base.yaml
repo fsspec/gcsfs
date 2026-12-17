@@ -1,10 +1,27 @@
-# Default values use the CPU translation. Set workload.gpu=true to request
-# one NVIDIA GPU for each Ray Train worker process.
+# Default values use the CPU translation. Set accelerator=gpu (or the legacy
+# alias workload.gpu=true) to request one NVIDIA GPU for each Ray Train worker.
+
+# Accelerator type: cpu (default) or gpu.
+accelerator: cpu
+# Kueue LocalQueue name for shared-cluster scheduling (empty disables Kueue).
+kueueQueue: ""
+# Pod template label declared-duration-minutes (empty omits the label).
+declaredDurationMinutes: ""
+# Job activeDeadlineSeconds. Empty or 0 omits the deadline; the shared-cluster
+# pipeline sets it just above its run timeout.
+activeDeadlineSeconds: ""
+# Extra labels added to the JobSet metadata.labels.
+jobsetLabels: {}
+
+gpu:
+  gpusPerNode: 8
+  # DRA ResourceClaimTemplate name for RDMA NICs (empty disables DRA).
+  rdmaClaimTemplate: ""
+
 nodeSelector:
   cloud.google.com/gke-nodepool: c4-standard-192
 
 serviceAccount: default
-namespace: default
 workload_launcher: launcher.sh
 
 workload:
@@ -15,6 +32,10 @@ workload:
   nodes: 2
   ranksPerNode: 4
   singlePodPerNode: true
+  # When true, labels pods with gcsfs-macrobench/exclusive-node="true" and adds
+  # a cross-namespace hostname anti-affinity term against that label so pods of
+  # different runs never share a node on a shared cluster.
+  exclusiveNode: false
   steps: -1
   epochs: 3
   hfToken:
@@ -47,6 +68,8 @@ workload:
   tensorParallelSize: 4
   dataParallelSize: 2
   simulatedStepComputeSeconds: 1.0
+  # Optional target accelerator ("", "gpu", or "tpu") when seeding on CPU.
+  seedTargetAccelerator: ""
   learningRate: 2e-5
   weightDecay: 1e-6
   warmupRatio: 0.03

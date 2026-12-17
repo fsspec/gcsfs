@@ -14,12 +14,13 @@ historical analysis. `_WORKLOAD` selects `hf-datasets-pytorch-lightning`,
 By default (`_CLUSTER` empty), the pipeline runs in ephemeral CPU mode: it
 creates a per-run CPU node pool and runs CPU workloads. Setting
 `_CLUSTER=<project>/<location>/<cluster>` and `_ACCELERATOR=gpu` runs
-`hf-datasets-pytorch-lightning` with real GPU training on an already-provisioned
-shared GKE cluster without creating or deleting any cluster, network, or subnet
-(see [Shared GPU/TPU clusters](#shared-gputpu-clusters)). Ray shared-cluster
-support is not yet wired into this pipeline; to run the Ray workload on GPUs,
-deploy its chart directly to a GPU-capable node pool with
-`--set workload.gpu=true`.
+`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch` with real GPU
+training on an already-provisioned shared GKE cluster without creating or
+deleting any cluster, network, or subnet (see
+[Shared GPU/TPU clusters](#shared-gputpu-clusters)). Deploying the Ray chart
+directly via Helm with `--set accelerator=gpu` (or the legacy alias
+`--set workload.gpu=true`) remains available as a manual alternative outside
+this pipeline.
 
 The workload being run -- what it simulates and what each metric means -- is
 documented separately in
@@ -152,7 +153,7 @@ Before creating the triggers, set up the following in your GCP project.
 
 | Substitution | Default | Description |
 | :----------- | :------ | :---------- |
-| `_WORKLOAD` | `hf-datasets-pytorch-lightning` | Workload directory under `gcsfs/tests/perf/macrobenchmarks/workloads/`: `hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `adk-agent`. `hf-datasets-pytorch-lightning` supports ephemeral CPU runs and shared-cluster GPU runs; `ray-data-ray-train-pytorch` and `adk-agent` are ephemeral CPU only in this pipeline. |
+| `_WORKLOAD` | `hf-datasets-pytorch-lightning` | Workload directory under `gcsfs/tests/perf/macrobenchmarks/workloads/`: `hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `adk-agent`. `hf-datasets-pytorch-lightning` and `ray-data-ray-train-pytorch` support ephemeral CPU runs and shared-cluster GPU runs; `adk-agent` is ephemeral CPU only in this pipeline. |
 | `_BUCKET_TYPE` | `regional` | `regional`, `zonal`, `hns`, or a Rapid Cache Ultra type `{standard,hns}_rcu_{z,warm,cold}` (see below). `_DATASET_PATH` is copied into a fresh per-run bucket of this type, so its own type need not match. |
 | `_MACHINE_TYPE` | `c4-standard-192` | Node machine type for the workload pool. |
 | `_ENABLE_TIER1_NETWORKING` | `true` | Enable TIER_1 high-bandwidth egress (requires gVNIC / C-series). |
@@ -362,9 +363,16 @@ checkpoint that the GPU run can restore.
   restore.
 * **Seed sizing**: the seed CPU nodes need enough ephemeral storage for the
   workload image. With the host cache disabled in shared-cluster mode, the
-  model is staged in the pod's memory-backed `/dev/shm`, so count the model
-  size in the pod's memory (in addition to about 48 GB per DDP rank for
-  Llama 3.1 8B).
+  model is staged in the pod's memory-backed `/dev/shm` (for both Lightning
+  and Ray), so count the model size in the pod's memory. Under `ddp`, each
+  rank holds the full model and optimizer state (about 48 GB for Llama 3.1
+  8B).
+* **Ray CPU seed memory sizing**: in addition to the staged model in
+  `/dev/shm` (when the host cache is off) and the per-rank model and optimizer
+  state under `ddp`, each Ray pod also holds the Ray object store
+  (`workload.rayObjectStoreMemoryBytes`, default 50 GB). Choose
+  `_SEED_RANKS_PER_NODE` (and `_SEED_NODES` to keep the world size equal) so
+  each seed pod fits in the `_SEED_MACHINE_TYPE` nodes' memory.
 
 ### Prerequisites (shared-cluster mode)
 
@@ -399,6 +407,8 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
 
 * Lightning GPU runs (`_WORKLOAD=hf-datasets-pytorch-lightning`,
   `_ACCELERATOR=gpu`) record `workload_name` as `hf-pytorch-lightning-gpu`.
+* Ray GPU runs (`_WORKLOAD=ray-data-ray-train-pytorch`, `_ACCELERATOR=gpu`)
+  record `workload_name` as `ray-data-ray-train-pytorch-gpu`.
 * CPU `workload_name` values are unchanged (`hf-pytorch-lightning-cpu`,
   `ray-data-ray-train-pytorch`, `adk-<scenario>`).
 
@@ -409,7 +419,6 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
 * Rapid Cache Ultra bucket types (`*_rcu_*`) -- only `regional`, `zonal`, and
   `hns` are supported.
 * `adk-agent`.
-* `ray-data-ray-train-pytorch` (planned for a follow-up).
 * TPU (`_ACCELERATOR=tpu`).
 
 ## Setting up the triggers

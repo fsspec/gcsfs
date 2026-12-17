@@ -830,16 +830,15 @@ def select_precision(*, use_gpu):
         )
 
     torch.set_float32_matmul_precision("high")
-    if torch.cuda.is_bf16_supported():
-        return PrecisionPolicy(
-            model_dtype=torch.bfloat16,
-            compute_dtype=torch.bfloat16,
-            scaler=None,
+    if not torch.cuda.is_bf16_supported():
+        raise RuntimeError(
+            "Ray GPU macrobenchmark requires a GPU with bfloat16 support "
+            "(torch.cuda.is_bf16_supported() is False)"
         )
     return PrecisionPolicy(
-        model_dtype=torch.float16,
-        compute_dtype=torch.float16,
-        scaler=torch.amp.GradScaler("cuda"),
+        model_dtype=torch.bfloat16,
+        compute_dtype=torch.bfloat16,
+        scaler=None,
     )
 
 
@@ -927,6 +926,53 @@ def trainable_parameters(model):
     )
 
 
+def _clip_grad_norm(parameters, max_norm):
+    """Clip gradients by global L2 norm, supporting mixed DTensor meshes.
+
+    Under 2D model parallelism, ``apply_llama_tp`` shards projection weights
+    onto the 2D ``(dp, tp)`` mesh while RMSNorm weights stay on the 1D
+    ``(dp,)`` mesh. ``torch.nn.utils.clip_grad_norm_`` stacks per-parameter
+    norms in one call (and ``clip_grads_with_norm_`` scales via foreach), both
+    of which reject mixed meshes. Grouping by mesh computes the exact global
+    L2 norm and scales each mesh group separately.
+    """
+    from torch.distributed.tensor import DTensor
+
+    params_with_grad = [
+        parameter for parameter in parameters if parameter.grad is not None
+    ]
+    if not params_with_grad:
+        return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
+
+    by_mesh: dict[object, list[torch.nn.Parameter]] = {}
+    for parameter in params_with_grad:
+        grad = parameter.grad
+        mesh_key = grad.device_mesh if isinstance(grad, DTensor) else None
+        by_mesh.setdefault(mesh_key, []).append(parameter)
+
+    if len(by_mesh) <= 1:
+        return torch.nn.utils.clip_grad_norm_(params_with_grad, max_norm)
+
+    sq_sum = torch.zeros(
+        (),
+        device=params_with_grad[0].grad.device,
+        dtype=torch.float32,
+    )
+    for mesh_params in by_mesh.values():
+        group_norm = torch.nn.utils.get_total_norm(
+            [parameter.grad for parameter in mesh_params],
+            norm_type=2.0,
+        )
+        if isinstance(group_norm, DTensor):
+            group_norm = group_norm.full_tensor()
+        sq_sum = sq_sum + group_norm.float().square()
+
+    total_norm = sq_sum.sqrt()
+    for mesh_params in by_mesh.values():
+        torch.nn.utils.clip_grads_with_norm_(mesh_params, max_norm, total_norm)
+    return total_norm
+
+
 @contextlib.contextmanager
 def gradient_sync_context(model, *, synchronize):
     if synchronize:
@@ -968,19 +1014,61 @@ def _checkpoint_run_path(checkpoint_root, run_id):
     return target
 
 
+def _normalize_checkpoint_uri(uri: str) -> tuple[str, str]:
+    raw = uri.strip()
+    if "://" in raw:
+        scheme, rest = raw.split("://", 1)
+        scheme = scheme.lower()
+        if scheme == "gcs":
+            scheme = "gs"
+        if scheme == "file":
+            return "", posixpath.normpath(rest)
+        bucket, sep, path = rest.partition("/")
+        normalized = posixpath.normpath(f"{bucket}/{path}") if sep and path else bucket
+        return scheme, normalized.rstrip("/")
+    return "", posixpath.normpath(raw)
+
+
+def _checkpoint_load_overlaps_run_target(
+    checkpoint_write_path: str | None,
+    run_id: str,
+    checkpoint_load_path: str | None,
+) -> bool:
+    if not checkpoint_write_path or not checkpoint_load_path or not run_id:
+        return False
+    write_scheme, write_root = _normalize_checkpoint_uri(checkpoint_write_path)
+    load_scheme, load_path = _normalize_checkpoint_uri(checkpoint_load_path)
+    if write_scheme != load_scheme:
+        return False
+    target = _checkpoint_run_path(write_root, run_id)
+    return (
+        load_path == target
+        or load_path.startswith(f"{target}/")
+        or target.startswith(f"{load_path}/")
+    )
+
+
 def prepare_checkpoint_run(config):
     if config.checkpoint_load_path and config.overwrite_existing_run:
-        raise ValueError(
-            "OVERWRITE_EXISTING_RUN cannot be enabled for a checkpoint load"
-        )
+        if _checkpoint_load_overlaps_run_target(
+            config.checkpoint_write_path,
+            config.run_id,
+            config.checkpoint_load_path,
+        ):
+            raise ValueError(
+                "OVERWRITE_EXISTING_RUN cannot be enabled when CKPT_LOAD_PATH "
+                "overlaps the checkpoint write run directory"
+            )
     if not config.checkpoint_write_path:
         return
 
     filesystem, _, checkpoint_root = _checkpoint_storage(config.checkpoint_write_path)
     target = _checkpoint_run_path(checkpoint_root, config.run_id)
-    if config.checkpoint_load_path or not filesystem.exists(target):
+    if not filesystem.exists(target):
         return
     if not config.overwrite_existing_run:
+        if config.checkpoint_load_path:
+            return
         raise FileExistsError(
             f"checkpoint run already exists: {target}; set "
             "OVERWRITE_EXISTING_RUN=true to replace it"
@@ -1124,6 +1212,8 @@ def _load_frozen_optimizer_state(model, optimizer, frozen_state):
 
 
 class CheckpointAppState:
+    _OPTIMIZER_RUNTIME_FLAG_KEYS = ("fused", "foreach", "capturable")
+
     def __init__(
         self,
         *,
@@ -1133,6 +1223,7 @@ class CheckpointAppState:
         scaler,
         metadata,
         state_dict_options,
+        checkpoint_keys=None,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -1140,6 +1231,9 @@ class CheckpointAppState:
         self.scaler = scaler
         self.metadata = dict(metadata)
         self.state_dict_options = state_dict_options
+        self.checkpoint_keys = (
+            frozenset(checkpoint_keys) if checkpoint_keys is not None else None
+        )
 
     def state_dict(self):
         from torch.distributed.checkpoint.state_dict import get_state_dict
@@ -1152,18 +1246,51 @@ class CheckpointAppState:
         local_rng = _capture_rng_state()
         gathered_rng = [None] * torch.distributed.get_world_size()
         torch.distributed.all_gather_object(gathered_rng, local_rng)
-        rng_by_rank = {
-            str(rng_index): rng_state
-            for rng_index, rng_state in enumerate(gathered_rng)
-        }
+        rng_by_rank = {}
+        for rng_index, rng_state in enumerate(gathered_rng):
+            if (
+                self.checkpoint_keys is not None
+                and f"app.rng_by_rank.{rng_index}.cuda" in self.checkpoint_keys
+            ):
+                rng_state = {**rng_state, "cuda": []}
+            rng_by_rank[str(rng_index)] = rng_state
+        scaler_state = self.scaler.state_dict() if self.scaler is not None else None
         return {
             "model": model_state,
             "optimizer": optimizer_state,
             "scheduler": self.scheduler.state_dict(),
-            "scaler": self.scaler.state_dict() if self.scaler is not None else None,
+            "scaler": scaler_state,
             "metadata": dict(self.metadata),
             "rng_by_rank": rng_by_rank,
         }
+
+    def _snapshot_optimizer_runtime_flags(self):
+        return [
+            {
+                key: group[key]
+                for key in self._OPTIMIZER_RUNTIME_FLAG_KEYS
+                if key in group
+            }
+            for group in self.optimizer.param_groups
+        ]
+
+    def _restore_optimizer_runtime_flags(self, saved_flags):
+        # Optimizer state_dict loading overwrites runtime-only execution flags
+        # (such as fused=True on GPU) with the checkpoint writer's values
+        # (e.g. fused=None from a CPU seed). Restore the local optimizer's
+        # flags and align step tensor devices for fused kernels.
+        for group, flags in zip(self.optimizer.param_groups, saved_flags):
+            group.update(flags)
+            if group.get("fused"):
+                for parameter in group["params"]:
+                    state = self.optimizer.state.get(parameter)
+                    if (
+                        state
+                        and "step" in state
+                        and torch.is_tensor(state["step"])
+                        and state["step"].device != parameter.device
+                    ):
+                        state["step"] = state["step"].to(parameter.device)
 
     def load_state_dict(self, state_dict):
         from torch.distributed.checkpoint.state_dict import (
@@ -1173,6 +1300,7 @@ class CheckpointAppState:
         )
 
         validate_checkpoint_metadata(state_dict["metadata"], self.metadata)
+        optimizer_runtime_flags = self._snapshot_optimizer_runtime_flags()
         frozen_optimizer_state = _frozen_optimizer_state_from_canonical(
             self.model,
             state_dict["optimizer"],
@@ -1208,6 +1336,7 @@ class CheckpointAppState:
             self.optimizer,
             frozen_optimizer_state,
         )
+        self._restore_optimizer_runtime_flags(optimizer_runtime_flags)
         self.scheduler.load_state_dict(state_dict["scheduler"])
         if self.scaler is not None and state_dict["scaler"] is not None:
             self.scaler.load_state_dict(state_dict["scaler"])
@@ -1316,7 +1445,7 @@ class CheckpointManager:
         self.config = config
         self._metadata = None
 
-    def _app_state(self, *, restoring=False):
+    def _app_state(self, *, restoring=False, checkpoint_keys=None):
         from torch.distributed.checkpoint.state_dict import StateDictOptions
 
         if self._metadata is None:
@@ -1334,6 +1463,7 @@ class CheckpointManager:
             scaler=self.scaler,
             metadata=self._metadata,
             state_dict_options=options,
+            checkpoint_keys=checkpoint_keys,
         )
 
     def save_local(self, *, step):
@@ -1383,7 +1513,6 @@ class CheckpointManager:
 
         rank = ray.train.get_context().get_world_rank()
         sharded = self.config.checkpoint_format == "sharded"
-        app_state = self._app_state(restoring=True)
         if self.optimizer is not None:
             _initialize_missing_optimizer_state_for_restore(self.optimizer)
         directory_context = (
@@ -1395,11 +1524,18 @@ class CheckpointManager:
             if sharded:
                 if not Path(local_directory, "_SUCCESS").is_file():
                     raise FileNotFoundError("incomplete sharded checkpoint")
+                storage_reader = dcp.FileSystemReader(local_directory)
+                checkpoint_keys = storage_reader.read_metadata().state_dict_metadata
+                app_state = self._app_state(
+                    restoring=True,
+                    checkpoint_keys=checkpoint_keys,
+                )
                 dcp.load(
                     {"app": app_state},
-                    storage_reader=dcp.FileSystemReader(local_directory),
+                    storage_reader=storage_reader,
                 )
             else:
+                app_state = self._app_state(restoring=True)
                 if rank == 0:
                     state = torch.load(
                         Path(local_directory, "checkpoint.pt"),
@@ -1606,7 +1742,7 @@ def train_loop_per_worker(train_loop_config):
                         time.sleep(config.simulated_step_compute_seconds)
                     if scaler is not None:
                         scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(
+                    _clip_grad_norm(
                         parameters_to_clip,
                         config.max_grad_norm,
                     )
@@ -1848,9 +1984,18 @@ class WorkloadConfig:
             raise ValueError("READ_CONCURRENCY must be unset or a positive integer")
         if self.checkpoint_upload_timeout_seconds <= 0:
             raise ValueError("CHECKPOINT_UPLOAD_TIMEOUT_SECONDS must be positive")
-        if self.checkpoint_load_path and self.overwrite_existing_run:
+        if (
+            self.checkpoint_load_path
+            and self.overwrite_existing_run
+            and _checkpoint_load_overlaps_run_target(
+                self.checkpoint_write_path,
+                self.run_id,
+                self.checkpoint_load_path,
+            )
+        ):
             raise ValueError(
-                "OVERWRITE_EXISTING_RUN cannot be enabled for a checkpoint load"
+                "OVERWRITE_EXISTING_RUN cannot be enabled when CKPT_LOAD_PATH "
+                "overlaps the checkpoint write run directory"
             )
         if self.torch_distributed_timeout_seconds <= 0:
             raise ValueError("TORCH_DISTRIBUTED_TIMEOUT_SECONDS must be positive")

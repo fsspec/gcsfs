@@ -339,6 +339,11 @@ shared_workload_helm_args() {
       --set workload.exclusiveNode=true
       --set-string "jobsetLabels.gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}"
     )
+    if [[ "${_WORKLOAD}" == "ray-data-ray-train-pytorch" ]]; then
+      # Evicted Ray JobSets are re-admitted with the same RUN_ID/SEED_RELEASE;
+      # clear any partial run directory from a prior attempt before starting.
+      SHARED_HELM_ARGS+=(--set workload.overwriteExistingRun=true)
+    fi
   else
     SHARED_HELM_ARGS+=(
       --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"

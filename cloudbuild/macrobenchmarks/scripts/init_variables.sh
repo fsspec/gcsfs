@@ -187,9 +187,12 @@ if [ -n "${_CLUSTER:-}" ]; then
   if [ "${ACCELERATOR}" != "gpu" ]; then
     echo "ERROR: shared-cluster mode currently requires _ACCELERATOR=gpu (got '${ACCELERATOR}')."; exit 1
   fi
-  if [ "${_WORKLOAD}" != "hf-datasets-pytorch-lightning" ]; then
-    echo "ERROR: shared-cluster mode currently requires _WORKLOAD=hf-datasets-pytorch-lightning (got '${_WORKLOAD}')."; exit 1
-  fi
+  case "${_WORKLOAD}" in
+    hf-datasets-pytorch-lightning|ray-data-ray-train-pytorch) ;;
+    *)
+      echo "ERROR: shared-cluster mode requires _WORKLOAD=hf-datasets-pytorch-lightning or ray-data-ray-train-pytorch (got '${_WORKLOAD}')."; exit 1
+      ;;
+  esac
   if ! [[ "${_BUCKET_TYPE}" =~ ^(regional|zonal|hns)$ ]]; then
     echo "ERROR: shared-cluster mode supports _BUCKET_TYPE regional, zonal or hns (got '${_BUCKET_TYPE}')."; exit 1
   fi
