@@ -32,6 +32,9 @@ if [ -z "${_CLUSTER:-}" ]; then
   if [ -n "${_SEED_TOLERATIONS:-}" ]; then
     echo "ERROR: _SEED_TOLERATIONS is only supported in shared-cluster mode (_CLUSTER must be set)."; exit 1
   fi
+  if [ "${_K8S_SERVICE_ACCOUNT:-default}" != "default" ]; then
+    echo "ERROR: _K8S_SERVICE_ACCOUNT is only supported in shared-cluster mode (_CLUSTER must be set)."; exit 1
+  fi
 fi
 if [ "${ACCELERATOR}" != "tpu" ]; then
   for pair in "_TPU_ACCELERATOR=${_TPU_ACCELERATOR:-}" \
@@ -224,6 +227,9 @@ if [ -n "${_CLUSTER:-}" ]; then
   K8S_NAMESPACE="${_NAMESPACE:-default}"
   if ! [[ "${K8S_NAMESPACE}" =~ ${K8S_NAME_RE} ]]; then
     echo "ERROR: _NAMESPACE must be a valid DNS label (got '${K8S_NAMESPACE}')."; exit 1
+  fi
+  if ! [[ "${_K8S_SERVICE_ACCOUNT:-default}" =~ ${K8S_NAME_RE} ]]; then
+    echo "ERROR: _K8S_SERVICE_ACCOUNT must be a valid DNS label (got '${_K8S_SERVICE_ACCOUNT}')."; exit 1
   fi
   if [ -n "${_KUEUE_QUEUE:-}" ] && ! [[ "${_KUEUE_QUEUE}" =~ ${K8S_NAME_RE} ]]; then
     echo "ERROR: _KUEUE_QUEUE must be a valid DNS label (got '${_KUEUE_QUEUE}')."; exit 1

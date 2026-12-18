@@ -115,6 +115,16 @@ case "$*" in
       exit 1
     fi
     echo "localqueue.kueue.x-k8s.io/$3" ;;
+  "get serviceaccounts "*)
+    if [[ "${STUB_SERVICEACCOUNT:-}" == "missing" ]]; then
+      echo "Error from server (NotFound): serviceaccounts \"$3\" not found" >&2
+      exit 1
+    fi
+    if [[ "${STUB_SERVICEACCOUNT:-}" == "error" ]]; then
+      echo "Error from server (InternalError): an error on the server" >&2
+      exit 1
+    fi
+    echo "serviceaccount/$3" ;;
   "get pods "*"nodeName"*)
     # $STUB_PODS holds one "<node>|<startTime>" line per pod.
     if [[ -n "${STUB_PODS_FAIL:-}" ]]; then
@@ -2219,3 +2229,150 @@ def test_pipeline_wires_seed_tolerations_to_init_and_seed_only():
         entry.split("=", 1)[0] for entry in steps["run-workload"].get("env", [])
     }
     assert "_SEED_TOLERATIONS" not in run_env_keys
+
+
+# --- _K8S_SERVICE_ACCOUNT -------------------------------------------------
+
+
+def test_pipeline_wires_k8s_service_account_to_every_kubernetes_step():
+    pipeline = _load_pipeline()
+    assert pipeline["substitutions"]["_K8S_SERVICE_ACCOUNT"] == "default"
+    steps = {s["id"]: s for s in pipeline["steps"]}
+    for step_id in (
+        "init-variables",
+        "check-cluster",
+        "seed-checkpoint",
+        "run-workload",
+    ):
+        assert "_K8S_SERVICE_ACCOUNT=${_K8S_SERVICE_ACCOUNT}" in steps[step_id].get(
+            "env", []
+        ), step_id
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, "default"),
+        ({"_K8S_SERVICE_ACCOUNT": ""}, "default"),
+        ({"_K8S_SERVICE_ACCOUNT": "gcsfs-bench"}, "gcsfs-bench"),
+    ],
+    ids=["unset", "empty", "custom"],
+)
+@pytest.mark.parametrize(
+    "fn_name", ["shared_workload_helm_args", "seed_workload_helm_args"]
+)
+def test_shared_and_seed_args_set_pod_service_account(
+    env, fn_name, overrides, expected
+):
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    helm_args = _collect_helm_args(
+        fn_name,
+        env,
+        _ACCELERATOR="gpu",
+        _MACHINE_TYPE="a3-ultragpu-8g",
+        _NODES="2",
+        _RANKS_PER_NODE="8",
+        _SEED_NODES="4",
+        _SEED_RANKS_PER_NODE="4",
+        _SEED_MACHINE_TYPE="n2d-standard-64",
+        **overrides,
+    )
+    service_account_args = [a for a in helm_args if a.startswith("serviceAccount=")]
+    assert service_account_args == [f"serviceAccount={expected}"]
+    idx = helm_args.index(f"serviceAccount={expected}")
+    assert helm_args[idx - 1] == "--set-string"
+
+
+@pytest.mark.parametrize("renderer", [_render_lightning_jobset, _render_ray_jobset])
+def test_shared_and_seed_args_render_pod_service_account(env, renderer):
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    overrides = dict(
+        _ACCELERATOR="gpu",
+        _MACHINE_TYPE="a3-ultragpu-8g",
+        _NODES="2",
+        _RANKS_PER_NODE="8",
+        _SEED_NODES="4",
+        _SEED_RANKS_PER_NODE="4",
+        _SEED_MACHINE_TYPE="n2d-standard-64",
+        _K8S_SERVICE_ACCOUNT="gcsfs-bench",
+    )
+    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
+        jobset = renderer(_collect_helm_args(fn_name, env, **overrides))
+        pod_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+            "spec"
+        ]
+        assert pod_spec["serviceAccountName"] == "gcsfs-bench", fn_name
+
+
+@pytest.mark.parametrize("value", ["default", "gcsfs-bench", ""])
+def test_init_shared_accepts_k8s_service_account(shared_init_env, value):
+    proc, _ = _run_step("init-variables", shared_init_env, _K8S_SERVICE_ACCOUNT=value)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "value", ["Bad_SA", "-leading-dash", "trailing-dash-", "has.dot", "has space"]
+)
+def test_init_shared_rejects_bad_k8s_service_account(shared_init_env, value):
+    proc, calls = _run_step(
+        "init-variables", shared_init_env, _K8S_SERVICE_ACCOUNT=value
+    )
+    assert proc.returncode == 1, f"{value}: expected failure, got 0: {proc.stdout}"
+    assert "ERROR: _K8S_SERVICE_ACCOUNT must be a valid DNS label" in proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_init_cpu_rejects_non_default_k8s_service_account(init_env):
+    proc, _ = _run_step("init-variables", init_env, _K8S_SERVICE_ACCOUNT="default")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    proc, calls = _run_step(
+        "init-variables", init_env, _K8S_SERVICE_ACCOUNT="gcsfs-bench"
+    )
+    assert proc.returncode == 1, f"expected failure, got 0: {proc.stdout}"
+    assert (
+        "_K8S_SERVICE_ACCOUNT is only supported in shared-cluster mode" in proc.stdout
+    )
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+@pytest.mark.parametrize(
+    ("service_account", "stub", "returncode", "lookups", "message"),
+    [
+        ("gcsfs-bench", {}, 0, 1, ""),
+        (
+            "gcsfs-bench",
+            {"STUB_SERVICEACCOUNT": "missing"},
+            1,
+            1,
+            "service account 'gcsfs-bench' does not exist in namespace ns1",
+        ),
+        # Reading service accounts is optional RBAC: skip the lookup, do not fail.
+        ("gcsfs-bench", {"STUB_CAN_I_DENY": "serviceaccounts"}, 0, 0, "skipping"),
+        ("gcsfs-bench", {"STUB_SERVICEACCOUNT": "error"}, 0, 1, "WARNING"),
+        ("default", {"STUB_SERVICEACCOUNT": "missing"}, 0, 0, ""),
+    ],
+    ids=[
+        "exists",
+        "missing",
+        "cannot-read-service-accounts",
+        "lookup-error",
+        "default-not-looked-up",
+    ],
+)
+def test_check_cluster_rejects_a_k8s_service_account_that_does_not_exist(
+    env, service_account, stub, returncode, lookups, message
+):
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_CHECK_VARS)
+    proc, calls = _run_step(
+        "check-cluster", env, _K8S_SERVICE_ACCOUNT=service_account, **stub
+    )
+
+    assert proc.returncode == returncode, proc.stdout + proc.stderr
+    assert _failures(env) == (["check-cluster"] if returncode else [])
+    service_account_lookups = _calls(calls, "kubectl get serviceaccounts")
+    assert (
+        service_account_lookups
+        == ["kubectl get serviceaccounts gcsfs-bench -o name"] * lookups
+    )
+    assert message in (proc.stdout + proc.stderr)
