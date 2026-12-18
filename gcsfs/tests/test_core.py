@@ -1074,6 +1074,34 @@ def test_url(gcs):
         assert "http" in f.url()
 
 
+def test_bucket_only_requests_quote_the_bucket(monkeypatch):
+    # A bucket-only URL is built from the name alone, so it has to be quoted like
+    # every object path: an unquoted "#" makes the rest of the name a fragment
+    # that never leaves the client, and the request silently targets another bucket.
+    from gcsfs.core import GCSFileSystem, quote
+
+    fs = GCSFileSystem(skip_instance_cache=True, token="anon")
+    seen = []
+
+    async def fake_request(method, path, *args, **kwargs):
+        seen.append((method, fs._format_path(path, args)))
+        return 200, {}, {"name": "bucket"}, b"{}"
+
+    monkeypatch.setattr(fs, "_request", fake_request)
+
+    async def call_all():
+        await fs._rmdir("a#b")
+        await fs._info("a#b")
+        await fs._make_bucket_requester_pays("a#b")
+
+    asyncio.run(call_all())
+
+    assert [method for method, _ in seen] == ["DELETE", "GET", "PATCH"]
+    for _, url in seen:
+        assert url.endswith("/b/" + quote("a#b")), url
+        assert "#" not in url, url
+
+
 def test_seek(gcs):
     with gcs.open(a, "wb") as f:
         f.write(b"123")
