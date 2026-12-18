@@ -670,7 +670,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         return self._storage_control_client
 
     async def aclose(self):
-        """Close idle downloaders, gRPC and HTTP before propagating cancellation."""
+        """Drain idle downloaders and close both gRPC clients and the HTTP session.
+
+        Await this on the owning loop after all requests and open files
+        have finished. Concurrent calls share the same shutdown.
+        """
         timeout = self.timeout or zb_hns_utils.DEFAULT_TEARDOWN_TIMEOUT_SECONDS
         task = self._aclose_task
         if task is None or task.done():
@@ -695,7 +699,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         owners = (
             self._grpc_loop,
             self._control_loop,
-            getattr(self._session, "_loop", None),
+            self._http_client_loop(),
         )
         if any(loop is not None and loop is not current for loop in owners):
             raise RuntimeError("aclose() must be awaited on the clients' event loop")

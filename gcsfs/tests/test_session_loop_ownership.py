@@ -51,14 +51,71 @@ def _guard_offline(monkeypatch):
     monkeypatch.setattr(aiohttp.ClientSession, "_request", unexpected_request)
 
 
-def test_aclose_session_without_an_http_session_is_a_noop():
+def test_aclose_without_an_http_session_is_a_noop():
     fs = GCSFileSystem(asynchronous=True, token="anon", skip_instance_cache=True)
-    asyncio.run(fs.aclose_session())
+    asyncio.run(fs.aclose())
     assert fs._session is None
 
 
+def test_aclose_after_cancelled_certificate_load_allows_reuse(monkeypatch):
+    fs = gcsfs.GCSFileSystem(
+        asynchronous=True,
+        token="anon",
+        endpoint_url="https://unused.invalid",
+        skip_instance_cache=True,
+    )
+    monkeypatch.setattr(fs, "_use_client_cert", True)
+    started = asyncio.Event()
+    to_thread = asyncio.to_thread
+
+    async def load(func, *args, **kwargs):
+        if func is not gcsfs.core._client_cert_ssl_context:
+            return await to_thread(func, *args, **kwargs)
+        if not started.is_set():
+            started.set()
+            await asyncio.Future()
+        return True
+
+    monkeypatch.setattr(asyncio, "to_thread", load)
+
+    async def cancel_opener():
+        opener = asyncio.create_task(fs._set_session())
+        await started.wait()
+        opener.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opener
+        await fs.aclose()
+
+    async def reopen():
+        try:
+            session = await fs._set_session()
+            assert not session.closed
+        finally:
+            await fs.aclose()
+
+    asyncio.run(cancel_opener())
+    asyncio.run(reopen())
+
+
+def test_aclose_rejects_foreign_certificate_load():
+    fs = gcsfs.GCSFileSystem(asynchronous=True, token="anon", skip_instance_cache=True)
+
+    async def start():
+        fs._ssl_context_task = asyncio.create_task(asyncio.Event().wait())
+        return fs._ssl_context_task
+
+    with asyncio.Runner() as owner:
+        task = owner.run(start())
+        with pytest.raises(RuntimeError, match="event loop"):
+            asyncio.run(fs.aclose())
+        assert not task.done()
+        owner.run(fs.aclose())
+        assert task.cancelled()
+        assert fs._ssl_context_task is None
+
+
 @pytest.mark.parametrize("new_loop", [False, True])
-def test_aclose_session_allows_cached_http_reuse(monkeypatch, new_loop):
+def test_aclose_allows_cached_http_reuse(monkeypatch, new_loop):
     monkeypatch.setattr(gcsfs.GCSFileSystem, "_cache", {})
     monkeypatch.setattr(gcsfs.GCSFileSystem, "_latest", None)
 
@@ -70,7 +127,7 @@ def test_aclose_session_allows_cached_http_reuse(monkeypatch, new_loop):
             assert session._loop is asyncio.get_running_loop()
             assert await fs._set_session() is session
         finally:
-            await fs.aclose_session()
+            await fs.aclose()
         assert session.closed
         return fs, weakref.ref(session)
 
@@ -273,7 +330,7 @@ def test_stopped_owner_preserves_a_borrowed_connector():
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
-def test_aclose_session_finishes_before_owner_loop_stops(borrowed):
+def test_aclose_finishes_before_owner_loop_stops(borrowed):
     async def create():
         connector = aiohttp.TCPConnector()
         fs = GCSFileSystem(
@@ -284,8 +341,8 @@ def test_aclose_session_finishes_before_owner_loop_stops(borrowed):
         )
         session = await fs._set_session()
         try:
-            await fs.aclose_session()
-            await fs.aclose_session()
+            await fs.aclose()
+            await fs.aclose()
             assert session.closed
             assert connector.closed == (not borrowed)
         finally:
@@ -300,7 +357,7 @@ def test_aclose_session_finishes_before_owner_loop_stops(borrowed):
     del fs
 
 
-def test_aclose_session_rejects_foreign_loop_and_cleans_up_on_owner():
+def test_aclose_rejects_foreign_loop_and_cleans_up_on_owner():
     async def create():
         fs = GCSFileSystem(asynchronous=True, token="anon", skip_instance_cache=True)
         return fs, await fs._set_session()
@@ -309,10 +366,10 @@ def test_aclose_session_rejects_foreign_loop_and_cleans_up_on_owner():
         fs, session = on(owner, create)
         try:
             with pytest.raises(RuntimeError, match="session's event loop"):
-                asyncio.run(fs.aclose_session())
+                asyncio.run(fs.aclose())
             assert not session.closed
         finally:
-            on(owner, fs.aclose_session)
+            on(owner, fs.aclose)
         assert session.closed
 
 
@@ -419,13 +476,13 @@ def test_close_session_on_owner_thread_closes_connector_immediately(monkeypatch)
     asyncio.run(run())
 
 
-def test_aclose_session_clears_session_so_cached_instance_can_reopen():
+def test_aclose_clears_session_so_cached_instance_can_reopen():
     async def run():
         GCSFileSystem.clear_instance_cache()
         try:
             fs1 = GCSFileSystem(asynchronous=True, token="anon")
             s1 = await fs1._set_session()
-            await fs1.aclose_session()
+            await fs1.aclose()
             assert s1.closed
             assert fs1._session is None
 
@@ -434,7 +491,7 @@ def test_aclose_session_clears_session_so_cached_instance_can_reopen():
             s2 = await fs2._set_session()
             assert s2 is not s1
             assert not s2.closed
-            await fs2.aclose_session()
+            await fs2.aclose()
             assert s2.closed
             assert fs2._session is None
         finally:
@@ -443,7 +500,7 @@ def test_aclose_session_clears_session_so_cached_instance_can_reopen():
     asyncio.run(run())
 
 
-def test_aclose_session_handles_missing_private_loop_attr_and_already_closed():
+def test_aclose_handles_missing_private_loop_attr_and_already_closed():
     class MinimalSession:
         def __init__(self, closed=False):
             self.closed = closed
@@ -457,14 +514,14 @@ def test_aclose_session_handles_missing_private_loop_attr_and_already_closed():
         fs = GCSFileSystem(asynchronous=True, token="anon", skip_instance_cache=True)
         minimal = MinimalSession(closed=False)
         fs._session = minimal
-        await fs.aclose_session()
+        await fs.aclose()
         assert minimal.closed
         assert minimal.close_calls == 1
         assert fs._session is None
 
         already_closed = MinimalSession(closed=True)
         fs._session = already_closed
-        await fs.aclose_session()
+        await fs.aclose()
         assert already_closed.close_calls == 0
         assert fs._session is None
 
@@ -553,7 +610,7 @@ def test_running_owner_preserves_borrowed_connector():
             on(owner, owner_sess.close)
 
 
-def test_aclose_session_clears_session_before_suspend_for_concurrent_set_session(
+def test_aclose_clears_session_before_suspend_for_concurrent_set_session(
     monkeypatch,
 ):
     original_close = aiohttp.ClientSession.close
@@ -571,7 +628,7 @@ def test_aclose_session_clears_session_before_suspend_for_concurrent_set_session
             await original_close(self)
 
         monkeypatch.setattr(aiohttp.ClientSession, "close", slow_close)
-        close_task = asyncio.create_task(fs.aclose_session())
+        close_task = asyncio.create_task(fs.aclose())
         await entered.wait()
         s2 = await fs._set_session()
         assert s2 is not s1
@@ -580,20 +637,20 @@ def test_aclose_session_clears_session_before_suspend_for_concurrent_set_session
         await close_task
         assert s1.closed
         assert fs._session is s2
-        await fs.aclose_session()
+        await fs.aclose()
         assert s2.closed
 
     asyncio.run(run())
 
 
-def test_aclose_session_cross_loop_cache_reuse_and_error_cleanup(monkeypatch):
+def test_aclose_cross_loop_cache_reuse_and_error_cleanup(monkeypatch):
     GCSFileSystem.clear_instance_cache()
     try:
 
         async def first_use():
             fs = GCSFileSystem(asynchronous=True, token="anon")
             s1 = await fs._set_session()
-            await fs.aclose_session()
+            await fs.aclose()
             assert fs._session is None
             assert fs._session_finalizer is None
             with pytest.raises(RuntimeError, match="Please await _connect"):
@@ -616,7 +673,7 @@ def test_aclose_session_cross_loop_cache_reuse_and_error_cleanup(monkeypatch):
             with monkeypatch.context() as patch:
                 patch.setattr(aiohttp.ClientSession, "close", boom)
                 with pytest.raises(RuntimeError, match="close failure"):
-                    await fs.aclose_session()
+                    await fs.aclose()
             assert fs._session is None
             assert fs._session_finalizer is None
             assert s2.closed
@@ -646,7 +703,7 @@ def test_cancelled_close_does_not_orphan_session(monkeypatch, borrowed):
         try:
             with monkeypatch.context() as patch:
                 patch.setattr(aiohttp.ClientSession, "close", pause)
-                task = asyncio.create_task(fs.aclose_session())
+                task = asyncio.create_task(fs.aclose())
                 await started.wait()
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -747,6 +804,48 @@ def test_close_session_fallback_branches_when_owner_is_none():
     stopped.close()
     GCSFileSystem.close_session(stopped, s_force, asynchronous=True)
     assert not s_force.closed
+
+
+@pytest.mark.parametrize("previously_closed", [False, True])
+def test_aclose_closes_both_grpc_channels_and_http_without_an_rpc(previously_closed):
+    import grpc
+
+    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+
+    fs = ExtendedGcsFileSystem(
+        asynchronous=True,
+        token="anon",
+        endpoint_url="http://127.0.0.1:1",
+        skip_instance_cache=True,
+    )
+
+    async def close_http_only():
+        session = await fs._set_session()
+        await session.close()
+
+    async def run():
+        try:
+            control = await fs._get_control_plane_client()
+            data = await fs._get_grpc_client()
+            session = fs.session if previously_closed else await fs._set_session()
+            channels = (
+                control.transport.grpc_channel,
+                data.grpc_client.transport.grpc_channel,
+            )
+            assert session.closed is previously_closed
+            for channel in channels:
+                assert channel.get_state(False) != grpc.ChannelConnectivity.SHUTDOWN
+        finally:
+            await fs.aclose()
+        assert session.closed
+        assert fs._session is None
+        for channel in channels:
+            assert channel.get_state(False) == grpc.ChannelConnectivity.SHUTDOWN
+
+    if previously_closed:
+        # The closed session still points at the previous event loop.
+        asyncio.run(close_http_only())
+    asyncio.run(run())
 
 
 def test_aclose_releases_downloaders_before_grpc_and_allows_reuse(monkeypatch):
@@ -1304,6 +1403,6 @@ def test_cached_session_closed_externally_can_reopen():
             assert not finalizer.alive
             assert new is not old and not new.closed
         finally:
-            await fs.aclose_session()
+            await fs.aclose()
 
     asyncio.run(run())

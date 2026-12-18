@@ -658,7 +658,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     @staticmethod
     def close_session(loop, session: aiohttp.ClientSession, asynchronous=False):
-        """Best-effort cleanup. Await aclose_session() before stopping the loop."""
+        """Best-effort cleanup. Await aclose() before stopping the loop."""
         if session is None or session.closed:
             return
         try:
@@ -675,7 +675,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         # On the owner thread a finalizer cannot block or rely on another
         # loop turn. Start closing the connector now, before stop() can
-        # strand an unstarted task. Explicit aclose_session() awaits the drain.
+        # strand an unstarted task. Explicit aclose() awaits the drain.
         if (
             sys.is_finalizing()
             or owner is None
@@ -741,26 +741,37 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         if not done.wait(0.1) and not owner.is_running() and not session.closed:
             GCSFileSystem._force_close_session(session)
 
+    def _http_client_loop(self):
+        task = self._ssl_context_task
+        if task is not None and not task.done():
+            return task.get_loop()
+        session = self._session
+        if session is None or session.closed:
+            return None
+        return getattr(session, "_loop", None)
+
     async def aclose(self):
-        """Release async clients on their owning loop after all requests finish."""
-        await self.aclose_session()
+        """Close this filesystem's clients on their owning event loop.
 
-    async def aclose_session(self):
-        """Close the HTTP session before stopping the owning event loop.
-
-        Await this on the loop that opened the session, after all requests
-        using this filesystem have finished. With the default connector,
-        the next HTTP request opens a new session. Borrowed connectors
-        remain open.
+        Await this after requests and open files have finished, before
+        stopping the loop. With the default connector, a later request
+        opens a new HTTP session. Borrowed connectors remain open.
         """
+        owner = self._http_client_loop()
+        if owner is not None and asyncio.get_running_loop() is not owner:
+            raise RuntimeError("aclose() must be awaited on the session's event loop")
         session = self._session
         if session is None:
+            # A cancelled opener may have left the shared certificate load
+            # behind. No other requests should be active during shutdown.
+            task = self._ssl_context_task
+            self._ssl_context_task = None
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            elif task is not None and not task.cancelled():
+                task.exception()
             return
-        owner = getattr(session, "_loop", None)
-        if owner is not None and asyncio.get_running_loop() is not owner:
-            raise RuntimeError(
-                "aclose_session() must be awaited on the session's event loop"
-            )
         if self._session is session:
             self._session = None
         finalizer = getattr(self, "_session_finalizer", None)

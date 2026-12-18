@@ -175,12 +175,17 @@ A number of methods of ``GCSFileSystem`` are ``async``, and for each of these,
 there is also a synchronous version with the same name and lack of a "_"
 prefix.
 
-If you wish to call ``gcsfs`` from async code, then you should pass
-``asynchronous=True, loop=loop`` to the constructor (the latter is optional,
-if you wish to use both async and sync methods). You must also explicitly
-await the client creation before making any GCS call.
+Pass ``asynchronous=True`` when using ``GCSFileSystem`` from async code.
+The filesystem opens clients as needed. When you own the filesystem, finish
+all requests and close open files, then await ``aclose()`` on the same event
+loop. This drains idle downloaders and closes the gRPC and HTTP clients
+before the loop stops.
 
 .. code-block:: python
+
+    import asyncio
+
+    from gcsfs import GCSFileSystem
 
     async def run_program():
         gcs = GCSFileSystem(asynchronous=True, skip_instance_cache=True)
@@ -189,27 +194,24 @@ await the client creation before making any GCS call.
         finally:
             await gcs.aclose()
 
-    asyncio.run(run_program())  # or call from your async code
+    asyncio.run(run_program())
 
-Finish requests and close open files before awaiting ``aclose()`` on the event
-loop that opened the clients. This drains pooled downloaders and closes gRPC
-and HTTP clients. Do this before stopping the loop so it can finish closing
-the connections. On the extended filesystem, concurrent calls to
-``aclose()`` share the same shutdown. Cancellation waits for cleanup before
-raising ``CancelledError``.
+The example uses ``skip_instance_cache=True`` to give the caller its own
+filesystem. If you share a cached instance, wait until all users have
+finished before closing it. With the default HTTP connector, a later
+request can reopen clients. A borrowed connector stays open and must be
+used on its original event loop. If you pass a custom connector and give
+the session ownership, closing the session also closes that connector.
+Use a new connector for subsequent requests.
 
-Each shutdown stage (idle downloaders, control channel, data channel and
-HTTP session) uses the filesystem's ``timeout`` in seconds, or 60 seconds
-by default. A timeout raises ``TimeoutError`` after attempting the remaining
-stages. If a transport ignores cancellation, the extended filesystem limits
-each caller's wait to four such intervals. A subsequent ``aclose()`` joins any
-shutdown still in progress. Keep the loop running until shutdown finishes.
-Garbage collection cannot drain transports after the loop stops.
-
-Use ``aclose_session()`` to close just the HTTP session. With the default
-connector, the next HTTP request opens a fresh session even if the filesystem
-comes from the instance cache. Borrowed connectors remain open and must be
-used on their original event loop.
+Each shutdown stage uses the filesystem's ``timeout`` in seconds, or 60 seconds
+by default. On the extended filesystem, concurrent calls to ``aclose()`` share
+one shutdown. If a client ignores cancellation, a caller can time out after
+four such intervals while cleanup continues. Keep the loop running and await
+``aclose()`` again before reuse. A retry can close a remaining gRPC client.
+Idle downloaders are removed from the pool on the first attempt, so any
+downloader close that timed out is not retried. Garbage collection cannot
+drain transports after the loop stops.
 
 Concurrent async operations are also used internally for bulk operations
 such as ``pipe/cat``, ``get/put``, ``cp/mv/rm``. The async calls are
