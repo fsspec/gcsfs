@@ -248,6 +248,8 @@ class TestHelmChartRendering:
         assert env["GLOO_SOCKET_IFNAME"] == "eth0"
         assert "NCCL_DEBUG" not in env
         assert "TORCH_NIGHTLY_INDEX" not in env
+        assert env["TPU_TORCHTITAN_REF"] == "main"
+        assert env["TPU_REQUIREMENT_OVERRIDES"] == "renderers>=0.1.12"
 
     @pytest.mark.parametrize("priority", ["tpu.priority=", "tpu.priority=null"])
     def test_tpu_empty_priority_omits_priority_class(self, priority):
@@ -763,7 +765,7 @@ class TestLauncherFailFast:
         src = tmp_path / "reqs.txt"
         src.write_text(
             "# comment\n-r other.txt\npytest>=8\ntorch_tpu==0.3.0\n"
-            "gcsfs\ntokamax==0.0.17\n\n"
+            "gcsfs\ntokamax==0.0.17\nRenderers == 0.1.11\nwandb\n\n"
         )
         constraints = tmp_path / "constraints.txt"
         dst = tmp_path / "filtered.txt"
@@ -783,13 +785,15 @@ class TestLauncherFailFast:
                 "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}",
                 # torch-tpu is not installed here, so it is neither pinned nor stripped.
                 "PIN_PACKAGES": "pytest torch-tpu",
+                # Override specs strip the same packages, matched by normalized name.
+                "REQUIREMENT_OVERRIDES": "renderers>=0.1.12 tokamax_extra",
             },
         )
         assert constraints.read_text() == (
             f"pytest=={importlib.metadata.version('pytest')}\n"
         )
         assert dst.read_text() == (
-            "# comment\n-r other.txt\ntorch_tpu==0.3.0\ntokamax==0.0.17\n\n"
+            "# comment\n-r other.txt\ntorch_tpu==0.3.0\ntokamax==0.0.17\nwandb\n\n"
         )
 
 

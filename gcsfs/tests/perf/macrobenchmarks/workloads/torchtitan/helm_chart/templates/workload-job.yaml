@@ -202,6 +202,8 @@ spec:
                 value: {{ .Values.tpu.torchtitanRepo | quote }}
               - name: TPU_TORCHTITAN_REF
                 value: {{ .Values.tpu.torchtitanRef | quote }}
+              - name: TPU_REQUIREMENT_OVERRIDES
+                value: {{ .Values.tpu.requirementOverrides | quote }}
               {{- end }}
               - name: TORCH_DISTRIBUTED_TIMEOUT_SECONDS
                 value: {{ .Values.workload.torchDistributedTimeoutSeconds | toString | quote }}
