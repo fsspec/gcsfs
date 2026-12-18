@@ -23,7 +23,6 @@ from datetime import datetime, timedelta
 from glob import has_magic
 from urllib.parse import parse_qs
 from urllib.parse import quote as quote_urllib
-from urllib.parse import urlsplit
 
 import aiohttp
 import fsspec
@@ -58,6 +57,7 @@ from .zb_hns_utils import (
     DEFAULT_CONCURRENCY,
     DEFAULT_TEARDOWN_TIMEOUT_SECONDS,
     MAX_PREFETCH_SIZE,
+    SUPPORTED_FIXED_KEY_METADATA,
     _on_loop_thread,
 )
 
@@ -125,13 +125,23 @@ def _validate_rm_concurrency(concurrency):
         )
 
 
-SUPPORTED_FIXED_KEY_METADATA = {
-    "content_encoding": "contentEncoding",
-    "cache_control": "cacheControl",
-    "content_disposition": "contentDisposition",
-    "content_language": "contentLanguage",
-    "custom_time": "customTime",
-}
+def _align_resumable_chunksize(chunksize):
+    """Align a positive ``chunksize`` to a multiple of ``GCS_MIN_BLOCK_SIZE``."""
+    # GCS requires non-final resumable upload chunks to be multiples of 256 KiB.
+    if chunksize < GCS_MIN_BLOCK_SIZE:
+        warnings.warn(
+            f"Rounding chunksize {chunksize} up to GCS minimum block size "
+            f"{GCS_MIN_BLOCK_SIZE}."
+        )
+        return GCS_MIN_BLOCK_SIZE
+    aligned = (chunksize // GCS_MIN_BLOCK_SIZE) * GCS_MIN_BLOCK_SIZE
+    if aligned != chunksize:
+        warnings.warn(
+            f"Rounding chunksize {chunksize} down to {aligned} "
+            f"(a multiple of {GCS_MIN_BLOCK_SIZE})."
+        )
+    return aligned
+
 
 # Define allowed parameters for the GCS list API
 _VALID_LIST_PARAMS = {
@@ -187,7 +197,8 @@ class UnclosableBytesIO(io.BytesIO):
 
 
 def _gcp_universe_domain():
-    return os.getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "googleapis.com")
+    # An empty value means unset, as in google-cloud-storage.
+    return os.getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN") or "googleapis.com"
 
 
 _MTLS_HOST = "storage.mtls.googleapis.com"
@@ -274,7 +285,8 @@ def _location(use_mtls_endpoint=False):
     _emulator_location = os.getenv("STORAGE_EMULATOR_HOST", "")
     if _emulator_location not in {"default", "", None}:
         if not any(
-            _emulator_location.startswith(scheme) for scheme in ("http://", "https://")
+            _emulator_location.lower().startswith(scheme)
+            for scheme in ("http://", "https://")
         ):
             _emulator_location = f"http://{_emulator_location}"
         return _emulator_location
@@ -340,18 +352,11 @@ def _get_cache_type_header_value(cache_type, cache_source=None):
 _HTTP_HEADER_KEY_LOWER = HTTP_HEADER_KEY.lower()
 
 
-def _build_user_agent(cache_type=None, cache_source=None, telemetry_tokens=()):
+def _build_user_agent(cache_type=None, cache_source=None):
     """Build the standard User-Agent header string for HTTP requests."""
-    tokens = [f"python-gcsfs/{version}"]
-
+    base = f"python-gcsfs/{version}"
     cache_val = _get_cache_type_header_value(cache_type, cache_source)
-    if cache_val:
-        tokens.append(cache_val)
-
-    if telemetry_tokens:
-        tokens.extend(telemetry_tokens)
-
-    return " ".join(tokens)
+    return f"{base} {cache_val}" if cache_val else base
 
 
 class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
@@ -366,7 +371,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     - ``token='google_default'``, your default gcloud credentials will be used,
       which are typically established by doing ``gcloud login`` in a terminal.
     - ``token='cache'``, credentials from previously successful gcsfs
-      authentication will be used (use this after "browser" auth succeeded)
+      authentication will be used (use this after "browser" auth succeeded);
+      raises ``ValueError`` if no cached token matches ``project`` and
+      ``access``.
     - ``token='anon'``, no authentication is performed, and you can only
       access data which is accessible to allUsers (in this case, the project and
       access level parameters are meaningless)
@@ -452,8 +459,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         e.g., access control.
     token: None, dict or string
         (see description of authentication methods, above)
-    consistency: 'none', 'size', 'md5'
-        Check method when writing files. Can be overridden in open().
+    consistency: 'none', 'size', 'md5', 'crc32c'
+        Check method when writing files and on ``get``/``get_file`` downloads.
+        Can be overridden per call (for example, in ``open()`` or ``get_file()``).
     cache_timeout: float, seconds
         Cache expiration time in seconds for object metadata cache.
         Set cache_timeout <= 0 for no caching, None for no cache expiration.
@@ -784,7 +792,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             if (
                 self._use_client_cert
                 and "connector" not in kwargs
-                and self._location.startswith("https://")
+                and self._location.lower().startswith("https://")
             ):
                 # Loading the cert yields to the event loop, so concurrent
                 # callers share one load and then the session it creates.
@@ -850,30 +858,27 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         return params
 
     def _get_headers(self, headers, cache_type=None, cache_source=None):
-        out = dict(headers) if headers else {}
-        need_ua = True
-        need_features = True
-        for k in out:
-            k_lower = k.lower()
-            if k_lower == "user-agent":
-                need_ua = False
-            elif k_lower == _HTTP_HEADER_KEY_LOWER:
-                need_features = False
-        if need_ua or need_features:
-            ua_tokens, encoded = (
-                telemetry_manager.default_usage_tracker.get_http_telemetry(
-                    include_tokens=need_ua,
-                    include_features=need_features,
-                )
+        # X-Goog-Storage-Gcsfs-Features is gcsfs-owned (strip/replace any incoming
+        # per-request value), while User-Agent remains caller-overridable.
+        out = {}
+        has_ua = False
+        if headers:
+            items = headers.items() if hasattr(headers, "items") else headers
+            for k, v in items:
+                k_lower = k.lower()
+                if k_lower == _HTTP_HEADER_KEY_LOWER:
+                    continue
+                if k_lower == "user-agent":
+                    has_ua = True
+                out[k] = v
+        if not has_ua:
+            out["User-Agent"] = _build_user_agent(
+                cache_type=cache_type,
+                cache_source=cache_source,
             )
-            if need_ua:
-                out["User-Agent"] = _build_user_agent(
-                    cache_type=cache_type,
-                    cache_source=cache_source,
-                    telemetry_tokens=ua_tokens,
-                )
-            if encoded:
-                out[HTTP_HEADER_KEY] = encoded
+        encoded = telemetry_manager.default_usage_tracker.encode_features()
+        if encoded:
+            out[HTTP_HEADER_KEY] = encoded
         self.credentials.apply(out)
         return out
 
@@ -1347,6 +1352,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 self.dircache.pop(path, None)
                 path = self._parent(path)
 
+    def invalidate_storage_layout_cache(self, bucket=None):
+        """Forget cached bucket layouts; a no-op here, since this class caches none.
+
+        ``ExtendedGcsFileSystem`` caches each bucket's layout (zonal,
+        hierarchical namespace, Rapid Cache Ultra) and overrides this method.
+        ``_mkdir`` and ``_rmdir`` call it after creating or deleting a bucket.
+        """
+
     async def _mkdir(
         self,
         path,
@@ -1437,6 +1450,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         )
         self.invalidate_cache(bucket)
         self.invalidate_cache("")
+        self.invalidate_storage_layout_cache(bucket)
 
     mkdir = asyn.sync_wrapper(_mkdir)
 
@@ -1455,6 +1469,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         await self._call("DELETE", "b/" + bucket, json_out=False)
         self.invalidate_cache(bucket)
         self.invalidate_cache("")
+        self.invalidate_storage_layout_cache(bucket)
 
     rmdir = asyn.sync_wrapper(_rmdir)
 
@@ -2138,6 +2153,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     rm = asyn.sync_wrapper(_rm)
 
+    @staticmethod
+    def _validate_upload_chunksize(chunksize):
+        """Check that ``chunksize`` is a positive integer and return it as ``int``."""
+        if (
+            isinstance(chunksize, bool)
+            or not isinstance(chunksize, numbers.Integral)
+            or chunksize < 1
+        ):
+            raise ValueError(f"chunksize must be a positive integer, got {chunksize!r}")
+        return int(chunksize)
+
     async def _pipe_file(
         self,
         path,
@@ -2152,11 +2178,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         kms_key_name=None,
         **kwargs,
     ):
-        # enforce blocksize should be a multiple of 2**18
+        chunksize = self._validate_upload_chunksize(chunksize)
         if content_type is None:
             content_type = "application/octet-stream"
         consistency = consistency or self.consistency
         bucket, key, generation = self.split_path(path)
+        if generation is not None:
+            raise ValueError("Cannot write to specific object generation")
         if_generation_match = _resolve_generation_match(mode, if_generation_match)
         # Accept any bytes-like object: len() of a typed buffer counts
         # elements, and a numpy array added to the request body broadcasts.
@@ -2178,6 +2206,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 if_generation_match=if_generation_match,
             )
         else:
+            if size > chunksize:
+                chunksize = _align_resumable_chunksize(chunksize)
             location = await initiate_upload(
                 self,
                 bucket,
@@ -2223,7 +2253,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         kms_key_name=None,
         **kwargs,
     ):
-        # enforce blocksize should be a multiple of 2**18
+        chunksize = self._validate_upload_chunksize(chunksize)
         if os.path.isdir(lpath):
             return
         if content_type is None:
@@ -2259,6 +2289,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 callback.absolute_update(size)
 
             else:
+                if size > chunksize:
+                    chunksize = _align_resumable_chunksize(chunksize)
                 location = await initiate_upload(
                     self,
                     bucket,
@@ -2748,11 +2780,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         ----------
         path : string
             Input path, like `gcs://mybucket/path/to/file`.
-            Path is of the form: '[gs|gcs://]bucket[/key][?querystring][#fragment]'
+            Everything after the bucket delimiter is an object key, not a URL.
 
-        GCS allows object generation (object version) to be specified in either
-        the URL fragment or the `generation` query parameter. When provided,
-        the fragment will take priority over the `generation` query parameter.
+        With version awareness enabled, ``#123`` or ``?generation=123`` selects
+        a generation. If the last ``#`` is followed by ASCII digits, everything
+        before it is the literal key. Otherwise, a generation query with an
+        ASCII-digit value is accepted. With version awareness disabled, the
+        entire key is literal.
 
         Returns
         -------
@@ -2765,22 +2799,16 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         key = keypart
         generation = None
         if version_aware:
-            parts = urlsplit(keypart)
-            try:
-                if parts.fragment:
-                    generation = parts.fragment
-                elif parts.query:
-                    parsed = parse_qs(parts.query)
-                    if "generation" in parsed:
-                        generation = parsed["generation"][0]
-                # Sanity check whether this could be a valid generation ID. If
-                # it is not, assume that # or ? characters are supposed to be
-                # part of the object name.
-                if generation is not None:
-                    int(generation)
-                    key = parts.path
-            except ValueError:
-                generation = None
+            fragment_key, separator, fragment = keypart.rpartition("#")
+            if separator and fragment.isascii() and fragment.isdigit():
+                key, generation = fragment_key, fragment
+            else:
+                # Keep supporting query selectors with an empty trailing fragment.
+                query_key, _, query = keypart.removesuffix("#").partition("?")
+                if "#" not in query:
+                    values = parse_qs(query).get("generation", [])
+                    if values and values[0].isascii() and values[0].isdigit():
+                        key, generation = query_key, values[0]
         return (
             bucket,
             key,
@@ -2801,8 +2829,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         token. The service account then needs the
         ``roles/iam.serviceAccountTokenCreator`` role on itself. Passing
         ``service_account_email`` and ``access_token`` explicitly selects this
-        path with any credentials, and passing ``credentials`` signs with those
-        instead.
+        path with any credentials, and passing ``credentials`` or ``client``
+        signs with those instead.
 
         Parameters
         ----------
@@ -2817,30 +2845,68 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         -------
         URL : str
             The signed URL
+
+        Raises
+        ------
+        ValueError
+            If the effective signing credentials (explicit ``credentials``,
+            explicit ``client``'s credentials, or otherwise the filesystem's
+            credentials) are ``None`` or ``AnonymousCredentials`` and
+            ``service_account_email`` and ``access_token`` are not both
+            provided.
         """
-        from google.auth.credentials import Signing
+        from google.auth.credentials import AnonymousCredentials, Signing
         from google.cloud import storage
 
+        signing_keys = (
+            "credentials",
+            "service_account_email",
+            "access_token",
+            "client",
+        )
+        for key in signing_keys:
+            if key in kwargs and kwargs[key] is None:
+                kwargs.pop(key)
+
         credentials = self.credentials.credentials
-        if (
-            credentials is not None
-            and not isinstance(credentials, Signing)
-            and "service_account_email" not in kwargs
-            and "access_token" not in kwargs
-            and "credentials" not in kwargs
+        client_credentials = (
+            credentials if credentials is not None else AnonymousCredentials()
+        )
+        has_explicit_sign_blob = bool(
+            kwargs.get("service_account_email") and kwargs.get("access_token")
+        )
+        explicit_client = kwargs.get("client")
+        signing_credentials = kwargs.get("credentials") or (
+            getattr(explicit_client, "_credentials", None)
+            if explicit_client is not None
+            else client_credentials
+        )
+        if not has_explicit_sign_blob and (
+            signing_credentials is None
+            or isinstance(signing_credentials, AnonymousCredentials)
         ):
+            raise ValueError(
+                "Cannot sign URL without signing credentials; "
+                "initialize GCSFileSystem with credentials, pass explicit "
+                "`credentials=` or `client=`, or pass both "
+                "`service_account_email` and `access_token`."
+            )
+
+        if not isinstance(
+            client_credentials, (AnonymousCredentials, Signing)
+        ) and not any(k in kwargs for k in signing_keys):
             # No private key (e.g. GCE or GKE Workload Identity credentials):
             # have google-cloud-storage sign through the IAM signBlob API with
             # the service account's access token instead.
             self.credentials.maybe_refresh()
-            email = getattr(credentials, "service_account_email", None)
+            email = getattr(client_credentials, "service_account_email", None)
             # Compute Engine credentials report "default" until a refresh has
             # looked up the real email on the metadata server.
-            if email and email != "default" and credentials.token:
+            if email and email != "default" and client_credentials.token:
                 kwargs["service_account_email"] = email
-                kwargs["access_token"] = credentials.token
+                kwargs["access_token"] = client_credentials.token
 
-        client = storage.Client(credentials=credentials, project=self.project)
+        client = storage.Client(credentials=client_credentials, project=self.project)
 
         bucket, key, generation = self.split_path(path)
         bucket = client.bucket(bucket)
@@ -3027,7 +3093,17 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
             telemetry_manager.default_usage_tracker.get_dimension(Dimension.FRAMEWORK)
             or ""
         )
+        _allow_zero_generation = kwargs.pop("_allow_zero_generation", False)
         self.generation = _coalesce_generation(generation, path_generation)
+        if (
+            self.generation is not None
+            and not (_allow_zero_generation and int(self.generation) == 0)
+            and (
+                mode in {"wb", "xb"}
+                or (mode == "ab" and not kwargs.get("_supports_append", False))
+            )
+        ):
+            raise ValueError("Cannot write to specific object generation")
         self.if_generation_match = _resolve_open_generation_match(
             mode, if_generation_match
         )
@@ -3207,7 +3283,13 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
         # explicit.
         if self.mode != "rb":
             raise RuntimeError("Pickling a writeable file is not supported")
-        cache_type = None if self.cache_source == "default" else self.cache_type
+        cache_name = getattr(self.cache, "name", None)
+        if cache_name and cache_name != self.cache_type:
+            # The cache was replaced after open, e.g. blockcache:: opens with
+            # cache_type="none" and then installs an MMapCache: replay that cache.
+            cache_type = cache_name
+        else:
+            cache_type = None if self.cache_source == "default" else self.cache_type
         return fsspec.spec.reopen, (
             self.fs,
             self.path,

@@ -9,18 +9,217 @@ export RAY_COLOR_PREFIX=0
 export NO_COLOR=1
 export RAY_DATA_VERBOSE_PROGRESS=0
 export TQDM_DISABLE=1
-export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-eth0}
-export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-eth0}
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-eth0}"
+export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-eth0}"
 export TOKENIZERS_PARALLELISM=false
-export PYTHONPATH=${PYTHONPATH:-}:/workload/configs
-export TMPDIR=${TMPDIR:-/dev/shm}
-export RAY_TMPDIR=${RAY_TMPDIR:-/dev/shm}
+WORKLOAD_CONFIG_DIR="${WORKLOAD_CONFIG_DIR:-/workload/configs}"
+export PYTHONPATH="${PYTHONPATH:-}:$WORKLOAD_CONFIG_DIR"
+export TMPDIR="${TMPDIR:-/dev/shm}"
+export RAY_TMPDIR="${RAY_TMPDIR:-/dev/shm}"
 : "${RAY_OBJECT_STORE_MEMORY_BYTES:?RAY_OBJECT_STORE_MEMORY_BYTES is required}"
 ray_session_dir="${RAY_TMPDIR%/}/ray"
 mkdir -p "$TMPDIR" "$RAY_TMPDIR" "$ray_session_dir"
 test -d "$TMPDIR"
 test -d "$RAY_TMPDIR"
 test -d "$ray_session_dir"
+
+if [[ "${ACCELERATOR:-cpu}" != "tpu" && "${SEED_TARGET_ACCELERATOR:-}" == "tpu" ]]; then
+  export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+fi
+if [[ "${ACCELERATOR:-cpu}" == "tpu" ]]; then
+  export TPU_WORKER_ID="${TPU_WORKER_ID:-${JOB_COMPLETION_INDEX:-0}}"
+fi
+
+run_python() {
+  if [[ "${ACCELERATOR:-cpu}" == "tpu" || "${SEED_TARGET_ACCELERATOR:-}" == "tpu" ]]; then
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 "$@"
+  else
+    python3 "$@"
+  fi
+}
+
+check_gpu_device() {
+  local accelerator="${ACCELERATOR:-cpu}"
+  local use_gpu="${USE_GPU:-false}"
+
+  case "$accelerator" in
+    cpu|gpu|tpu) ;;
+    *)
+      echo "ERROR: unsupported ACCELERATOR=${accelerator} (expected cpu, gpu, or tpu)" >&2
+      exit 1
+      ;;
+  esac
+
+  # ACCELERATOR / USE_GPU are declared, not detected: a GPU run whose driver or
+  # device plugin is missing must fail here rather than quietly install the CPU
+  # wheel and benchmark the CPU probe instead.
+  if [[ "$accelerator" == "gpu" || "$use_gpu" == "true" ]]; then
+    if ! nvidia-smi >/dev/null 2>&1 && [[ ! -e /dev/nvidia0 ]]; then
+      echo "ERROR: GPU mode enabled (ACCELERATOR=${accelerator}, USE_GPU=${use_gpu}) but no NVIDIA device is visible in this container" >&2
+      exit 1
+    fi
+  fi
+}
+
+install_workload_requirements() {
+  local config_dir="${WORKLOAD_CONFIG_DIR:-/workload/configs}"
+  local accelerator="${ACCELERATOR:-cpu}"
+  local use_gpu="${USE_GPU:-false}"
+  local seed_target="${SEED_TARGET_ACCELERATOR:-}"
+  local cache_root="${HOST_CACHE_PATH:-}"
+  local pip_args=()
+
+  check_gpu_device
+
+  # Wheels are immutable per (name, version, url), so a shared pip cache is safe
+  # and saves the second pod generation the whole download+build pass. The
+  # artifact under test is deliberately excluded below.
+  if [[ -n "$cache_root" ]]; then
+    export PIP_CACHE_DIR="$cache_root/pip"
+    mkdir -p "$PIP_CACHE_DIR"
+  else
+    pip_args=(--no-cache-dir)
+  fi
+
+  local need_gpu_device=false
+  if [[ "$accelerator" == "gpu" || "$use_gpu" == "true" ]]; then
+    need_gpu_device=true
+  fi
+
+  local keep_image_torch=false
+  if [[ "$need_gpu_device" == "true" || "$accelerator" == "tpu" || -n "$seed_target" ]]; then
+    keep_image_torch=true
+  fi
+
+  if [[ "$keep_image_torch" == "true" ]]; then
+    # Keep the container image's torch + CUDA/NCCL or TorchTPU stack intact so
+    # requirements.txt and REQUIREMENTS cannot downgrade or replace it with an
+    # incompatible wheel. Emit `pkg==version` via `--format=columns` so
+    # direct-URL / editable entries (`pkg @ file:///...`) never break PIP_CONSTRAINT.
+    local image_pins_file="${TMPDIR%/}/image-pins.txt"
+    if [[ "$accelerator" == "tpu" || "$seed_target" == "tpu" ]]; then
+      export PIP_CONFIG_FILE="${PIP_CONFIG_FILE:-/dev/null}"
+    fi
+    {
+      if [[ "$accelerator" == "tpu" || "$seed_target" == "tpu" ]]; then
+        TORCH_DEVICE_BACKEND_AUTOLOAD=0 pip3 list --format=columns
+      else
+        pip3 list --format=columns
+      fi
+    } | awk '$1 ~ /^(torch|torch[-_]tpu|libtpu|torchvision|torchaudio|triton|nvidia-[A-Za-z0-9_.-]+)$/ && $2 != "" { print $1 "==" $2 }' \
+      > "$image_pins_file"
+    export PIP_CONSTRAINT="$image_pins_file"
+  else
+    pip3 install "${pip_args[@]}" -r "$config_dir/requirements-cpu.txt"
+  fi
+
+  pip3 install "${pip_args[@]}" -r "$config_dir/requirements.txt"
+
+  if [[ -n "${REQUIREMENTS:-}" ]]; then
+    local git_req_re='(^|[[:space:]@])git\+'
+    if [[ "$REQUIREMENTS" =~ $git_req_re ]] && ! command -v git >/dev/null 2>&1; then
+      if ! command -v apt-get >/dev/null 2>&1 \
+        || ! apt-get update -qq \
+        || ! apt-get install -y --no-install-recommends git ca-certificates; then
+        echo "ERROR: REQUIREMENTS contains a git VCS requirement, but git is missing and could not be installed via apt-get" >&2
+        exit 1
+      fi
+      rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+      if ! command -v git >/dev/null 2>&1; then
+        echo "ERROR: REQUIREMENTS contains a git VCS requirement, but git is still missing after apt-get install" >&2
+        exit 1
+      fi
+    fi
+    # Word splitting is intentional: this is the established operator override.
+    # --no-cache-dir regardless of the shared pip cache: the build under test is
+    # the one thing that must never be served from a previous pod's download, so a
+    # re-pushed artifact at an unchanged URL can never go stale here.
+    # shellcheck disable=SC2086
+    pip3 install --no-cache-dir $REQUIREMENTS
+    # Reinstall only the requested packages so their dependency graph is not
+    # unnecessarily reinstalled after the normal resolution pass above.
+    # shellcheck disable=SC2086
+    pip3 install --no-cache-dir --no-deps --force-reinstall $REQUIREMENTS
+  fi
+}
+
+# Prints TORCH_TPU_TOPOLOGY and TORCH_TPU_SLICEBUILDER_ADDRESSES from
+# `python3 -m torch.tpu.distributed` output, one per line (empty if missing).
+parse_tpu_slice_env() {
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 RAW_TPU_ENV="$1" python3 - <<'PY'
+import os, re, shlex
+
+vals = {}
+for line in os.environ["RAW_TPU_ENV"].splitlines():
+    match = re.match(r"^(?:export\s+)?([A-Z0-9_]+)=(.*)$", line.strip())
+    if not match:
+        continue
+    key, raw_val = match.group(1), match.group(2).strip()
+    try:
+        parts = shlex.split(raw_val)
+        parsed_val = parts[0] if len(parts) == 1 else raw_val
+    except ValueError:
+        parsed_val = raw_val.strip("\"'")
+    vals[key] = parsed_val
+
+print(vals.get("TORCH_TPU_TOPOLOGY", ""))
+print(vals.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", ""))
+PY
+}
+
+collect_tpu_slice_env() {
+  echo "Collecting TorchTPU slice configuration..."
+  local max_attempts="${TPU_SLICE_ENV_ATTEMPTS:-60}"
+  local interval="${TPU_SLICE_ENV_RETRY_INTERVAL:-2}"
+  local raw_tpu_env="" slice_topo="" slice_addrs="" err_file
+  local -a fields
+  local attempt
+  err_file=$(mktemp)
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD \
+      TORCH_TPU_TOPOLOGY="${TPU_TOPOLOGY_HINT:-}" \
+      TORCH_TPU_DEVICES_PER_HOST="${RANKS_PER_NODE}" \
+      NODE_RANK="${JOB_COMPLETION_INDEX:-0}" \
+      python3 -m torch.tpu.distributed 2>"$err_file") || {
+      if (( attempt < max_attempts )); then
+        sleep "$interval"
+      fi
+      continue
+    }
+    # mapfile keeps empty lines, so a missing value cannot shift the others.
+    mapfile -t fields < <(parse_tpu_slice_env "$raw_tpu_env")
+    slice_topo="${fields[0]:-}"
+    slice_addrs="${fields[1]:-}"
+    if [[ -n "$slice_topo" && -n "$slice_addrs" ]]; then
+      break
+    fi
+    if (( attempt < max_attempts )); then
+      sleep "$interval"
+    fi
+  done
+  if [[ -z "$slice_topo" || -z "$slice_addrs" ]]; then
+    echo "ERROR: failed to derive the TorchTPU slice environment:" >&2
+    printf '%s\n' "${raw_tpu_env:-}" >&2
+    cat "$err_file" >&2 || true
+    rm -f "$err_file"
+    return 1
+  fi
+  rm -f "$err_file"
+  export TORCH_TPU_TOPOLOGY="$slice_topo"
+  export TORCH_TPU_SLICEBUILDER_ADDRESSES="$slice_addrs"
+  export TORCH_TPU_DEVICES_PER_HOST="${RANKS_PER_NODE}"
+  echo "  slice_topology=${TORCH_TPU_TOPOLOGY} devices_per_host=${TORCH_TPU_DEVICES_PER_HOST}"
+}
+
+tpu_ray_start_args() {
+  local ranks_per_node="${1:-${RANKS_PER_NODE:-8}}"
+  printf '{"train_slot": %s, "TPU": %s}\n' "$ranks_per_node" "$ranks_per_node"
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+# Fail fast on missing GPU or invalid ACCELERATOR before apt-get / gcloud SDK download.
+check_gpu_device
 
 # --- node-local bootstrap cache ---------------------------------------------
 # HOST_CACHE_PATH is a hostPath volume (chart value workload.hostCachePath) that
@@ -187,43 +386,9 @@ if ! command -v gcloud >/dev/null 2>&1; then
   export PATH="$gcloud_parent/google-cloud-sdk/bin:$PATH"
 fi
 
-# Wheels are immutable per (name, version, url), so a shared pip cache is safe
-# and saves the second pod generation the whole download+build pass. The
-# artifact under test is deliberately excluded below.
-if [[ -n "$CACHE_ROOT" ]]; then
-  export PIP_CACHE_DIR="$CACHE_ROOT/pip"
-  mkdir -p "$PIP_CACHE_DIR"
-  PIP_ARGS=()
-else
-  PIP_ARGS=(--no-cache-dir)
-fi
+install_workload_requirements
 
-# USE_GPU is the chart's workload.gpu. It is declared, not detected: a GPU run
-# whose driver or device plugin is missing must fail here rather than quietly
-# install the CPU wheel and benchmark the CPU probe instead.
-if [[ "${USE_GPU:-false}" == "true" ]]; then
-  if ! command -v nvidia-smi >/dev/null 2>&1 && [[ ! -e /dev/nvidia0 ]]; then
-    echo "USE_GPU=true but no NVIDIA device is visible in this container" >&2
-    exit 1
-  fi
-else
-  pip3 install "${PIP_ARGS[@]}" -r /workload/configs/requirements-cpu.txt
-fi
-pip3 install "${PIP_ARGS[@]}" -r /workload/configs/requirements.txt
-if [[ -n "${REQUIREMENTS:-}" ]]; then
-  # Word splitting is intentional: this is the established operator override.
-  # --no-cache-dir regardless of the shared pip cache: the build under test is
-  # the one thing that must never be served from a previous pod's download, so a
-  # re-pushed artifact at an unchanged URL can never go stale here.
-  # shellcheck disable=SC2086
-  pip3 install --no-cache-dir $REQUIREMENTS
-  # Reinstall only the requested packages so their dependency graph is not
-  # unnecessarily reinstalled after the normal resolution pass above.
-  # shellcheck disable=SC2086
-  pip3 install --no-cache-dir --no-deps --force-reinstall $REQUIREMENTS
-fi
-
-python3 - <<'PY'
+run_python - <<'PY'
 import importlib.metadata
 from pathlib import Path
 
@@ -245,7 +410,7 @@ model_name=$(basename "${MODEL_ID%/}")
 # reuses what the seed release already pulled. This download is deliberately
 # outside the measurement boundary (gcloud, not gcsfs) so caching it moves no
 # metric -- it only removes idle time from the run.
-model_root="${CACHE_ROOT:-/workload}/models"
+model_root="${CACHE_ROOT:-${MODEL_STAGING_ROOT:-/workload}}/models"
 LOCAL_MODEL_PATH="$model_root/$model_name"
 mkdir -p "$model_root"
 fetch_model_from_gcs() {
@@ -267,7 +432,7 @@ else
 fi
 export LOCAL_MODEL_PATH
 
-python3 - <<'PY'
+run_python - <<'PY'
 import inspect
 
 import ray
@@ -330,8 +495,13 @@ assert "_iter_stats" in inspect.getsource(StreamSplitDataIterator.__init__)
 print(f"Ray benchmark API ready: version={ray.__version__}")
 PY
 
-RAY_PORT=${RAY_PORT:-6379}
-RAY_RESOURCES="{\"train_slot\": ${RANKS_PER_NODE}}"
+RAY_PORT="${RAY_PORT:-6379}"
+if [[ "${ACCELERATOR:-cpu}" == "tpu" ]]; then
+  collect_tpu_slice_env
+  RAY_RESOURCES="$(tpu_ray_start_args "$RANKS_PER_NODE")"
+else
+  RAY_RESOURCES="{\"train_slot\": ${RANKS_PER_NODE}}"
+fi
 
 cleanup() {
   ray stop --force >/dev/null 2>&1 || true
@@ -343,7 +513,7 @@ wait_for_nodes() {
   local expected_nodes=$1
   local attempts=120
   while (( attempts > 0 )); do
-    if EXPECTED_NODES="$expected_nodes" python3 - <<'PY'
+    if EXPECTED_NODES="$expected_nodes" run_python - <<'PY'
 import os
 
 import ray
@@ -392,7 +562,7 @@ if [[ "$JOB_COMPLETION_INDEX" == "0" ]]; then
     --object-store-memory="$RAY_OBJECT_STORE_MEMORY_BYTES" \
     --resources="$RAY_RESOURCES"
   wait_for_nodes "$NNODES"
-  if python3 -c '
+  if run_python -c '
 import importlib
 import os
 

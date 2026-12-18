@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # cleanup-cluster: tear down the ephemeral GKE cluster (best-effort).
+if [[ -n "${_CLUSTER:-}" ]]; then
+  echo "Shared-cluster mode (_CLUSTER is set); skipping cleanup-cluster."
+  exit 0
+fi
 if [[ "${_SKIP_CLEANUP}" == "true" ]]; then
   echo "Skipping cleanup-cluster as requested."
   exit 0
 fi
 source "$(dirname "$0")/lib.sh"
 source "${BUILD_VARS_FILE}"
+if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+  echo "Shared-cluster mode (SHARED_CLUSTER=true); skipping cleanup-cluster."
+  exit 0
+fi
 echo "--- Deleting GKE cluster: ${CLUSTER_NAME} ---"
 # create-cluster may have tried several zones, and a failed attempt's delete is
 # best-effort, so look the cluster up by name and delete it wherever it exists.

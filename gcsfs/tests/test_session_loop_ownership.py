@@ -753,7 +753,11 @@ def test_aclose_releases_downloaders_before_grpc_and_allows_reuse(monkeypatch):
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
     fs = ExtendedGcsFileSystem(
-        asynchronous=True, token="anon", skip_instance_cache=True, mrd_pool_cache_size=2
+        asynchronous=True,
+        token="anon",
+        endpoint_url="http://127.0.0.1:1",
+        skip_instance_cache=True,
+        mrd_pool_cache_size=2,
     )
     cache = fs._mrd_pool_cache
     events = []
@@ -811,7 +815,10 @@ def test_aclose_rejects_foreign_grpc_loop_before_closing_anything(
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
     fs = ExtendedGcsFileSystem(
-        asynchronous=True, token="anon", skip_instance_cache=True
+        asynchronous=True,
+        token="anon",
+        endpoint_url="http://127.0.0.1:1",
+        skip_instance_cache=True,
     )
     client = mock.Mock()
     close = mock.AsyncMock()
@@ -843,7 +850,10 @@ def test_aclose_attempts_other_resources_on_failure_and_can_retry(monkeypatch):
 
     async def run():
         fs = ExtendedGcsFileSystem(
-            asynchronous=True, token="anon", skip_instance_cache=True
+            asynchronous=True,
+            token="anon",
+            endpoint_url="http://127.0.0.1:1",
+            skip_instance_cache=True,
         )
         session = await fs._set_session()
         client = mock.Mock()

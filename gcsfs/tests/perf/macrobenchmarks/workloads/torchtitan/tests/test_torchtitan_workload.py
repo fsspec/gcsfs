@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("torchtitan")
+pytest.importorskip("torchtitan.training_engine")
 pytest.importorskip("grain")
 
 import torch  # noqa: E402
@@ -136,6 +137,21 @@ class TestResolveParallelism:
                 world_size=8, training_strategy="model_parallel_sharded", cp_size=0
             )
 
+    def test_6d_ep_preserves_base_pipeline_schedule(self):
+        base = tt.ParallelismConfig(pipeline_parallel_schedule="Interleaved1F1B")
+        p = tt.resolve_parallelism(
+            world_size=128,
+            training_strategy="model_parallel_sharded",
+            tp_size=1,
+            dp_size=32,
+            pp_size=4,
+            ep_size=32,
+            base=base,
+        )
+        assert p.expert_parallel_degree == 32
+        assert p.pipeline_parallel_degree == 4
+        assert p.pipeline_parallel_schedule == "Interleaved1F1B"
+
 
 class TestRecipe:
     def test_builds_instrumented_trainer_config(self, recipe_env):
@@ -146,12 +162,15 @@ class TestRecipe:
         assert cfg.parallelism.tensor_parallel_degree == 4
         assert cfg.parallelism.data_parallel_shard_degree == 4
         assert cfg.training.steps == 50
-        assert cfg.training.max_context_length == 2048
+        assert cfg.model.max_context_length == 2048
         assert cfg.training.num_tokens_per_microbatch_per_dp_rank == 2048
         assert cfg.training.num_tokens_per_train_step == 2048 * 4
         assert cfg.metrics.log_freq == 1
+        assert cfg.metrics.loggers == []
         assert cfg.validator is None
-        assert cfg.profiler.enable_profiling is False
+        assert cfg.profiler.trace is None
+        assert cfg.profiler.memory_snapshot is None
+        assert cfg.profiler.kernel_spans is None
         assert cfg.hf_assets_path == BASE_ENV["LOCAL_TOKENIZER_PATH"]
 
     def test_dataloader_reads_parquet_over_gcs_with_packing(self, recipe_env):
@@ -271,6 +290,167 @@ class TestContextParallelRecipe:
         assert not isinstance(inner, CPInnerAttention.Config)
 
 
+class TestMoeRecipes:
+    def test_qwen3_5_debugmodel_multimodal_recipe(self, recipe_env):
+        from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
+        from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS
+        from torchtitan.components.data.multimodal.vision_processor import (
+            VisionProcessor,
+        )
+        from torchtitan.components.tokenizer import MultiModalTokenizer
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel_moe_mm",
+            "TENSOR_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "4",
+            "EXPERT_PARALLEL_SIZE": "4",
+            "MAX_STEPS": "12",
+            "PRECISION_DTYPE": "bfloat16",
+            "OPTIM_MOMENT_DTYPE": "bfloat16",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.qwen3_5_397b_gcsfs()
+        assert isinstance(cfg, tt.GcsfsBenchmarkTrainer.Config)
+        assert cfg.parallelism.expert_parallel_degree == 4
+        assert cfg.training.disable_accelerator_graphs is True
+        assert cfg.precision.dtype == "bfloat16"
+        assert cfg.precision.reduce_dtype == "bfloat16"
+        optimizers = cfg.optim.optimizer.optimizers
+        assert optimizers
+        assert all(opt.moment_dtype == "bfloat16" for opt in optimizers)
+        assert cfg.optim.lr_scheduler.warmup_steps == 12
+        assert isinstance(cfg.tokenizer, MultiModalTokenizer.Config)
+        assert isinstance(cfg.vision_processor, VisionProcessor.Config)
+        assert cfg.dataloader.dataset.processor == MM_DATASETS["cc12m"].processor
+        assert isinstance(cfg.dataloader.collator, MultiModalCollator.Config)
+        source = cfg.dataloader.dataset.source
+        assert source.path == "webdataset"
+        assert source.load_dataset_kwargs == {
+            "data_files": "gs://bucket/dataset16/*.tar"
+        }
+
+    def test_qwen3_5_multimodal_rejects_per_device_batch_above_one(self, recipe_env):
+        recipe_env.setenv("TORCHTITAN_FLAVOR", "debugmodel_moe_mm")
+        recipe_env.setenv("PER_DEVICE_TRAIN_BATCH_SIZE", "2")
+        with pytest.raises(ValueError, match="PER_DEVICE_TRAIN_BATCH_SIZE must be 1"):
+            tt.qwen3_5_397b_gcsfs()
+
+    def test_qwen3_5_rejects_tp_above_kv_heads(self, recipe_env):
+        # Both Qwen3.5 flavors have 2 KV heads.
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel_moe_mm",
+            "TENSOR_PARALLEL_SIZE": "4",
+            "DATA_PARALLEL_SIZE": "2",
+            "EXPERT_PARALLEL_SIZE": "4",
+        }.items():
+            recipe_env.setenv(key, value)
+        with pytest.raises(
+            ValueError, match=r"must divide the model's n_kv_heads \(2\)"
+        ):
+            tt.qwen3_5_397b_gcsfs()
+
+    def test_qwen3_5_defaults_pass_moe_validation(self, recipe_env):
+        recipe_env.setenv("TORCHTITAN_FLAVOR", "debugmodel_moe_mm")
+        for key in (
+            "TENSOR_PARALLEL_SIZE",
+            "DATA_PARALLEL_SIZE",
+            "EXPERT_PARALLEL_SIZE",
+            "TRAINING_STRATEGY",
+        ):
+            recipe_env.delenv(key, raising=False)
+        cfg = tt.qwen3_5_397b_gcsfs()
+        assert cfg.parallelism.tensor_parallel_degree == 1
+
+    def test_qwen3_5_cp2_transforms_gdn_layers(self, recipe_env):
+        from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel_moe_mm",
+            "TENSOR_PARALLEL_SIZE": "1",
+            "CONTEXT_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "4",
+            "EXPERT_PARALLEL_SIZE": "2",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.qwen3_5_397b_gcsfs()
+        assert cfg.parallelism.context_parallel_degree == 2
+        gdn_owners = [
+            layer.attention.inner_attention._owner
+            for layer in cfg.model.layers
+            if hasattr(layer, "attention")
+            and hasattr(layer.attention, "inner_attention")
+        ]
+        assert ContextParallelInnerGDN in gdn_owners
+
+    def test_deepseek_v3_debugmodel_recipe_and_cp(self, recipe_env):
+        from torchtitan.models.common.attention.cp_mla import (
+            AllGatherKVMLAFlexAttention,
+        )
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel",
+            "TENSOR_PARALLEL_SIZE": "1",
+            "CONTEXT_PARALLEL_SIZE": "2",
+            "PIPELINE_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "2",
+            "EXPERT_PARALLEL_SIZE": "2",
+            "PRECISION_DTYPE": "float32",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.deepseek_v3_671b_gcsfs()
+        assert isinstance(cfg, tt.GcsfsBenchmarkTrainer.Config)
+        assert cfg.parallelism.expert_parallel_degree == 2
+        assert cfg.parallelism.pipeline_parallel_schedule == "Interleaved1F1B"
+        assert cfg.training.disable_accelerator_graphs is True
+        assert cfg.precision.dtype == "float32"
+        assert cfg.precision.reduce_dtype == "float32"
+        source = cfg.dataloader.dataset.dataset.source
+        assert source.path == "parquet"
+        assert any(
+            layer.attention.inner_attention._owner is AllGatherKVMLAFlexAttention
+            for layer in cfg.model.layers
+        )
+
+    def test_deepseek_v3_cp2_varlen_uses_ulysses(self, recipe_env):
+        from torchtitan.models.common.attention.cp_mla import UlyssesMLAAttention
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel",
+            "TENSOR_PARALLEL_SIZE": "1",
+            "CONTEXT_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "4",
+            "EXPERT_PARALLEL_SIZE": "2",
+            "ATTN_BACKEND": "varlen",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.deepseek_v3_671b_gcsfs()
+        assert any(
+            layer.attention.inner_attention._owner is UlyssesMLAAttention
+            for layer in cfg.model.layers
+        )
+
+    def test_deepseek_v3_cp_map_routes_flex_family(self):
+        # Checks the map directly: building a flex_flash config needs SM90+.
+        from torchtitan.models.common.attention import MLAAttention
+        from torchtitan.models.common.attention.cp_mla import (
+            AllGatherKVMLAFlexAttention,
+        )
+
+        for attn_backend in ("flex", "flex_flash"):
+            assert tt._deepseek_v3_cp_map(attn_backend) == {
+                MLAAttention: AllGatherKVMLAFlexAttention
+            }
+
+
 class TestUpstreamHookShape:
     """Fail loudly when TorchTitan main renames the internals this workload wraps."""
 
@@ -291,7 +471,7 @@ class TestUpstreamHookShape:
             assert hasattr(ckpt_dcp.CheckpointManager, name), name
 
     def test_metrics_log_signature(self):
-        params = list(inspect.signature(MetricsProcessor.log).parameters)
+        params = list(inspect.signature(MetricsProcessor.log_async).parameters)
         assert params[:5] == [
             "self",
             "step",
@@ -299,6 +479,8 @@ class TestUpstreamHookShape:
             "global_max_loss",
             "grad_norm",
         ]
+        assert "num_flops" in params
+        assert "trace_scalars" in params
 
     def test_purge_thread_log_message(self):
         assert tt._DELETED_MSG in inspect.getsource(ckpt_base.purge_thread)
@@ -314,7 +496,7 @@ class TestUpstreamHookShape:
 def _engine(folder, *, initial_load_path=None):
     ckpt = object.__new__(ckpt_dcp.CheckpointManager)
     ckpt.folder = str(folder)
-    ckpt._storage = ckpt_dcp._FilesystemCheckpointStorage()
+    ckpt._storage = ckpt_base.FilesystemCheckpointStorage()
     ckpt.exclude_from_loading = []
     engine = object.__new__(tt.GcsfsTrainingEngine)
     engine.checkpointer = ckpt

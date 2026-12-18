@@ -1,8 +1,11 @@
 import asyncio
+import base64
 import contextlib
 import heapq
 import logging
+import mimetypes
 import os
+import time
 import uuid
 import weakref
 from collections.abc import Iterable
@@ -11,6 +14,7 @@ from dataclasses import dataclass
 from enum import Enum
 from glob import has_magic
 from typing import ClassVar
+from urllib.parse import urlsplit
 
 import aiohttp
 import fsspec
@@ -32,18 +36,24 @@ from google.cloud.storage.asyncio.async_multi_range_downloader import (
 from gcsfs import __version__ as version
 from gcsfs import parallel_upload, zb_hns_utils
 from gcsfs._dircache import HnsDirCacheUpdater
+from gcsfs.checkers import get_consistency_checker
 from gcsfs.concurrency import split_range
 from gcsfs.core import (
     GCSFile,
     GCSFileSystem,
     _coalesce_generation,
+    _gcp_universe_domain,
     _get_prefetcher_and_cache_config,
     _location,
     _resolve_generation_match,
     _validate_rm_concurrency,
 )
 from gcsfs.poller import poll_lro, unwrap_operation_result
-from gcsfs.retry import DEFAULT_RETRY_CONFIG, get_storage_control_retry_config
+from gcsfs.retry import (
+    DEFAULT_RETRY_CONFIG,
+    ChecksumError,
+    get_storage_control_retry_config,
+)
 from gcsfs.telemetry.grpc import ControlPlaneTelemetryInterceptor
 from gcsfs.telemetry.wrapper import (
     _gcs_sync_wrapper,
@@ -58,6 +68,7 @@ logger = logging.getLogger("gcsfs")
 
 USER_AGENT = "python-gcsfs"
 STORAGE_CONTROL_RPC_TIMEOUT = 30.0
+_LAYOUT_FALLBACK_TTL = 300.0
 # Detect a storage control connection that dies silently in the middle of a
 # call (no FIN/RST), so the call reconnects instead of failing every later call
 # until the kernel gives up on the socket. GCS frontends answer 10 s pings with
@@ -137,6 +148,92 @@ BucketLayout.UNKNOWN = BucketLayout(
 )
 
 
+def _layout_from_response(response):
+    """The ``BucketLayout`` described by a ``get_storage_layout`` response."""
+    if response.location_type == "zone":
+        storage_class = StorageClass.RAPID
+    else:
+        storage_class = StorageClass.STANDARD
+
+    if response.location_type == "zone" or (
+        response.hierarchical_namespace and response.hierarchical_namespace.enabled
+    ):
+        namespace_layout = NamespaceLayout.HIERARCHICAL
+    else:
+        namespace_layout = NamespaceLayout.NON_HIERARCHICAL
+
+    rapid_cache_info = getattr(response, "rapid_cache_info", None)
+    cache_type = getattr(rapid_cache_info, "cache_type", "") if rapid_cache_info else ""
+    if cache_type == "rapid-cache-ultra":
+        caching_tier = CachingTier.RAPID_CACHE_ULTRA
+    elif cache_type == "rapid-cache":
+        caching_tier = CachingTier.RAPID_CACHE
+    else:
+        caching_tier = CachingTier.NONE
+
+    return BucketLayout(
+        storage_class=storage_class,
+        caching_tier=caching_tier,
+        namespace_layout=namespace_layout,
+    )
+
+
+def _is_default_storage_endpoint(location):
+    """Whether ``location`` is the default GCS endpoint, ``https://storage.{universe}``
+    (an explicit port 443 or a trailing slash included)."""
+    url = urlsplit(location)
+    return (
+        url.scheme == "https"
+        and url.hostname == f"storage.{_gcp_universe_domain()}"
+        and url.port in (None, 443)
+        and url.path in ("", "/")
+    )
+
+
+class _LayoutLookupOutcome(Enum):
+    MISSING = "missing"
+    FALLBACK = "fallback"
+    RAISE = "raise"
+
+
+_FALLBACK_LAYOUT_ERRORS = (
+    api_exceptions.PermissionDenied,
+    api_exceptions.InvalidArgument,
+    api_exceptions.FailedPrecondition,
+    api_exceptions.MethodNotImplemented,
+)
+
+
+def _classify_layout_error(
+    error: BaseException,
+    *,
+    serves_control_api: bool,
+    anonymous: bool,
+    unverified_client_cert: bool = False,
+) -> _LayoutLookupOutcome:
+    """Classify a ``get_storage_layout`` failure.
+
+    Decides what is safe to remember as a flat-bucket fallback rather than what
+    to retry: retrying is governed separately by ``is_transient_exception``.
+
+    ``Unauthenticated`` falls back for an anonymous caller (a missing
+    permission), and for a caller with a client certificate before any lookup
+    has succeeded: the gRPC clients present no certificate, so GCS rejects a
+    certificate-bound token there even though mTLS HTTP accepts it.
+    """
+    if isinstance(error, api_exceptions.NotFound):
+        return _LayoutLookupOutcome.MISSING
+    if isinstance(error, _FALLBACK_LAYOUT_ERRORS):
+        return _LayoutLookupOutcome.FALLBACK
+    if (anonymous or unverified_client_cert) and isinstance(
+        error, api_exceptions.Unauthenticated
+    ):
+        return _LayoutLookupOutcome.FALLBACK
+    if serves_control_api:
+        return _LayoutLookupOutcome.RAISE
+    return _LayoutLookupOutcome.FALLBACK
+
+
 class RapidCacheUltraDisabledError(OSError):
     """Rapid Cache Ultra was disabled on a bucket cached as using it.
 
@@ -206,6 +303,16 @@ async def _get_mrd_size(mrd_or_pool):
     return getattr(mrd_or_pool, "persisted_size", None)
 
 
+def _extract_mrd_crc32c(mrd):
+    """Return base64 CRC32C from ``mrd.object_metadata.checksums.crc32c``, or None."""
+    metadata = getattr(mrd, "object_metadata", None)
+    if metadata is None or "crc32c" not in metadata.checksums:
+        return None
+    return base64.b64encode(metadata.checksums.crc32c.to_bytes(4, "big")).decode(
+        "ascii"
+    )
+
+
 async def _close_pool(pool):
     """Close ``pool`` to completion even if the calling task is cancelled."""
     return await _wait_for_close(asyncio.ensure_future(pool.close()))
@@ -235,6 +342,39 @@ async def _wait_for_close(task, timeout=None):
             raise cancelled
         raise cancelled from task.exception()
     return task.result()
+
+
+# TODO: Remove this workaround once google-cloud-storage uses TLS for
+# non-http:// AnonymousCredentials endpoints.
+class _SecureAnonymousAsyncGrpcClient(AsyncGrpcClient):
+    """Anonymous AsyncGrpcClient routed through the SDK's secure channel path.
+
+    ``AsyncGrpcClient`` opens ``grpc.aio.insecure_channel`` whenever
+    ``AnonymousCredentials`` are provided. For non-``http://`` endpoints we
+    override ``_create_anonymous_client`` to delegate to the SDK's standard
+    secure client factory.
+    """
+
+    def __init__(self, *args, client_info=None, **kwargs):
+        self._gcsfs_client_info = client_info
+        super().__init__(*args, client_info=client_info, **kwargs)
+
+    def _create_anonymous_client(self, client_options, credentials):
+        return self._create_async_grpc_client(
+            credentials=credentials,
+            client_info=self._gcsfs_client_info
+            or ClientInfo(user_agent=f"{USER_AGENT}/{version}"),
+            client_options=client_options,
+            # Required for security: on GCE VMs, DirectPath uses ALTS and
+            # authenticates calls as the VM service account even with
+            # AnonymousCredentials.
+            attempt_direct_path=False,
+        )
+
+
+def _extract_grpc_endpoint(location):
+    """Extract ``host[:port]`` from a location string without scheme or path."""
+    return location.split("://", 1)[-1].split("/")[0] if location else ""
 
 
 def _parse_bool_flag(value, name):
@@ -320,17 +460,16 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             default, writes to RCU buckets use the HTTP upload path and create
             ``STANDARD`` objects, as on a bucket without the cache. Reads use
             gRPC either way. A ``RAPID`` object stays in one zone until GCS
-            copies it to regional storage; these writes ignore
-            ``content_type``, ``metadata`` and ``fixed_key_metadata``, and
-            reject ``kms_key_name`` with ``NotImplementedError``. Can also be set with
+            copies it to regional storage; these writes reject
+            ``kms_key_name`` with ``NotImplementedError``. Can also be set with
             ``FSSPEC_GCS_RCU_RAPID_WRITE=true`` or
             ``fsspec.config.conf.setdefault("gcs", {})["rcu_rapid_write"] = True``.
             Has no effect on Zonal buckets, which always use the appendable
             writer.
         parallel_upload : bool, default False
-            Upload large ``pipe_file`` writes with parallel uploads. ``False``
-            keeps every write on its current upload path. Can also be set with
-            ``FSSPEC_GCS_PARALLEL_UPLOAD=true`` or
+            Upload large ``pipe_file`` and ``put_file`` writes with parallel
+            uploads. ``False`` keeps every write on its current upload path. Can
+            also be set with ``FSSPEC_GCS_PARALLEL_UPLOAD=true`` or
             ``fsspec.config.conf.setdefault("gcs", {})["parallel_upload"] = True``.
         parallel_upload_threshold : int, default 128 MiB
             Smallest write, in bytes, that uses a parallel upload.
@@ -378,13 +517,16 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         # We unwrap the nested credentials here because self.credentials is a GCSFS wrapper,
         # but the clients expect the underlying google.auth credentials object.
         self.credential = self.credentials.credentials
-        # When token="anon", self.credentials.credentials is None. This is
-        # often used for testing with emulators. However, the gRPC and storage
-        # control clients require a credentials object for initialization.
-        # We explicitly use AnonymousCredentials() to allow unauthenticated access.
-        if self.credentials.token == "anon":
+        # GoogleCredentials holds None whenever it resolved to anonymous access:
+        # token="anon", or token=None when no other method works. The HTTP path
+        # then sends no credentials (GoogleCredentials.maybe_refresh), so give the
+        # gRPC and storage control clients AnonymousCredentials(); with None they
+        # would look for default credentials themselves and fail without them.
+        if self.credential is None:
             self.credential = AnonymousCredentials()
         self._storage_layout_cache = {}
+        self._storage_layout_fallbacks = {}
+        self._control_api_learned = False
         self._memmove_executor = ThreadPoolExecutor(
             max_workers=kwargs.get("memmove_max_workers", 8)
         )
@@ -461,16 +603,32 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
     async def _get_grpc_client(self):
         if self._grpc_client is None:
-            client_options = ClientOptions(quota_project_id=self._user_project)
-            if self._grpc_location:
-                # client_options expects only the host:port, without any protocol or path components.
-                endpoint = self._grpc_location.split("://")[-1].split("/")[0]
-                client_options.api_endpoint = endpoint
-            self._grpc_client = AsyncGrpcClient(
-                credentials=self.credential,
-                client_info=ClientInfo(user_agent=f"{USER_AGENT}/{version}"),
-                client_options=client_options,
+            client_options = ClientOptions(
+                quota_project_id=self._user_project,
+                universe_domain=_gcp_universe_domain(),
             )
+            location = self._grpc_location or ""
+            endpoint = _extract_grpc_endpoint(location)
+            if endpoint:
+                # client_options expects only the host:port, without any protocol or path components.
+                client_options.api_endpoint = endpoint
+            client_info = ClientInfo(user_agent=f"{USER_AGENT}/{version}")
+            is_secure_anon = isinstance(
+                self.credential, AnonymousCredentials
+            ) and not location.lower().startswith("http://")
+            client_cls = (
+                _SecureAnonymousAsyncGrpcClient if is_secure_anon else AsyncGrpcClient
+            )
+            client_kwargs = {
+                "credentials": self.credential,
+                "client_info": client_info,
+                "client_options": client_options,
+            }
+            if is_secure_anon:
+                # Ensure future SDK versions that bypass _create_anonymous_client
+                # still keep DirectPath ALTS disabled for anonymous callers.
+                client_kwargs["attempt_direct_path"] = False
+            self._grpc_client = client_cls(**client_kwargs)
             self._grpc_loop = asyncio.get_running_loop()
         return self._grpc_client
 
@@ -496,14 +654,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             }
             if self._grpc_location:
                 # Extract host:port safely (strips protocol and trailing URL paths if any).
-                endpoint = self._grpc_location.split("://")[-1].split("/")[0]
+                endpoint = _extract_grpc_endpoint(self._grpc_location)
                 channel_kwargs["host"] = endpoint
 
             channel = transport_cls.create_channel(**channel_kwargs)
 
             transport = transport_cls(channel=channel)
+            # Pass the universe explicitly: the client would otherwise read
+            # GOOGLE_CLOUD_UNIVERSE_DOMAIN itself and reject an empty value.
             self._storage_control_client = storage_control_v2.StorageControlAsyncClient(
-                transport=transport
+                transport=transport,
+                client_options=ClientOptions(universe_domain=_gcp_universe_domain()),
             )
             self._control_loop = asyncio.get_running_loop()
         return self._storage_control_client
@@ -592,17 +753,40 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         if errors:
             raise errors[0]
 
+    def _remember_layout(self, bucket: str, layout: BucketLayout) -> None:
+        self._storage_layout_cache[bucket] = layout
+        self._storage_layout_fallbacks.pop(bucket, None)
+
+    def _remember_fallback(self, bucket: str) -> None:
+        self._storage_layout_fallbacks[bucket] = time.monotonic() + _LAYOUT_FALLBACK_TTL
+
+    def _has_live_fallback(self, bucket: str) -> bool:
+        deadline = self._storage_layout_fallbacks.get(bucket)
+        if deadline is None:
+            return False
+        if time.monotonic() < deadline:
+            return True
+        self._storage_layout_fallbacks.pop(bucket, None)
+        return False
+
     async def _lookup_bucket_layout(self, bucket):
+        if not bucket:
+            # Root and bucket-level glob paths have no bucket to look up.
+            return BucketLayout.UNKNOWN
         if bucket in self._storage_layout_cache:
             return self._storage_layout_cache[bucket]
-        bucket_layout = await self._get_bucket_layout(bucket)
-        # Don't cache UNKNOWN storage class.
-        # This ensures that subsequent operations will retry the lookup,
-        # allowing it to recover when the transient error resolves.
-        if bucket_layout.storage_class == StorageClass.UNKNOWN:
-            return bucket_layout
-        self._storage_layout_cache[bucket] = bucket_layout
-        return self._storage_layout_cache[bucket]
+        if self._has_live_fallback(bucket):
+            return BucketLayout.UNKNOWN
+        try:
+            bucket_layout = await self._get_bucket_layout(bucket)
+        except api_exceptions.NotFound:
+            # Not cached: a bucket created later must still be detected. The
+            # caller's own request reports the missing bucket.
+            logger.debug(f"Bucket {bucket} not found; using standard bucket behavior.")
+            return BucketLayout.UNKNOWN
+        if bucket_layout.storage_class != StorageClass.UNKNOWN:
+            self._remember_layout(bucket, bucket_layout)
+        return bucket_layout
 
     # Not covered by mirror_gcs_methods (name doesn't follow the `_x` -> `x` convention).
     _sync_lookup_bucket_layout = _gcs_sync_wrapper(_lookup_bucket_layout)
@@ -612,13 +796,18 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
         The layout of each bucket (zonal, hierarchical namespace, Rapid Cache
         Ultra) is looked up the first time this filesystem instance uses the
-        bucket. It stays cached until it is invalidated here, or until an
-        appendable write to a Rapid Cache Ultra bucket fails to open and the
-        re-checked layout no longer reports Rapid Cache Ultra. Call this method
+        bucket. A real answer stays cached until it is invalidated here, until
+        this instance creates or deletes the bucket, or until a gRPC write to
+        a Rapid Cache Ultra bucket fails and the re-checked layout no longer
+        reports Rapid Cache Ultra (or finds the bucket missing). Fallbacks to
+        standard bucket behavior are stored separately and checked again after
+        5 minutes, or immediately after calling this method. Call this method
         after enabling or disabling Rapid Cache Ultra on a bucket that this
-        instance already used, so that later reads and writes pick the
-        matching data path. It only clears in-memory state and sends no
-        request.
+        instance already used, so that later reads and writes pick the matching
+        data path. It only clears in-memory state and sends no request. Until
+        the next lookup, ``mv_file`` and ``rm_file`` update the listing cache
+        by invalidating the affected directories instead of editing them in
+        place.
 
         Parameters
         ----------
@@ -629,62 +818,98 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         """
         if bucket is None:
             self._storage_layout_cache.clear()
+            self._storage_layout_fallbacks.clear()
             return
         bucket_name, _, _ = self.split_path(bucket)
         self._storage_layout_cache.pop(bucket_name, None)
+        self._storage_layout_fallbacks.pop(bucket_name, None)
+
+    def _serves_control_api(self) -> bool | None:
+        """Whether this instance's endpoint serves the Storage Control API.
+
+        Returns ``False`` for plain ``http://`` endpoints (the control channel
+        always uses TLS), ``True`` for the default GCS endpoint or after a
+        lookup succeeded on this instance, and ``None`` when unknown.
+        """
+        location = self._grpc_location
+        if location.lower().startswith("http://"):
+            return False
+        if _is_default_storage_endpoint(location) or self._control_api_learned:
+            return True
+        return None
 
     async def _get_bucket_layout(self, bucket):
+        """Look up the layout of ``bucket`` with the Storage Control API.
+
+        Errors are classified by :func:`_classify_layout_error`, separately
+        from the retry predicate:
+
+        * a plain ``http://`` endpoint (e.g. an emulator): the control channel
+          always uses TLS, so the lookup cannot work and is not attempted;
+        * ``NotFound`` is raised on every endpoint: only the Storage Control
+          API answers it, so the bucket does not exist;
+        * ``PermissionDenied``, ``InvalidArgument``, ``FailedPrecondition``,
+          ``MethodNotImplemented``, and ``Unauthenticated`` for an anonymous
+          caller (or for a caller with a client certificate, until a lookup
+          succeeds on this instance) fall back to ``BucketLayout.UNKNOWN``;
+        * any other API error or timeout falls back only while the endpoint is
+          not yet known to serve Storage Control (a non-default ``https://``
+          endpoint before any lookup has succeeded on this instance, tried once
+          without retries). On the default endpoint, or once a non-default
+          endpoint has answered a lookup, it raises: falling back there would
+          silently change the semantics of HNS and zonal operations.
+        """
+        serves = self._serves_control_api()
+        if serves is False:
+            logger.debug(
+                f"Endpoint {self._grpc_location} is plain http; skipping the bucket layout lookup."
+            )
+            return BucketLayout.UNKNOWN
+
+        client = await self._get_control_plane_client()
+        bucket_name_value = f"projects/_/buckets/{bucket}/storageLayout"
+        logger.debug(f"get_storage_layout request for name: {bucket_name_value}")
         try:
-            client = await self._get_control_plane_client()
-            bucket_name_value = f"projects/_/buckets/{bucket}/storageLayout"
-            logger.debug(f"get_storage_layout request for name: {bucket_name_value}")
             response = await client.get_storage_layout(
                 name=bucket_name_value,
-                retry=self._get_retry_config(),
+                retry=self._get_retry_config() if serves else None,
                 timeout=STORAGE_CONTROL_RPC_TIMEOUT,
             )
-
-            if response.location_type == "zone":
-                storage_class = StorageClass.RAPID
-            else:
-                storage_class = StorageClass.STANDARD
-
-            if response.location_type == "zone" or (
-                response.hierarchical_namespace
-                and response.hierarchical_namespace.enabled
-            ):
-                namespace_layout = NamespaceLayout.HIERARCHICAL
-            else:
-                namespace_layout = NamespaceLayout.NON_HIERARCHICAL
-
-            rapid_cache_info = getattr(response, "rapid_cache_info", None)
-            cache_type = (
-                getattr(rapid_cache_info, "cache_type", "") if rapid_cache_info else ""
+        except (api_exceptions.GoogleAPIError, asyncio.TimeoutError) as e:
+            outcome = _classify_layout_error(
+                e,
+                serves_control_api=bool(serves),
+                anonymous=isinstance(self.credential, AnonymousCredentials),
+                unverified_client_cert=(
+                    self._use_client_cert and not self._control_api_learned
+                ),
             )
-            if cache_type == "rapid-cache-ultra":
-                caching_tier = CachingTier.RAPID_CACHE_ULTRA
-            elif cache_type == "rapid-cache":
-                caching_tier = CachingTier.RAPID_CACHE
-            else:
-                caching_tier = CachingTier.NONE
-
-            return BucketLayout(
-                storage_class=storage_class,
-                caching_tier=caching_tier,
-                namespace_layout=namespace_layout,
-            )
-        except api_exceptions.NotFound:
+            if outcome is _LayoutLookupOutcome.MISSING:
+                raise
+            if outcome is _LayoutLookupOutcome.RAISE:
+                # The raised gapic error does not say why a plain read or
+                # write failed, so name the lookup and the opt-out here.
+                logger.warning(
+                    f"Looking up the layout of bucket {bucket} with the Storage "
+                    f"Control API failed: {e!r}. The operation fails instead of "
+                    "using standard bucket behavior, which would be wrong on "
+                    "HNS and zonal buckets. To skip layout lookups (and HNS, "
+                    "zonal and Rapid Cache support), set "
+                    "GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false before importing "
+                    "gcsfs."
+                )
+                raise
+            # The server's message names a missing permission when that is
+            # the cause, e.g. "... does not have storage.objects.list access".
             logger.warning(
-                f"Error: Bucket {bucket} not found or you lack permissions for "
-                f"storage layout api used to detect bucket layout. Falling back to GCSFileSystem."
+                f"Could not determine the layout of bucket {bucket}: {e}. "
+                "Using standard bucket behavior; checking again in 5 minutes "
+                "or after invalidate_storage_layout_cache()."
             )
+            self._remember_fallback(bucket)
             return BucketLayout.UNKNOWN
-        except Exception as e:
-            logger.warning(
-                f"Could not determine bucket layout for bucket name {bucket}: {e}, falling back to GCSFileSystem"
-            )
-            # Default to UNKNOWN in case bucket layout is not obtained
-            return BucketLayout.UNKNOWN
+        self._control_api_learned = True
+        return _layout_from_response(response)
 
     # Plain sync method (not covered by mirror_gcs_methods). The bucket-layout lookup and, for Rapid
     # (zonal) reads, the MRD pool's `_info` request in ZonalFile.__init__ run before GCSFile.__init__
@@ -834,20 +1059,37 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         """Whether a failed write to ``bucket`` found Rapid Cache Ultra disabled.
 
         Reuses a layout without RCU that another write already cached, and
-        otherwise looks the layout up once. A fresh layout that no longer
-        reports RCU is cached. A lookup that is ``UNKNOWN`` or still reports
-        RCU keeps the cached layout.
+        otherwise looks the layout up once. A real layout returned by the
+        re-check is stored (dropping any fallback). Returns ``True`` only when
+        the bucket is known not to have RCU; otherwise returns ``False``, and
+        if the re-check found the bucket missing its cached layout and fallback
+        are dropped.
         """
         cached_layout = self._storage_layout_cache.get(bucket)
         if cached_layout is None or cached_layout.is_rcu:
             # No other write has refreshed the layout yet: look it up once.
-            fresh_layout = await self._get_bucket_layout(bucket)
-            if (
-                fresh_layout.storage_class == StorageClass.UNKNOWN
-                or fresh_layout.is_rcu
-            ):
+            # If the lookup fails, the layout stays unknown and returning
+            # False lets the caller re-raise the write error unchanged.
+            fresh_layout = BucketLayout.UNKNOWN
+            try:
+                fresh_layout = await self._get_bucket_layout(bucket)
+            except api_exceptions.NotFound:
+                # The bucket is gone: as in _lookup_bucket_layout, a missing
+                # bucket's layout is not kept.
+                self._storage_layout_cache.pop(bucket, None)
+                self._storage_layout_fallbacks.pop(bucket, None)
+            except Exception as lookup_error:
+                # Deliberately broad: whatever made the re-check fail, the
+                # write error is the one to report.
+                logger.debug(
+                    f"Re-checking the layout of bucket {bucket} failed: "
+                    f"{lookup_error!r}"
+                )
+            if fresh_layout.storage_class == StorageClass.UNKNOWN:
                 return False
-            self._storage_layout_cache[bucket] = fresh_layout
+            self._remember_layout(bucket, fresh_layout)
+            if fresh_layout.is_rcu:
+                return False
         return True
 
     def _may_use_parallel_upload(
@@ -960,6 +1202,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         flush_interval_bytes=None,
         if_generation_match=None,
         kms_key_name=None,
+        content_type=None,
+        metadata=None,
+        fixed_key_metadata=None,
     ):
         """Open an AsyncAppendableObjectWriter for ``bucket/key``.
 
@@ -981,10 +1226,12 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         ``google.api_core`` ``GoogleAPICallError`` re-checks the layout;
         precondition errors such as ``FileExistsError`` are not re-checked.
         The re-check reuses a layout without RCU that another write already
-        cached, and otherwise looks the layout up once. If the layout no
-        longer reports RCU, it is cached and ``RapidCacheUltraDisabledError``
-        is raised from the original error; otherwise the original error is
-        re-raised and the cached layout is kept.
+        cached, and otherwise looks the layout up once. A real layout returned
+        by the re-check is stored (dropping any fallback); if it no longer
+        reports RCU, ``RapidCacheUltraDisabledError`` is raised from the
+        original error. Otherwise the original error is re-raised, and if the
+        re-check found the bucket missing its cached layout and fallback are
+        dropped.
         """
         await self._get_grpc_client()
         layout = await self._lookup_bucket_layout(bucket)
@@ -1001,6 +1248,12 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         }
         if kms_key_name:
             init_kwargs["kms_key_name"] = kms_key_name
+        if content_type is not None:
+            init_kwargs["content_type"] = content_type
+        if metadata:
+            init_kwargs["metadata"] = metadata
+        if fixed_key_metadata:
+            init_kwargs["fixed_key_metadata"] = fixed_key_metadata
         try:
             return await zb_hns_utils.init_aaow(
                 self.grpc_client,
@@ -1550,8 +1803,10 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 the fsspec path for files in other buckets.
 
         With ``on_error="return"``, a failure while downloading a group of
-        ranges is returned for every range in that group, and a failure to
-        open an object is returned for all of that object's ranges.
+        ranges is returned for every range in that group, a failure to
+        open an object is returned for all of that object's ranges, and a
+        failure to look up a bucket's layout is returned for all of that
+        bucket's ranges.
         """
         if max_gap is not None:
             return await super()._cat_ranges(
@@ -1579,15 +1834,25 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         for i, p in enumerate(paths):
             by_path.setdefault(p, []).append(i)
 
+        # Look each bucket's layout up once. A failed lookup is returned for
+        # each of that bucket's ranges, like any other per-range error.
+        uses_grpc, lookup_errors = {}, {}
         zonal, other = {}, []
         for p, idxs in by_path.items():
             bucket, _, _ = self.split_path(p)
-            if await self._uses_grpc_data_path(bucket):
+            if bucket not in uses_grpc:
+                try:
+                    uses_grpc[bucket] = await self._uses_grpc_data_path(bucket)
+                except Exception as e:
+                    uses_grpc[bucket] = e
+            if isinstance(uses_grpc[bucket], Exception):
+                lookup_errors.update(dict.fromkeys(idxs, uses_grpc[bucket]))
+            elif uses_grpc[bucket]:
                 zonal[p] = idxs
             else:
                 other.extend(idxs)
 
-        if not zonal:
+        if not zonal and not lookup_errors:
             return await super()._cat_ranges(
                 paths,
                 starts,
@@ -1616,6 +1881,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         total_streams = max(1, stream_budget)
 
         results = [None] * len(paths)
+        for i, e in lookup_errors.items():
+            results[i] = e
         zonal_items = list(zonal.items())
         allocs = self._allocate_streams(
             [len(idxs) for _, idxs in zonal_items],
@@ -1665,7 +1932,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         # call is cancelled again while waiting) no task outlives this call.
         tasks = [asyncio.create_task(c) for c in coros]
         try:
-            await asyncio.wait(tasks)
+            # No tasks when every bucket's layout lookup failed.
+            if tasks:
+                await asyncio.wait(tasks)
         except BaseException:
             for t in tasks:
                 t.cancel()
@@ -1685,16 +1954,18 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
     async def _is_bucket_hns_enabled(self, bucket):
         """Checks if a bucket has Hierarchical Namespace enabled."""
-        try:
-            bucket_layout = await self._lookup_bucket_layout(bucket)
-        except Exception as e:
-            logger.warning(
-                f"Could not determine if bucket '{bucket}' is HNS-enabled, falling back to default non-HNS: {e}",
-                stack_info=True,
-            )
-            return False
+        return (await self._lookup_bucket_layout(bucket)).is_hierarchical
 
-        return bucket_layout.is_hierarchical
+    def _is_bucket_hns_cached(self, bucket):
+        """Whether the cached layout of ``bucket`` is HNS. Never sends a request.
+
+        False when no layout is cached. Listings look the layout up before they
+        cache entries, so a bucket with cached listings has a cached layout,
+        unless it was dropped since (by ``invalidate_storage_layout_cache()``,
+        or because this instance created or deleted the bucket).
+        """
+        layout = self._storage_layout_cache.get(bucket)
+        return layout is not None and layout.is_hierarchical
 
     async def _wait_for_folder_rename(
         self, operation, path1, path2, request_id, timeout
@@ -2757,6 +3028,10 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         place, unfinalized.
         For other buckets, it delegates to the parent class's implementation.
 
+        On a filesystem created with ``parallel_upload=True``, a write of at
+        least its ``parallel_upload_threshold`` bytes that ends finalized and
+        has no precondition uses a parallel upload.
+
         Parameters
         ----------
         lpath: str
@@ -2764,17 +3039,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         rpath: str
             Path on GCS to upload the file to.
         metadata: dict, optional
-            Ignored by gRPC uploads.
+            Sets the new object's metadata.
         consistency: str, optional
-            Ignored by gRPC uploads.
+            Ignored by appendable and parallel uploads.
         content_type: str, optional
-            Ignored by gRPC uploads, except for the default.
+            Sets the new object's content type. Guessed from ``lpath`` when unset.
         chunksize: int, optional
             The size of chunks to upload data in.
         callback: fsspec.callbacks.Callback, optional
             Callback to monitor the upload progress.
         fixed_key_metadata: dict, optional
-            Ignored by gRPC uploads.
+            Sets the new object's fixed-key metadata.
         mode: str, optional
             The write mode, either 'overwrite' or 'create'.
         if_generation_match: int, optional
@@ -2786,8 +3061,61 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             ``NotImplementedError`` on older SDK releases and on RCU
             ``rcu_rapid_write`` uploads.
         """
+        chunksize = self._validate_upload_chunksize(chunksize)
         bucket, key, generation = self.split_path(rpath)
         layout = await self._lookup_bucket_layout(bucket)
+        if self.parallel_upload:
+            segment_size, max_workers = self._parallel_upload_call_options(kwargs)
+        if (
+            self.parallel_upload
+            and key
+            and not generation
+            and self._may_use_parallel_upload(
+                layout,
+                if_generation_match=_resolve_generation_match(
+                    mode, if_generation_match
+                ),
+                finalize_on_close=kwargs.get("finalize_on_close"),
+                metadata=metadata,
+            )
+            and os.path.isfile(lpath)
+            and (size := os.path.getsize(lpath)) >= self.parallel_upload_threshold
+        ):
+            if content_type is None:
+                content_type = (
+                    mimetypes.guess_type(lpath)[0] or "application/octet-stream"
+                )
+            callback = callback or NoOpCallback()
+            size_reported = False
+
+            async def upload_file(*args, **upload_kwargs):
+                nonlocal size_reported
+                # Called once the arguments have been validated.
+                if not size_reported:
+                    callback.set_size(size)
+                    size_reported = True
+                return await parallel_upload.parallel_upload_file(
+                    *args, **upload_kwargs
+                )
+
+            await self._perform_parallel_upload(
+                upload_file,
+                lpath,
+                bucket,
+                key,
+                rpath,
+                layout,
+                content_type=content_type,
+                metadata=metadata,
+                fixed_key_metadata=fixed_key_metadata,
+                consistency=consistency,
+                kms_key_name=kms_key_name,
+                segment_size=segment_size,
+                max_workers=max_workers,
+            )
+            callback.absolute_update(size)
+            return
+
         if self._uses_grpc_write_path(layout):
             if os.path.isdir(lpath):
                 return
@@ -2799,6 +3127,10 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             finalize_on_close = self._resolve_finalize_on_close(
                 layout, kwargs.get("finalize_on_close")
             )
+            if content_type is None:
+                content_type = (
+                    mimetypes.guess_type(lpath)[0] or "application/octet-stream"
+                )
             with open(lpath, "rb") as f:
                 try:
                     writer = await self._init_aaow(
@@ -2808,20 +3140,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                             mode, if_generation_match
                         ),
                         kms_key_name=kms_key_name,
+                        content_type=content_type,
+                        metadata=metadata,
+                        fixed_key_metadata=fixed_key_metadata,
                     )
                 except RapidCacheUltraDisabledError as e:
                     logger.warning("%s Retrying the write over HTTP.", e)
                 else:
-                    if (
-                        metadata
-                        or fixed_key_metadata
-                        or consistency
-                        or (content_type and content_type != "application/octet-stream")
-                    ):
+                    if consistency:
                         logger.warning(
-                            "Zonal and RCU buckets do not support content_type, metadata, "
-                            "fixed_key_metadata or consistency during upload. "
-                            "These parameters will be ignored."
+                            "Zonal and RCU buckets do not support consistency during upload. "
+                            "This parameter will be ignored."
                         )
                     # The open writer has already replaced the object, so update
                     # the cache even if the write fails.
@@ -2896,13 +3225,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         data: bytes-like
             The content to write to the file.
         metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's metadata.
         consistency: str, optional
             Ignored by appendable and parallel uploads.
         content_type: str, optional
-            Ignored by appendable uploads, except for the default.
+            Sets the new object's content type.
         fixed_key_metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's fixed-key metadata.
         chunksize: int, optional
             The size of chunks to upload data in.
         mode: str, optional
@@ -2918,8 +3247,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         """
         # Before the writer opens and replaces the object, so that data that is
         # not bytes-like fails first; chunksize then counts bytes.
+        chunksize = self._validate_upload_chunksize(chunksize)
         data = as_byte_buffer(data)
         bucket, key, generation = self.split_path(path)
+        if generation is not None:
+            raise ValueError("Cannot write to specific object generation")
         layout = await self._lookup_bucket_layout(bucket)
         if self.parallel_upload:
             segment_size, max_workers = self._parallel_upload_call_options(kwargs)
@@ -2968,19 +3300,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         mode, if_generation_match
                     ),
                     kms_key_name=kms_key_name,
+                    content_type=content_type or "application/octet-stream",
+                    metadata=metadata,
+                    fixed_key_metadata=fixed_key_metadata,
                 )
             except RapidCacheUltraDisabledError as e:
                 logger.warning("%s Retrying the write over HTTP.", e)
             else:
-                if (
-                    metadata
-                    or fixed_key_metadata
-                    or (content_type and content_type != "application/octet-stream")
-                ):
-                    logger.warning(
-                        "Zonal and RCU buckets do not support content_type, metadata or "
-                        "fixed_key_metadata during upload. These parameters will be ignored."
-                    )
                 # The open writer has already replaced the object, so update the
                 # cache even if the write fails.
                 try:
@@ -3016,6 +3342,68 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             kms_key_name=kms_key_name,
         )
 
+    _CONSISTENCY_HASH_KEYS = {"md5": "md5Hash", "crc32c": "crc32c"}
+
+    def _reconcile_grpc_consistency(
+        self, rpath, details, size, consistency, *, persisted_crc32c=None
+    ):
+        """Reconcile a requested gRPC download consistency against metadata.
+
+        Raises ``NotImplementedError`` when a requested hash (``"md5"`` or
+        ``"crc32c"``) is absent from ``details`` (unless ``persisted_crc32c``
+        supplies a stream hash for ``"crc32c"``). When ``size is None``
+        (unfinalized stream with unknown size), logs a warning for any
+        non-``"none"`` check and returns ``"none"``. When ``timeFinalized`` is
+        set in ``details`` and ``details["size"]`` disagrees with ``size``
+        while checks are enabled, raises ``ChecksumError`` before downloading.
+        Otherwise, when ``details["size"]`` disagrees with ``size``, removes
+        stale hashes from ``details``, adopts ``persisted_crc32c`` under
+        ``"crc32c"`` when available, or warns and downgrades hash checks to
+        ``"size"``. Updates ``details["size"]`` when ``size is not None`` and
+        returns the effective consistency mode.
+        """
+        hash_key = self._CONSISTENCY_HASH_KEYS.get(consistency)
+        stream_crc32c = persisted_crc32c if consistency == "crc32c" else None
+        if hash_key and not details.get(hash_key) and not stream_crc32c:
+            # Fail before writing lpath rather than skip the check.
+            raise NotImplementedError(
+                f"No {consistency} checksum available to do consistency "
+                f"check for {rpath}. GCS does not provide md5 sums for "
+                "objects in Zonal buckets or for composite objects."
+            )
+        if size is None:
+            if consistency not in ("none", None):
+                logger.warning(
+                    f"Skipping {consistency!r} consistency check for unfinalized "
+                    f"object {rpath}: stream size is unknown."
+                )
+            return "none"
+        details_size = details.get("size")
+        if details_size is None or int(details_size) != int(size):
+            if (
+                details_size is not None
+                and details.get("timeFinalized") is not None
+                and consistency not in ("none", None)
+            ):
+                raise ChecksumError(
+                    f"Finalized object {rpath} metadata size {int(details_size)} "
+                    f"does not match stream size {int(size)}."
+                )
+            # Metadata hashes don't describe the bytes the MRD will serve.
+            details.pop("crc32c", None)
+            details.pop("md5Hash", None)
+            if hash_key and not stream_crc32c:
+                logger.warning(
+                    f"Object metadata for {rpath} does not match the size "
+                    f"being downloaded; checking 'size' instead of "
+                    f"{consistency!r}."
+                )
+                consistency = "size"
+        if stream_crc32c and not details.get("crc32c"):
+            details["crc32c"] = stream_crc32c
+        details["size"] = size
+        return consistency
+
     async def _get_file_request(
         self, rpath, lpath, *args, headers=None, callback=None, **kwargs
     ):
@@ -3035,7 +3423,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             Callback to monitor the download progress.
         **kwargs:
             For Zonal and RCU buckets, `chunksize` bytes (int) can be provided to control
-            the download chunk size (default is 128KB).
+            the download chunk size (default is 128KB). `consistency` ('none',
+            'size', 'md5' or 'crc32c') overrides the filesystem default and is
+            validated against the object metadata before the local file is kept.
         """
         bucket, key, path_generation = self.split_path(rpath)
 
@@ -3047,6 +3437,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         if os.path.isdir(lpath):
             return
 
+        consistency = kwargs.pop("consistency", self.consistency)
         chunksize = kwargs.pop("chunksize", 4096 * 32)  # 128KB default
         if chunksize is None or chunksize <= 0:
             raise ValueError(f"chunksize must be a positive integer, got {chunksize!r}")
@@ -3075,6 +3466,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 lparent = os.path.dirname(lpath) or os.curdir
 
                 if size is None and getattr(mrd_pool, "finalized", None) is False:
+                    details = dict(getattr(mrd_pool, "details", None) or {})
+                    self._reconcile_grpc_consistency(rpath, details, None, consistency)
                     callback.set_size(None)
                     os.makedirs(lparent, exist_ok=True)
                     with open(lpath, "wb") as f2:
@@ -3086,6 +3479,12 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     if bytes_written:
                         callback.relative_update(bytes_written)
                 else:
+                    details = dict(getattr(mrd_pool, "details", None) or {})
+                    persisted_crc32c = (
+                        _extract_mrd_crc32c(mrd)
+                        if consistency == "crc32c" and mrd.persisted_size is not None
+                        else None
+                    )
                     if size is None:
                         logger.warning(
                             f"AsyncMultiRangeDownloader (MRD) for {rpath} has no 'persisted_size'. "
@@ -3104,7 +3503,18 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         info_kwargs = dict(kwargs)
                         if effective_gen is not None:
                             info_kwargs["generation"] = effective_gen
-                        size = (await self._info(rpath, **info_kwargs)).get("size", 0)
+                        info = await self._info(rpath, **info_kwargs)
+                        size = info.get("size", 0)
+                        details = dict(info or {})
+
+                    consistency = self._reconcile_grpc_consistency(
+                        rpath,
+                        details,
+                        size,
+                        consistency,
+                        persisted_crc32c=persisted_crc32c,
+                    )
+                    checker = get_consistency_checker(consistency)
 
                     callback.set_size(size)
                     os.makedirs(lparent, exist_ok=True)
@@ -3121,6 +3531,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                                 break
 
                             f2.write(data)
+                            checker.update(data)
                             offset += len(data)
                             callback.relative_update(len(data))
 
@@ -3128,6 +3539,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         raise aiohttp.ClientError(
                             f"Expected {size} bytes, but only received {offset} bytes"
                         )
+                    # Validate before keeping lpath; a failure removes it below.
+                    checker.validate_json_response(details)
         except Exception as e:
             # Clean up the corrupted file before raising error
             if os.path.exists(lpath):
@@ -3164,6 +3577,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 **kwargs,
             )
 
+        consistency = kwargs.pop("consistency", self.consistency)
         generation = _coalesce_generation(kwargs.get("generation"), path_generation)
 
         cache_type, cache_source = self._resolve_cache_config(kwargs)
@@ -3191,8 +3605,18 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             )
 
         try:
-            details = dict(mrd_pool.details or {})
-            size = await _get_mrd_size(mrd_pool)
+            details = dict(getattr(mrd_pool, "details", None) or {})
+            async with mrd_pool.get_mrd() as mrd:
+                size = (
+                    mrd.persisted_size
+                    if mrd.persisted_size is not None
+                    else getattr(mrd_pool, "persisted_size", None)
+                )
+                persisted_crc32c = (
+                    _extract_mrd_crc32c(mrd)
+                    if consistency == "crc32c" and mrd.persisted_size is not None
+                    else None
+                )
             if size is None:
                 if getattr(mrd_pool, "finalized", None) is False:
                     return await self._get_file_request(
@@ -3200,6 +3624,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         lpath,
                         headers=headers,
                         callback=callback,
+                        consistency=consistency,
                         **kwargs,
                     )
                 logger.warning(
@@ -3208,13 +3633,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     "This may result in incorrect behavior for unfinalized objects."
                 )
                 size = details.get("size", 0)
-            elif int(details.get("size", -1)) != size:
-                # Metadata hashes don't describe the bytes the MRD will serve.
-                details.pop("crc32c", None)
-                details.pop("md5Hash", None)
-                if kwargs.get("consistency", self.consistency) in ("md5", "crc32c"):
-                    kwargs["consistency"] = "size"
-            details["size"] = size
+            consistency = self._reconcile_grpc_consistency(
+                rpath,
+                details,
+                size,
+                consistency,
+                persisted_crc32c=persisted_crc32c,
+            )
 
             return await super()._get_file_concurrent(
                 rpath,
@@ -3226,6 +3651,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 callback=callback,
                 fetcher_fn=custom_fetcher,  # Pass our custom fetcher up the chain
                 details=details,
+                consistency=consistency,
                 **kwargs,
             )
         finally:
@@ -3383,11 +3809,11 @@ async def initiate_upload(
     key: str
         The target object key.
     content_type: str, optional
-        Ignored by gRPC uploads, except for the default.
+        Sets the new object's content type.
     metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's metadata.
     fixed_key_metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's fixed-key metadata.
     mode: str, optional
         The write mode, either 'overwrite' or 'create'.
     kms_key_name: str, optional
@@ -3410,19 +3836,13 @@ async def initiate_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
+                content_type=content_type or "application/octet-stream",
+                metadata=metadata,
+                fixed_key_metadata=fixed_key_metadata,
             )
         except RapidCacheUltraDisabledError as e:
             logger.warning("%s Retrying the write over HTTP.", e)
         else:
-            if (
-                metadata
-                or fixed_key_metadata
-                or (content_type and content_type != "application/octet-stream")
-            ):
-                logger.warning(
-                    "Zonal and RCU buckets do not support content_type, metadata, "
-                    "or fixed_key_metadata during upload. These parameters will be ignored."
-                )
             return writer
 
     from gcsfs.core import initiate_upload as core_initiate_upload
@@ -3476,13 +3896,13 @@ async def simple_upload(
     datain: bytes
         The data to be uploaded.
     metadatain: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's metadata.
     consistency: str, optional
         Ignored by gRPC uploads.
     content_type: str, optional
-        Ignored by gRPC uploads, except for the default.
+        Sets the new object's content type.
     fixed_key_metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's fixed-key metadata.
     mode: str, optional
         The write mode, either 'overwrite' or 'create'.
     kms_key_name: str, optional
@@ -3508,20 +3928,17 @@ async def simple_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
+                content_type=content_type or "application/octet-stream",
+                metadata=metadatain,
+                fixed_key_metadata=fixed_key_metadata,
             )
         except RapidCacheUltraDisabledError as e:
             logger.warning("%s Retrying the write over HTTP.", e)
         else:
-            if (
-                metadatain
-                or fixed_key_metadata
-                or consistency
-                or (content_type and content_type != "application/octet-stream")
-            ):
+            if consistency:
                 logger.warning(
-                    "Zonal and RCU buckets do not support content_type, metadatain, "
-                    "fixed_key_metadata, or consistency during upload. "
-                    "These parameters will be ignored."
+                    "Zonal and RCU buckets do not support consistency during upload. "
+                    "This parameter will be ignored."
                 )
             try:
                 await writer.append(datain)

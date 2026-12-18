@@ -142,6 +142,13 @@ class ZonalFile(GCSFile):
         self.flush_interval_bytes = flush_interval_bytes
         self.gcsfs = gcsfs
         self.pool_size = pool_size
+        # GCSFile fills in a guessed content type, so keep what the caller
+        # passed for appends to an existing object.
+        self._explicit_object_metadata = {
+            "content_type": content_type,
+            "metadata": metadata,
+            "fixed_key_metadata": fixed_key_metadata,
+        }
         caller_size = kwargs.pop("size", None)
         object_size = None
         if self.mode == "rb":
@@ -151,15 +158,6 @@ class ZonalFile(GCSFile):
             # Reject an unknown cache type before checking out a pool and stream.
             if resolved_cache_type not in caches:
                 raise KeyError(resolved_cache_type)
-        elif (
-            metadata
-            or fixed_key_metadata
-            or (content_type and content_type != "application/octet-stream")
-        ):
-            logger.warning(
-                "Zonal and RCU buckets do not support content_type, metadata, "
-                "or fixed_key_metadata during upload. These parameters will be ignored."
-            )
 
         # asyn.sync() does not cancel the checkout when the caller is interrupted
         # (e.g. by Ctrl-C), so whichever side sees the abort closes the pool.
@@ -215,6 +213,9 @@ class ZonalFile(GCSFile):
                 if_generation_match=if_generation_match,
                 # Zonal buckets support append; this prevents GCSFile from forcing 'w' mode
                 _supports_append="a" in mode,
+                _allow_zero_generation=mode == "wb"
+                and generation is not None
+                and int(generation) == 0,
                 # pass persisted_size here so that Cache is initialized with correct object size
                 size=object_size if object_size is not None else caller_size,
                 **kwargs,
@@ -299,6 +300,7 @@ class ZonalFile(GCSFile):
                         flush_interval_bytes,
                         if_generation_match=0 if gen is None else None,
                         kms_key_name=key,
+                        **self._object_metadata(gen),
                     )
                 except FileExistsError:
                     if attempt:
@@ -324,7 +326,22 @@ class ZonalFile(GCSFile):
             flush_interval_bytes,
             if_generation_match=self.if_generation_match,
             kms_key_name=kms_key_name,
+            **self._object_metadata(generation),
         )
+
+    def _object_metadata(self, generation):
+        """Object metadata to send for a writer opened at ``generation``.
+
+        An append to an existing generation sends only what the caller passed,
+        which init_aaow warns about. Other writes send the effective values.
+        """
+        if "a" in self.mode and generation not in (None, 0, "0"):
+            return self._explicit_object_metadata
+        return {
+            "content_type": self.content_type,
+            "metadata": self.metadata,
+            "fixed_key_metadata": self.fixed_key_metadata,
+        }
 
     def _ensure_aaow(self):
         if self.aaow is None:

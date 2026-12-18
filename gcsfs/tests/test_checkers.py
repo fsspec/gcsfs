@@ -1,26 +1,34 @@
 import base64
 from hashlib import md5
 
+import google_crc32c
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
 
-from gcsfs.checkers import Crc32cChecker, MD5Checker, SizeChecker, crcmod
+from gcsfs.checkers import (
+    ConsistencyChecker,
+    Crc32cChecker,
+    MD5Checker,
+    SizeChecker,
+    get_consistency_checker,
+)
 from gcsfs.retry import ChecksumError
+
+
+def _compute_crc32c_b64(data: bytes) -> str:
+    digest = google_crc32c.Checksum(data).digest()
+    return base64.b64encode(digest).decode()
 
 
 def google_response_from_data(expected_data: bytes, actual_data=None):
     actual_data = actual_data or expected_data
     checksum = md5(actual_data)
     checksum_b64 = base64.b64encode(checksum.digest()).decode("UTF-8")
-    if crcmod is not None:
-        checksum = crcmod.Crc(0x11EDC6F41, initCrc=0, xorOut=0xFFFFFFFF)
-        checksum.update(actual_data)
-        crc = base64.b64encode(checksum.digest()).decode()
+    crc = _compute_crc32c_b64(actual_data)
 
     class response:
         content_length = len(actual_data)
-        headers = {"X-Goog-Hash": f"md5={checksum_b64}"}
-        if crcmod is not None:
-            headers["X-Goog-Hash"] += f", crc32c={crc}"
+        headers = {"X-Goog-Hash": f"md5={checksum_b64}, crc32c={crc}"}
 
     return response
 
@@ -31,18 +39,11 @@ def google_response_from_data_with_reverse_header_order(
     actual_data = actual_data or expected_data
     checksum = md5(actual_data)
     checksum_b64 = base64.b64encode(checksum.digest()).decode("UTF-8")
-    if crcmod is not None:
-        checksum = crcmod.Crc(0x11EDC6F41, initCrc=0, xorOut=0xFFFFFFFF)
-        checksum.update(actual_data)
-        crc = base64.b64encode(checksum.digest()).decode()
+    crc = _compute_crc32c_b64(actual_data)
 
     class response:
         content_length = len(actual_data)
-        headers = {}
-        if crcmod is not None:
-            headers["X-Goog-Hash"] = f"crc32c={crc}, md5={checksum_b64}"
-        else:
-            headers["X-Goog-Hash"] = f"md5={checksum_b64}"
+        headers = {"X-Goog-Hash": f"crc32c={crc}, md5={checksum_b64}"}
 
     return response
 
@@ -73,13 +74,9 @@ def google_json_response_from_data(expected_data: bytes, actual_data=None):
 params = [
     (MD5Checker(), b"hello world", b"different checksum", (ChecksumError,)),
     (MD5Checker(), b"hello world", b"hello world", ()),
+    (Crc32cChecker(), b"hello world", b"different checksum", (ChecksumError,)),
+    (Crc32cChecker(), b"hello world", b"hello world", ()),
 ]
-
-if crcmod is not None:
-    params.append(
-        (Crc32cChecker(), b"hello world", b"different checksum", (ChecksumError,))
-    )
-    params.append((Crc32cChecker(), b"hello world", b"hello world", ()))
 
 
 @pytest.mark.parametrize("checker, data, actual_data, raises", params)
@@ -97,13 +94,9 @@ def test_validate_headers(checker, data, actual_data, raises):
 params = [
     (MD5Checker(), b"hello world", b"different checksum", (ChecksumError,)),
     (MD5Checker(), b"hello world", b"hello world", ()),
+    (Crc32cChecker(), b"hello world", b"different checksum", (ChecksumError,)),
+    (Crc32cChecker(), b"hello world", b"hello world", ()),
 ]
-
-if crcmod is not None:
-    params.append(
-        (Crc32cChecker(), b"hello world", b"different checksum", (ChecksumError,))
-    )
-    params.append((Crc32cChecker(), b"hello world", b"hello world", ()))
 
 
 @pytest.mark.parametrize("checker, data, actual_data, raises", params)
@@ -123,13 +116,9 @@ params = [
     (MD5Checker(), b"hello world", b"hello world", ()),
     (SizeChecker(), b"hello world", b"hello world", ()),
     (SizeChecker(), b"hello world", b"different size", (ChecksumError,)),
+    (Crc32cChecker(), b"hello world", b"hello world", ()),
+    (Crc32cChecker(), b"hello world", b"different size", (ChecksumError,)),
 ]
-
-if crcmod is not None:
-    params.append((Crc32cChecker(), b"hello world", b"hello world", ()))
-    params.append(
-        (Crc32cChecker(), b"hello world", b"different size", (ChecksumError,))
-    )
 
 
 @pytest.mark.parametrize("checker, data, actual_data, raises", params)
@@ -148,14 +137,9 @@ params = [
     (MD5Checker(), b"hello world", b"hello world", ()),
     (SizeChecker(), b"hello world", b"hello world", ()),
     (SizeChecker(), b"hello world", b"different size", (ChecksumError,)),
+    (Crc32cChecker(), b"hello world", b"different checksum", (ChecksumError,)),
+    (Crc32cChecker(), b"hello world\n", b"hello world\n", ()),
 ]
-if crcmod is not None:
-    params.extend(
-        [
-            (Crc32cChecker(), b"hello world", b"different checksum", (ChecksumError,)),
-            (Crc32cChecker(), b"hello world\n", b"hello world\n", ()),
-        ]
-    )
 
 
 @pytest.mark.parametrize("checker, data, actual_data, raises", params)
@@ -170,20 +154,14 @@ def test_checker_validate_json_response(checker, data, actual_data, raises):
 
 
 def test_get_consistency_checker():
-    from gcsfs.checkers import ConsistencyChecker, get_consistency_checker
-
     assert isinstance(get_consistency_checker("size"), SizeChecker)
     assert isinstance(get_consistency_checker("md5"), MD5Checker)
     assert isinstance(get_consistency_checker(None), ConsistencyChecker)
     assert isinstance(get_consistency_checker("unknown"), ConsistencyChecker)
-
-    if crcmod is not None:
-        assert isinstance(get_consistency_checker("crc32c"), Crc32cChecker)
+    assert isinstance(get_consistency_checker("crc32c"), Crc32cChecker)
 
 
 def test_consistency_checker_base():
-    from gcsfs.checkers import ConsistencyChecker
-
     base = ConsistencyChecker()
     base.update(b"abc")
     base.validate_json_response({})
@@ -191,15 +169,296 @@ def test_consistency_checker_base():
     base.validate_http_response(None)
 
 
-def test_checker_missing_headers():
-    md5_checker = MD5Checker()
-    md5_checker.update(b"test")
-    # Headers present but without md5
-    with pytest.raises(NotImplementedError, match="No md5 checksum"):
-        md5_checker.validate_headers({"X-Goog-Hash": "crc32c=12345"})
+@pytest.mark.parametrize(
+    "checker_cls, headers, match",
+    [
+        pytest.param(
+            MD5Checker,
+            {"X-Goog-Hash": "crc32c=12345"},
+            "No md5 checksum",
+            id="md5-header-omits-md5",
+        ),
+        pytest.param(
+            MD5Checker,
+            {"X-Goog-Hash": "md5="},
+            "No md5 checksum",
+            id="md5-header-empty-value",
+        ),
+        pytest.param(
+            MD5Checker,
+            {"X-Goog-Hash": "md5=   "},
+            "No md5 checksum",
+            id="md5-header-whitespace-value",
+        ),
+        pytest.param(
+            MD5Checker,
+            {"X-Goog-Hash": None},
+            "No md5 checksum",
+            id="md5-header-none-value",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"X-Goog-Hash": "md5=12345"},
+            "No crc32c checksum",
+            id="crc32c-header-omits-crc32c",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"X-Goog-Hash": "crc32c="},
+            "No crc32c checksum",
+            id="crc32c-header-empty-value",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"X-Goog-Hash": "crc32c=   "},
+            "No crc32c checksum",
+            id="crc32c-header-whitespace-value",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"X-Goog-Hash": None},
+            "No crc32c checksum",
+            id="crc32c-header-none-value",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"X-Goog-Hash": "crc32c"},
+            "No crc32c checksum",
+            id="crc32c-header-bare-token",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"X-Goog-Hash": "md5=abcrc32cdef=="},
+            "No crc32c checksum",
+            id="crc32c-header-md5-substring",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {},
+            "No crc32c checksum",
+            id="crc32c-header-missing",
+        ),
+        pytest.param(
+            MD5Checker,
+            CIMultiDictProxy(CIMultiDict([("X-Goog-Hash", "crc32c=12345")])),
+            "No md5 checksum",
+            id="md5-multidict-omits-md5",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            CIMultiDictProxy(CIMultiDict()),
+            "No crc32c checksum",
+            id="crc32c-multidict-empty",
+        ),
+        pytest.param(
+            MD5Checker,
+            CIMultiDictProxy(
+                CIMultiDict(
+                    [
+                        ("X-Goog-Hash", "md5="),
+                        (
+                            "X-Goog-Hash",
+                            f"md5={base64.b64encode(md5(b'test').digest()).decode()}",
+                        ),
+                    ]
+                )
+            ),
+            "No md5 checksum",
+            id="md5-multidict-empty-before-valid",
+        ),
+    ],
+)
+def test_checker_missing_or_invalid_header_hash_raises_not_implemented_error(
+    checker_cls, headers, match
+):
+    checker = checker_cls()
+    checker.update(b"test")
+    with pytest.raises(NotImplementedError, match=match):
+        checker.validate_headers(headers)
 
-    if crcmod is not None:
-        crc_checker = Crc32cChecker()
-        crc_checker.update(b"test")
-        with pytest.raises(NotImplementedError, match="No crc32c checksum"):
-            crc_checker.validate_headers({"X-Goog-Hash": "md5=12345"})
+
+def test_crc32c_validate_headers_strips_whitespace_and_anchors_prefix():
+    checker = Crc32cChecker()
+    checker.update(b"hello world\n")
+    checker.validate_headers({"X-Goog-Hash": "md5=abcrc32cdef== , crc32c= 8P9ykg== "})
+
+
+def test_md5_validate_headers_strips_whitespace():
+    payload = b"hello world\n"
+    md5_b64 = base64.b64encode(md5(payload).digest()).decode()
+    checker = MD5Checker()
+    checker.update(payload)
+    checker.validate_headers({"X-Goog-Hash": f"crc32c=12345 , md5= {md5_b64} "})
+    checker.validate_headers({"X-Goog-Hash": f"md5= {md5_b64.rstrip('=')} "})
+
+
+@pytest.mark.parametrize(
+    "checker_cls, response, match",
+    [
+        pytest.param(
+            MD5Checker,
+            {"size": 4},
+            "No md5 checksum",
+            id="md5-missing-key",
+        ),
+        pytest.param(
+            MD5Checker,
+            {"md5Hash": ""},
+            "No md5 checksum",
+            id="md5-empty-value",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"size": 4},
+            "No crc32c checksum",
+            id="crc32c-missing-key",
+        ),
+        pytest.param(
+            Crc32cChecker,
+            {"crc32c": ""},
+            "No crc32c checksum",
+            id="crc32c-empty-value",
+        ),
+    ],
+)
+def test_checker_missing_json_hash_raises_not_implemented_error(
+    checker_cls, response, match
+):
+    checker = checker_cls()
+    checker.update(b"test")
+    with pytest.raises(NotImplementedError, match=match):
+        checker.validate_json_response(response)
+
+
+def test_crc32c_checker_accepts_buffer_types():
+    checker = get_consistency_checker("crc32c")
+    assert isinstance(checker, Crc32cChecker)
+    checker.update(b"hello ")
+    checker.update(memoryview(b"wo"))
+    ba = bytearray(b"r")
+    checker.update(ba)
+    ba.append(ord("x"))
+    checker.update(memoryview(b"ld\n"))
+    checker.validate_json_response({"crc32c": "8P9ykg=="})
+
+
+def test_crc32c_checker_passes_memoryview_without_copy_when_supported():
+    seen = []
+
+    class BufferChecksum:
+        def update(self, data):
+            seen.append(data)
+
+    checker = Crc32cChecker()
+    checker.crc32c = BufferChecksum()
+    mv = memoryview(b"hello")
+    checker.update(mv)
+    assert len(seen) == 1 and seen[0] is mv
+
+
+def test_crc32c_checker_chunks_large_contiguous_fallback(monkeypatch):
+    monkeypatch.setattr(Crc32cChecker, "_COPY_CHUNK_SIZE", 4)
+    seen = []
+
+    class BytesOnlyChecksum:
+        def update(self, data):
+            if not isinstance(data, bytes):
+                raise TypeError("bytes required")
+            seen.append(data)
+
+    checker = Crc32cChecker()
+    checker.crc32c = BytesOnlyChecksum()
+    payload = bytearray(b"hello world\n")
+    checker.update(payload)
+    payload.append(ord("!"))
+    assert seen == [b"hell", b"o wo", b"rld\n"]
+
+    real_checker = Crc32cChecker()
+    real_payload = bytearray(b"hello world\n")
+    real_checker.update(real_payload)
+    real_payload.append(ord("!"))
+    real_checker.validate_json_response({"crc32c": "8P9ykg=="})
+
+
+@pytest.mark.parametrize(
+    "header_pairs",
+    [
+        pytest.param(
+            lambda crc, md5_b64: [
+                ("x-goog-hash", f"crc32c={crc}"),
+                ("X-Goog-Hash", f"md5={md5_b64}"),
+            ],
+            id="crc32c-then-md5",
+        ),
+        pytest.param(
+            lambda crc, md5_b64: [
+                ("X-Goog-Hash", f"md5={md5_b64}"),
+                ("x-goog-hash", f"crc32c={crc}"),
+            ],
+            id="md5-then-crc32c",
+        ),
+    ],
+)
+@pytest.mark.parametrize("checker_cls", [MD5Checker, Crc32cChecker])
+def test_validate_headers_supports_multiline_cimultidict(header_pairs, checker_cls):
+    payload = b"hello world\n"
+    crc = _compute_crc32c_b64(payload)
+    md5_b64 = base64.b64encode(md5(payload).digest()).decode()
+    headers = CIMultiDictProxy(CIMultiDict(header_pairs(crc, md5_b64)))
+
+    matching = checker_cls()
+    matching.update(payload)
+    matching.validate_headers(headers)
+
+    mismatch = checker_cls()
+    mismatch.update(b"different payload")
+    with pytest.raises(ChecksumError):
+        mismatch.validate_headers(headers)
+
+
+def test_validate_headers_multiline_skips_none_line_before_valid_hash():
+    payload = b"hello world\n"
+    crc = _compute_crc32c_b64(payload)
+
+    crc_skip_none = Crc32cChecker()
+    crc_skip_none.update(payload)
+    crc_skip_none.validate_headers(
+        CIMultiDictProxy(
+            CIMultiDict([("X-Goog-Hash", None), ("X-Goog-Hash", f"crc32c={crc}")])
+        )
+    )
+
+
+def test_crc32c_checker_accepts_noncontiguous_memoryview():
+    checker = Crc32cChecker()
+    checker.update(memoryview(b"a1b2c3d4e5")[::2])
+    checker.validate_json_response({"crc32c": _compute_crc32c_b64(b"abcde")})
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [
+        pytest.param(TypeError, id="type-error"),
+        pytest.param(BufferError, id="buffer-error"),
+    ],
+)
+def test_crc32c_checker_copies_small_or_noncontiguous_buffer_on_fallback_error(
+    monkeypatch,
+    exc_cls,
+):
+    monkeypatch.setattr(Crc32cChecker, "_COPY_CHUNK_SIZE", 4)
+    seen = []
+
+    class BytesOnlyChecksum:
+        def update(self, data):
+            if not isinstance(data, bytes):
+                raise exc_cls("bytes required")
+            seen.append(data)
+
+    checker = Crc32cChecker()
+    checker.crc32c = BytesOnlyChecksum()
+    small = bytearray(b"hi")
+    checker.update(small)
+    small.append(ord("!"))
+    checker.update(memoryview(b"a1b2c3d4e5")[::2])
+    assert seen == [b"hi", b"abcde"]

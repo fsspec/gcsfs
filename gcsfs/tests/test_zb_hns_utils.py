@@ -472,6 +472,95 @@ async def test_init_aaow_kms_key_name_unsupported_sdk():
         mock_writer_class.from_blob.assert_not_called()
 
 
+_OBJECT_METADATA = {
+    "content_type": "text/csv",
+    "metadata": {"owner": "team-a"},
+    "fixed_key_metadata": {"cache_control": "no-cache"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "if_generation_match, expected_generation", [(0, 0), (None, None)]
+)
+@pytest.mark.parametrize("storage_class", [None, "RAPID"])
+async def test_init_aaow_object_metadata_uses_released_from_blob(
+    if_generation_match, expected_generation, storage_class
+):
+    """Object metadata goes through from_blob without Preconditions and without
+    a generation argument, so released SDKs accept the call. Create-only puts
+    generation=0 on the Blob."""
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", None),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter", autospec=True
+        ) as mock_writer_class,
+    ):
+        mock_writer_class.from_blob.return_value = mock.AsyncMock()
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            if_generation_match=if_generation_match,
+            storage_class=storage_class,
+            **_OBJECT_METADATA,
+        )
+
+    mock_writer_class.assert_not_called()
+    call_kwargs = mock_writer_class.from_blob.call_args.kwargs
+    blob = call_kwargs.pop("blob")
+    assert call_kwargs == {"client": mock_grpc_client, "writer_options": {}}
+    assert (blob.bucket.name, blob.name) == (bucket_name, object_name)
+    assert blob.generation == expected_generation
+    assert blob.storage_class == storage_class
+    assert (blob.content_type, blob.metadata, blob.cache_control) == (
+        "text/csv",
+        {"owner": "team-a"},
+        "no-cache",
+    )
+
+
+@pytest.mark.asyncio
+async def test_init_aaow_object_metadata_dropped_for_existing_generation():
+    """Appending to an existing generation drops the object metadata."""
+    with mock.patch(
+        "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter", new_callable=mock.Mock
+    ) as mock_writer_class:
+        mock_writer_class.return_value = mock.AsyncMock()
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client, bucket_name, object_name, generation, **_OBJECT_METADATA
+        )
+
+    mock_writer_class.from_blob.assert_not_called()
+    assert mock_writer_class.call_args.kwargs["generation"] == generation
+
+
+@pytest.mark.asyncio
+async def test_init_aaow_kms_key_name_keeps_object_metadata():
+    """With kms_key_name, the object metadata is set on the KMS Blob."""
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter", new_callable=mock.Mock
+        ) as mock_writer_class,
+    ):
+        mock_writer_class.from_blob.return_value = mock.AsyncMock()
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            if_generation_match=0,
+            kms_key_name=kms_key,
+            **_OBJECT_METADATA,
+        )
+
+    call_kwargs = mock_writer_class.from_blob.call_args.kwargs
+    assert call_kwargs["generation"] == 0
+    assert call_kwargs["blob"].kms_key_name == kms_key
+    assert call_kwargs["blob"].metadata == {"owner": "team-a"}
+
+
 @pytest.mark.asyncio
 async def test_init_aaow_with_flush_interval_bytes():
     """
@@ -1541,6 +1630,7 @@ async def test_extended_gcsfs_mrd_downloads_forward_accepts_memoryview(tmp_path)
         ExtendedGcsFileSystem.MIN_CHUNK_SIZE_FOR_CONCURRENCY
     )
     fs.version_aware = False
+    fs.consistency = "none"
     fs._uses_grpc_data_path = mock.AsyncMock(return_value=True)
     fs._mrd_pool_cache = mock.Mock(get=mock.AsyncMock())
 
@@ -2292,8 +2382,8 @@ async def test_mrd_pool_cache_max_queue_size_zero(init_mrd_mock, mock_gcsfs):
 
     await pool.close()
 
-    queue = cache._mrd_queues[("bucket", "obj", "1", None)]
-    assert len(queue) == 0
+    assert ("bucket", "obj", "1", None) not in cache._mrd_queues
+    assert ("bucket", "obj", "1", None) not in cache._evictable_keys
     mrd_instance.close.assert_awaited_once()
 
 
@@ -2493,13 +2583,20 @@ async def test_mrd_pool_unfinalized_scale_up_skips_stale_idle_mrd(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stale_size",
+    [
+        pytest.param(100, id="smaller"),
+        pytest.param(300, id="larger"),
+    ],
+)
 @mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
 async def test_mrd_pool_finalized_scale_up_skips_stale_idle_mrd(
-    init_mrd_mock, mock_cache, mock_gcsfs
+    init_mrd_mock, mock_cache, mock_gcsfs, stale_size
 ):
-    # Finalizing after an append keeps the generation, so idle MRDs opened
-    # before the append are still cached under the finalized pool's key.
-    stale_mrd = _mrd_with_size(100)
+    # Finalized pools must reject any cached MRD whose persisted_size differs
+    # from the finalized size (whether smaller pre-append or larger/drifted).
+    stale_mrd = _mrd_with_size(stale_size)
     mock_cache.queue.append(stale_mrd)
     created_mrd = _mrd_with_size(200)
     init_mrd_mock.return_value = created_mrd
@@ -2568,12 +2665,56 @@ async def test_mrd_pool_cache_get_finalized_keeps_details_size_when_mrd_persiste
     pool = await cache.get("bucket", "obj", "123", pool_size=1)
     assert pool.persisted_size == 134
     await pool.close()
+    redirected_mrd.close.assert_not_awaited()
+    assert list(cache._mrd_queues[("bucket", "obj", "123", None)]) == [redirected_mrd]
 
     # Unfinalized objects still report None when the MRD has no persisted_size.
     mock_gcsfs._info.return_value = {"generation": "124", "size": 0}
     unfinalized_pool = await cache.get("bucket", "obj2", "124", pool_size=1)
     assert unfinalized_pool.persisted_size is None
     await unfinalized_pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drifted_size",
+    [
+        pytest.param(50, id="smaller"),
+        pytest.param(200, id="larger"),
+    ],
+)
+@mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
+async def test_mrd_pool_cache_close_drops_mismatched_finalized_mrd_without_evicting_idle_pool(
+    init_mrd_mock, mock_gcsfs, drifted_size
+):
+    cache = MRDPoolCache(mock_gcsfs, max_idle_pools=1)
+    healthy_mrd = _mrd_with_size(100)
+    drifted_mrd = _mrd_with_size(drifted_size)
+    init_mrd_mock.side_effect = [healthy_mrd, drifted_mrd]
+
+    mock_gcsfs._info.return_value = {
+        "generation": "1",
+        "size": 100,
+        "timeFinalized": "2026-11-04T00:00:00Z",
+    }
+    healthy_pool = await cache.get("bucket", "healthy-obj", "1", pool_size=1)
+    await healthy_pool.close()
+
+    mock_gcsfs._info.return_value = {
+        "generation": "2",
+        "size": 100,
+        "timeFinalized": "2026-11-04T00:00:00Z",
+    }
+    pool = await cache.get("bucket", "drifted-obj", "2", pool_size=1)
+    await pool.close()
+
+    drifted_mrd.close.assert_awaited_once()
+    assert ("bucket", "drifted-obj", "2", None) not in cache._mrd_queues
+    assert ("bucket", "drifted-obj", "2", None) not in cache._evictable_keys
+    assert list(cache._mrd_queues[("bucket", "healthy-obj", "1", None)]) == [
+        healthy_mrd
+    ]
+    healthy_mrd.close.assert_not_awaited()
 
 
 @mock.patch("gcsfs.zb_hns_utils.HAS_CPYTHON_API", False)

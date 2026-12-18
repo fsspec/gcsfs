@@ -6,6 +6,8 @@ substitutions:
   _BENCHMARK_CONFIG: ""
   # Format: "hns regional zonal standard_rcu_z standard_rcu_warm standard_rcu_cold hns_rcu_z hns_rcu_warm hns_rcu_cold"
   _BUCKET_TYPES: ""
+  # Set to "true" to run each pipe and put case with parallel uploads off and then on (valid: "", "true", "false").
+  _PARALLEL_UPLOAD: ""
   # Target benchmark workload (e.g., "IO" or "METADATA")
   _BENCHMARK_TYPE: ""
   _IO_VM_TYPE: "c4-standard-192"
@@ -65,9 +67,23 @@ steps:
           exit 1
         fi
 
+        case "${_PARALLEL_UPLOAD}" in
+          ""|true|false) ;;
+          *)
+            echo "ERROR: _PARALLEL_UPLOAD must be empty, true, or false (got '${_PARALLEL_UPLOAD}')."
+            exit 1
+            ;;
+        esac
+
+        # Test buckets go in the region of _ZONE, which may differ from the
+        # worker-pool LOCATION.
+        ZONE="${_ZONE}"
+        REGION="$${ZONE%-*}"
+
         echo "export BRANCH_NAME=$${SAFE_BRANCH}" >> /workspace/build_vars.env
 
         echo "export RUN_ID=$${BUILD_ID}" >> /workspace/build_vars.env
+        echo "export REGION=$${REGION}" >> /workspace/build_vars.env
         echo "export REGIONAL_BUCKET=${_INFRA_PREFIX}-regional-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
         echo "export ZONAL_BUCKET=${_INFRA_PREFIX}-zonal-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
         echo "export HNS_BUCKET=${_INFRA_PREFIX}-hns-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
@@ -160,33 +176,36 @@ steps:
         # Create Test Buckets, in parallel
         pids=()
         if [[ " ${_BUCKET_TYPES} " =~ " regional " ]]; then
-          gcloud storage buckets create gs://$$REGIONAL_BUCKET --project=${PROJECT_ID} --location=${LOCATION} &
+          gcloud storage buckets create gs://$$REGIONAL_BUCKET --project=${PROJECT_ID} --location=$$REGION &
           pids+=("$$!")
         fi
         if [[ " ${_BUCKET_TYPES} " =~ " zonal " ]]; then
-          gcloud storage buckets create gs://$$ZONAL_BUCKET --project=${PROJECT_ID} --location=${LOCATION} --placement=${_ZONE} --default-storage-class=RAPID --enable-hierarchical-namespace --uniform-bucket-level-access &
+          gcloud storage buckets create gs://$$ZONAL_BUCKET --project=${PROJECT_ID} --location=$$REGION --placement=${_ZONE} --default-storage-class=RAPID --enable-hierarchical-namespace --uniform-bucket-level-access &
           pids+=("$$!")
         fi
         if [[ " ${_BUCKET_TYPES} " =~ " hns " ]]; then
-          gcloud storage buckets create gs://$$HNS_BUCKET --project=${PROJECT_ID} --location=${LOCATION} --enable-hierarchical-namespace --uniform-bucket-level-access &
+          gcloud storage buckets create gs://$$HNS_BUCKET --project=${PROJECT_ID} --location=$$REGION --enable-hierarchical-namespace --uniform-bucket-level-access &
           pids+=("$$!")
         fi
+        # The RCU buckets are throwaway, so soft delete is off: deleted objects
+        # free their storage right away.
         if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]standard_rcu_(z|warm|cold)[[:space:]] ]]; then
           (
-            gcloud storage buckets create "gs://$$STANDARD_RCU_BUCKET" --project="${PROJECT_ID}" --location="${LOCATION}" --uniform-bucket-level-access --quiet &&
+            gcloud storage buckets create "gs://$$STANDARD_RCU_BUCKET" --project="${PROJECT_ID}" --location="$$REGION" --uniform-bucket-level-access --soft-delete-duration=0 --quiet &&
             gcloud alpha storage buckets rapid-caches create "gs://$$STANDARD_RCU_BUCKET" "${_ZONE}" --project="${PROJECT_ID}" --cache-type=rapid-cache-ultra --admission-policy=admit-on-first-miss --no-async --quiet
           ) &
           pids+=("$$!")
         fi
         if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]hns_rcu_(z|warm|cold)[[:space:]] ]]; then
           (
-            gcloud storage buckets create "gs://$$HNS_RCU_BUCKET" --project="${PROJECT_ID}" --location="${LOCATION}" --enable-hierarchical-namespace --uniform-bucket-level-access --quiet &&
+            gcloud storage buckets create "gs://$$HNS_RCU_BUCKET" --project="${PROJECT_ID}" --location="$$REGION" --enable-hierarchical-namespace --uniform-bucket-level-access --soft-delete-duration=0 --quiet &&
             gcloud alpha storage buckets rapid-caches create "gs://$$HNS_RCU_BUCKET" "${_ZONE}" --project="${PROJECT_ID}" --cache-type=rapid-cache-ultra --admission-policy=admit-on-first-miss --no-async --quiet
           ) &
           pids+=("$$!")
         fi
 
-        # Create HNS Results Bucket (Persistent)
+        # Create HNS Results Bucket (Persistent) in LOCATION, where the BigQuery
+        # ingestion dataset lives.
         if ! gcloud storage buckets describe gs://$$RESULTS_BUCKET --project=${PROJECT_ID} >/dev/null 2>&1; then
           gcloud storage buckets create gs://$$RESULTS_BUCKET --project=${PROJECT_ID} --location=${LOCATION} --enable-hierarchical-namespace --uniform-bucket-level-access &
           pids+=("$$!")
@@ -401,6 +420,11 @@ steps:
             BUCKET_ARGS="$${BUCKET_ARGS} --bucket-types $${BUCKET_TYPES_ARRAY[*]}"
           fi
 
+          PARALLEL_UPLOAD_ARG=""
+          if [ "${_PARALLEL_UPLOAD}" = "true" ]; then
+            PARALLEL_UPLOAD_ARG="--parallel-upload"
+          fi
+
           RUN_SCRIPT="
             set -e
             cd gcsfs
@@ -408,8 +432,8 @@ steps:
             export GCSFS_BENCHMARK_CPU_AFFINITY=true
             export TMPDIR=/mnt/ramdisk
 
-            echo \"Running Command: python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS --log=true --log-level=INFO\"
-            python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS --log=true --log-level=INFO
+            echo \"Running Command: python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS $$PARALLEL_UPLOAD_ARG --log=true --log-level=INFO\"
+            python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS $$PARALLEL_UPLOAD_ARG --log=true --log-level=INFO
           "
 
           if gcloud compute ssh "$$VM_NAME" \
