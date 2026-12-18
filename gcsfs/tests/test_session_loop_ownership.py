@@ -1272,13 +1272,21 @@ def test_owner_stops_in_the_batch_that_would_start_cleanup(borrowed):
         owner.close()
 
 
+def _advance_loop_time(monkeypatch, seconds):
+    # Advance deadlines only after the caller has reached the intended state.
+    # Keep the clock ticking so a broken shutdown still hits the test timeout.
+    loop = asyncio.get_running_loop()
+    now = loop.time
+    monkeypatch.setattr(loop, "time", lambda: now() + seconds)
+
+
 @pytest.mark.parametrize("stage", ["downloaders", "control", "data", "http"])
 def test_stalled_close_allows_other_resources_to_finish(monkeypatch, stage):
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
     async def run():
         fs = ExtendedGcsFileSystem(
-            asynchronous=True, token="anon", skip_instance_cache=True, timeout=0.05
+            asynchronous=True, token="anon", skip_instance_cache=True, timeout=10
         )
         session = await fs._set_session()
         entered = asyncio.Event()
@@ -1316,6 +1324,7 @@ def test_stalled_close_allows_other_resources_to_finish(monkeypatch, stage):
             first.cancel("first")
             await asyncio.sleep(0)
             first.cancel("second")
+            _advance_loop_time(monkeypatch, fs.timeout)
             _, pending = await asyncio.wait({first, second}, timeout=1)
             assert not pending, "shutdown still waiting for stalled transport"
             with pytest.raises(asyncio.CancelledError, match="first") as caught:
@@ -1338,21 +1347,25 @@ def test_stalled_close_allows_other_resources_to_finish(monkeypatch, stage):
 
 
 @pytest.mark.parametrize("cancel_repeatedly", [False, True])
-def test_stalled_transport_that_suppresses_cancel_keeps_single_close(cancel_repeatedly):
+def test_stalled_transport_that_suppresses_cancel_keeps_single_close(
+    monkeypatch, cancel_repeatedly
+):
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
     async def run():
         fs = ExtendedGcsFileSystem(
-            asynchronous=True, token="anon", skip_instance_cache=True, timeout=0.05
+            asynchronous=True, token="anon", skip_instance_cache=True, timeout=10
         )
         entered = asyncio.Event()
         release = asyncio.Event()
+        suppressed = asyncio.Event()
 
         async def stall():
             entered.set()
             try:
                 await release.wait()
             except asyncio.CancelledError:
+                suppressed.set()
                 await release.wait()
 
         client = mock.Mock()
@@ -1364,6 +1377,17 @@ def test_stalled_transport_that_suppresses_cancel_keeps_single_close(cancel_repe
             await asyncio.wait_for(entered.wait(), 2)
             if cancel_repeatedly:
                 first.cancel("first")
+            _advance_loop_time(monkeypatch, fs.timeout)
+            await asyncio.wait_for(suppressed.wait(), 2)
+            # Another cancellation three stages in must not restart the
+            # four-stage deadline or release the caller early.
+            _advance_loop_time(monkeypatch, 2 * fs.timeout)
+            if cancel_repeatedly:
+                first.cancel("again")
+            await asyncio.sleep(0)
+            assert not first.done()
+            _advance_loop_time(monkeypatch, fs.timeout)
+            if cancel_repeatedly:
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 1
                 while not first.done() and loop.time() < deadline:
