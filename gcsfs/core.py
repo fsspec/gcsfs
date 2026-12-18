@@ -2064,7 +2064,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 if_generation_match=if_generation_match,
             )
         else:
-            chunksize = _align_resumable_chunksize(chunksize)
+            if size > chunksize:
+                chunksize = _align_resumable_chunksize(chunksize)
             location = await initiate_upload(
                 self,
                 bucket,
@@ -2146,7 +2147,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 callback.absolute_update(size)
 
             else:
-                chunksize = _align_resumable_chunksize(chunksize)
+                if size > chunksize:
+                    chunksize = _align_resumable_chunksize(chunksize)
                 location = await initiate_upload(
                     self,
                     bucket,

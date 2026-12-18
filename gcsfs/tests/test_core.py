@@ -765,6 +765,50 @@ async def test_upload_chunksize_skips_warning_when_simple_or_aligned(tmp_path, r
     assert not [w for w in recwarn if "Rounding chunksize" in str(w.message)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method_name,payload_size,chunksize",
+    [
+        pytest.param("pipe_file", 300_000, 300_000, id="pipe-file-equal-above-min"),
+        pytest.param("pipe_file", 100_000, 100_000, id="pipe-file-equal-below-min"),
+        pytest.param("put_file", 5 * 2**20, 10_000_000, id="put-file-below-chunksize"),
+        pytest.param(
+            "put_file",
+            5 * 2**20 + 10_000,
+            5 * 2**20 + 20_000,
+            id="put-file-above-aligned-below-chunksize",
+        ),
+    ],
+)
+async def test_single_chunk_resumable_upload_skips_alignment_and_warning(
+    tmp_path, recwarn, method_name, payload_size, chunksize
+):
+    """Single-chunk resumable uploads (size <= chunksize) skip alignment and warnings."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    location = "https://storage.googleapis.com/upload/storage/v1/b/b/o?upload_id=one"
+    chunk_lengths = []
+
+    async def fake_call(method, path, headers=None, data=None, **kwargs):
+        if kwargs.get("uploadType") == "resumable":
+            return {"Location": location}, b""
+        assert method == "POST" and path == location
+        body = bytes(data)
+        chunk_lengths.append(len(body))
+        assert headers["Content-Range"] == f"bytes 0-{payload_size - 1}/{payload_size}"
+        return {}, json.dumps({"size": str(payload_size)}).encode()
+
+    with (
+        mock.patch.object(fs, "_call", side_effect=fake_call),
+        mock.patch.object(fs, "_write_file_cache_update", new_callable=mock.AsyncMock),
+    ):
+        await _upload_by_method(
+            fs, tmp_path, method_name, b"a" * payload_size, chunksize
+        )
+
+    assert chunk_lengths == [payload_size]
+    assert not [w for w in recwarn if "Rounding chunksize" in str(w.message)]
+
+
 def test_pipe_and_put_file_unaligned_chunksize_emulator(gcs, skip_if_zonal, tmp_path):
     """End-to-end emulator check for pipe_file and put_file with unaligned chunksize."""
     pipe_payload = b"p" * (2**19 + 100)
