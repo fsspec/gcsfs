@@ -274,6 +274,41 @@ class TestExtendedGcsFileSystemMv:
             )
             move_file.assert_not_awaited()
 
+    def test_hns_folder_rename_strips_a_trailing_slash_from_the_destination(
+        self, gcs_hns, gcs_hns_mocks
+    ):
+        source = f"{TEST_HNS_BUCKET}/shared"
+        destination = f"{TEST_HNS_BUCKET}/destination"
+
+        with gcs_hns_mocks(layouts.STANDARD_HIERARCHICAL, gcs_hns) as mocks:
+            mocks["info"].return_value = {"type": "directory", "name": source}
+
+            gcs_hns.mv(source, f"{destination}/")
+
+            request = mocks["control_client"].rename_folder.await_args.kwargs["request"]
+            assert request.destination_folder_id == "destination"
+
+    def test_hns_explicit_slash_falls_back_when_the_folder_is_absent(
+        self, gcs_hns, gcs_hns_mocks
+    ):
+        source = f"{TEST_HNS_BUCKET}/shared"
+        destination = f"{TEST_HNS_BUCKET}/destination"
+
+        with (
+            gcs_hns_mocks(layouts.STANDARD_HIERARCHICAL, gcs_hns) as mocks,
+            mock.patch.object(
+                gcs_hns, "_mv_file", new_callable=mock.AsyncMock
+            ) as move_file,
+        ):
+            mocks["control_client"].get_folder.side_effect = FileNotFoundError(source)
+            mocks["info"].return_value = {"type": "file", "name": source}
+
+            gcs_hns.mv(f"{source}/", destination)
+
+            mocks["control_client"].get_folder.assert_awaited_once()
+            mocks["control_client"].rename_folder.assert_not_awaited()
+            move_file.assert_awaited_once()
+
     def test_hns_folder_rename_with_protocol(self, gcs_hns, gcs_hns_mocks):
         """Test successful HNS folder rename when paths include the protocol."""
         gcsfs = gcs_hns

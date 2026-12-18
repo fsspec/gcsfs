@@ -1933,9 +1933,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             if bucket1 == bucket2 and generation1 is None and key1.endswith("/"):
                 # An explicit folder path takes precedence over cached object metadata.
                 try:
-                    info1 = await self._get_directory_info(
-                        path1, bucket1, key1, generation1
-                    )
+                    # Only reached when generation1 is None: a generation names
+                    # an object version, and folders have no generations.
+                    info1 = await self._get_directory_info(path1, bucket1, key1, None)
                 except FileNotFoundError:
                     pass
             if info1 is None:
@@ -1951,7 +1951,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 source_folder_name = (
                     f"projects/_/buckets/{bucket1}/folders/{key1.rstrip('/')}"
                 )
-                destination_folder_id = key2 or key1.rstrip("/").split("/")[-1]
+                # Storage Control takes a folder id, not a path: a trailing
+                # slash on the destination is not part of the new folder name.
+                destination_folder_id = (
+                    key2.rstrip("/") or key1.rstrip("/").split("/")[-1]
+                )
 
                 request = storage_control_v2.RenameFolderRequest(
                     name=source_folder_name,
