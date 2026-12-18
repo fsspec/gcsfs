@@ -187,15 +187,29 @@ await the client creation before making any GCS call.
         try:
             print(await gcs._ls(""))
         finally:
-            await gcs.aclose_session()
+            await gcs.aclose()
 
     asyncio.run(run_program())  # or call from your async code
 
-Await ``aclose_session()`` on the HTTP session's event loop after outstanding
-requests finish and before stopping the loop. Do not rely on garbage collection
-to close a session during loop shutdown. Calling ``aclose_session()`` clears
-the closed HTTP session so a later request on a running loop opens a fresh one.
-This method closes only the HTTP session, not borrowed connectors.
+Finish requests and close open files before awaiting ``aclose()`` on the event
+loop that opened the clients. This drains pooled downloaders and closes gRPC
+and HTTP clients. Do this before stopping the loop so it can finish closing
+the connections. On the extended filesystem, concurrent calls to
+``aclose()`` share the same shutdown. Cancellation waits for cleanup before
+raising ``CancelledError``.
+
+Each shutdown stage (idle downloaders, control channel, data channel and
+HTTP session) uses the filesystem's ``timeout`` in seconds, or 60 seconds
+by default. A timeout raises ``TimeoutError`` after attempting the remaining
+stages. If a transport ignores cancellation, the extended filesystem limits
+each caller's wait to four such intervals. A subsequent ``aclose()`` joins any
+shutdown still in progress. Keep the loop running until shutdown finishes.
+Garbage collection cannot drain transports after the loop stops.
+
+Use ``aclose_session()`` to close just the HTTP session. With the default
+connector, the next HTTP request opens a fresh session even if the filesystem
+comes from the instance cache. Borrowed connectors remain open and must be
+used on their original event loop.
 
 Concurrent async operations are also used internally for bulk operations
 such as ``pipe/cat``, ``get/put``, ``cp/mv/rm``. The async calls are

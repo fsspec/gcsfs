@@ -56,8 +56,8 @@ from .telemetry.wrapper import (
 from .utils import as_byte_buffer, is_empty_range
 from .zb_hns_utils import (
     DEFAULT_CONCURRENCY,
+    DEFAULT_TEARDOWN_TIMEOUT_SECONDS,
     MAX_PREFETCH_SIZE,
-    _defer_task,
     _on_loop_thread,
 )
 
@@ -601,124 +601,149 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _get_threshold_for_disk_reads(self, bucket):
         return 100 * 1024 * 1024
 
-    # Weakref cleanup is best-effort. Route cleanup to the session's owning loop
-    # when it is still running, and fall back to closing owned connectors if
-    # the loop is stopped or does not start cleanup within 0.1s. Async callers
-    # that own the loop should await aclose_session before shutting it down.
     @staticmethod
-    def _close_session_on_loop(
-        target_loop, session: aiohttp.ClientSession, current_loop
-    ):
-        if not target_loop.is_running():
-            return False
-        if current_loop is target_loop:
-            try:
-                _defer_task(
-                    target_loop,
-                    session.close(),
-                    description="GCS HTTP session close",
+    def _force_close_session(session):
+        # A synchronous finalizer cannot always await transport shutdown.
+        # Never close a connector borrowed from another session.
+        if not getattr(session, "connector_owner", True):
+            session.detach()
+            return
+        connector = getattr(session, "_connector", None)
+        if connector is None:
+            return
+        owner = getattr(session, "_loop", None)
+        if owner is not None and owner.is_running() and not _on_loop_thread(owner):
+            # A stopping loop can still enforce thread affinity. Closing a
+            # live transport here queues callbacks on the wrong thread.
+            if any(
+                getattr(connector, attr, None)
+                for attr in (
+                    "_conns",
+                    "_acquired",
+                    "_waiters",
+                    "_cleanup_closed_transports",
+                    "_resolve_host_tasks",
+                    "_throttle_dns_futures",
                 )
-                return True
-            except RuntimeError as exc:
-                if not target_loop.is_closed():
-                    logger.warning("GCS HTTP session close failed to schedule: %s", exc)
-                return False
-
-        started = threading.Event()
-        done = threading.Event()
-
-        def _schedule_close():
-            if session.closed:
-                started.set()
-                done.set()
-                return
-            try:
-                task = _defer_task(
-                    target_loop,
-                    session.close(),
-                    description="GCS HTTP session close",
-                )
-            except RuntimeError as exc:
-                if not target_loop.is_closed():
-                    logger.warning("GCS HTTP session close failed to schedule: %s", exc)
-                done.set()
-                return
-            started.set()
-
-            def _finish(_fut):
-                done.set()
-
-            task.add_done_callback(_finish)
-
-        try:
-            target_loop.call_soon_threadsafe(_schedule_close)
-        except RuntimeError as exc:
-            if not target_loop.is_closed():
-                logger.warning("GCS HTTP session close failed to schedule: %s", exc)
-            return False
-        if done.wait(0.1):
-            return session.closed
-        # If target_loop already began running session.close(), let it finish
-        # instead of closing the connector concurrently from this thread.
-        return started.is_set()
+            ):
+                try:
+                    owner.call_soon_threadsafe(
+                        GCSFileSystem._force_close_session, session
+                    )
+                except RuntimeError:
+                    if owner.is_running():
+                        return
+                else:
+                    # Queued does not mean closed. Keep the connector available
+                    # for explicit cleanup if the owner never runs the callback.
+                    return
+        if owner is not None and owner.is_closed():
+            # Future.cancel() marks a waiter cancelled before it tries to post
+            # callbacks to the closed loop. One failed post must not interrupt
+            # aiohttp before it closes the connector and the other waiters.
+            for attr in ("_waiters", "_throttle_dns_futures"):
+                for waiters in getattr(connector, attr, {}).values():
+                    for waiter in waiters:
+                        with contextlib.suppress(RuntimeError):
+                            waiter.cancel()
+        connector._close()
 
     @staticmethod
     def close_session(loop, session: aiohttp.ClientSession, asynchronous=False):
+        """Best-effort cleanup. Await aclose_session() before stopping the loop."""
         if session is None or session.closed:
             return
-        force_close = False
         try:
-            current_loop = asyncio.get_running_loop()
+            current = asyncio.get_running_loop()
         except RuntimeError:
-            current_loop = None
-        owner = getattr(session, "_loop", None)
-        if sys.is_finalizing():
-            force_close = True
-        elif owner is not None:
-            if not GCSFileSystem._close_session_on_loop(owner, session, current_loop):
-                force_close = True
-        elif loop:
-            # an explicit loop was set
-            if not GCSFileSystem._close_session_on_loop(loop, session, current_loop):
-                force_close = True
-        elif current_loop is not None and current_loop.is_running() and asynchronous:
-            # running in a concurrent context
+            current = None
+        owner = getattr(session, "_loop", None) or loop
+        if owner is None:
+            owner = (current if asynchronous else None) or asyn.loop[0]
+
+        def stopping():
+            # asyncio keeps is_running() true while finishing the last batch.
+            return not owner.is_running() or getattr(owner, "_stopping", False)
+
+        # On the owner thread a finalizer cannot block or rely on another
+        # loop turn. Start closing the connector now, before stop() can
+        # strand an unstarted task. Explicit aclose_session() awaits the drain.
+        if (
+            sys.is_finalizing()
+            or owner is None
+            or stopping()
+            or (current is owner and getattr(session, "_connector", None) is not None)
+        ):
+            GCSFileSystem._force_close_session(session)
+            return
+
+        done = threading.Event()
+
+        def finish():
             try:
-                _defer_task(
-                    current_loop,
-                    session.close(),
-                    description="GCS HTTP session close",
-                )
-            except RuntimeError as exc:
-                if not current_loop.is_closed():
-                    logger.warning("GCS HTTP session close failed to schedule: %s", exc)
-                force_close = True
-        elif asyn.loop[0] is not None and asyn.loop[0].is_running():
-            if not GCSFileSystem._close_session_on_loop(
-                asyn.loop[0], session, current_loop
-            ):
-                force_close = True
-        else:
-            force_close = True
-        if force_close:
-            # during shutdown, this is the fallback
-            if not getattr(session, "connector_owner", True):
-                detach = getattr(session, "detach", None)
-                if callable(detach):
-                    detach()
+                if not session.closed:
+                    GCSFileSystem._force_close_session(session)
+            finally:
+                done.set()
+
+        async def close_on_owner():
+            try:
+                async with asyncio.timeout(DEFAULT_TEARDOWN_TIMEOUT_SECONDS):
+                    await session.close()
+            except Exception:
+                logger.warning("GCS HTTP session close failed", exc_info=True)
+            finally:
+                finish()
+
+        def on_done(task):
+            # asyncio.run() can cancel a task before its first instruction,
+            # in which case close_on_owner's finally block never executes.
+            if task.cancelled() and not done.is_set():
+                finish()
+
+        def schedule():
+            if session.closed:
+                done.set()
                 return
-            connector = getattr(session, "_connector", None)
-            if connector is not None:
-                # close after loop is dead
-                connector._close()
+            # stop() may have run since the callback was queued.
+            if stopping():
+                finish()
+                return
+            # A process-wide task registry would retain the loop if it
+            # stopped between completion and the task's done callbacks.
+            coro = close_on_owner()
+            try:
+                task = owner.create_task(coro)
+                task.add_done_callback(on_done)
+            except RuntimeError:
+                coro.close()
+                finish()
+
+        if current is owner:
+            # Session implementations without an aiohttp connector.
+            schedule()
+            return
+        try:
+            owner.call_soon_threadsafe(schedule)
+        except RuntimeError:
+            GCSFileSystem._force_close_session(session)
+            return
+        # Preserve synchronous cleanup for the usual fsspecIO path. A busy
+        # owner may still service the callback after this bounded wait.
+        if not done.wait(0.1) and not owner.is_running() and not session.closed:
+            GCSFileSystem._force_close_session(session)
+
+    async def aclose(self):
+        """Release async clients on their owning loop after all requests finish."""
+        await self.aclose_session()
 
     async def aclose_session(self):
         """Close the HTTP session before stopping the owning event loop.
 
         Await this on the loop that opened the session, after all requests
-        using this filesystem have finished. Clears the session reference so
-        any later request opens a fresh session on its active event loop.
-        Borrowed connectors remain open.
+        using this filesystem have finished. With the default connector,
+        the next HTTP request opens a new session. Borrowed connectors
+        remain open.
         """
         session = self._session
         if session is None:
@@ -736,10 +761,19 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             finalizer.detach()
         if session.closed:
             return
-        await session.close()
+        try:
+            timeout = self.timeout or DEFAULT_TEARDOWN_TIMEOUT_SECONDS
+            async with asyncio.timeout(timeout):
+                await session.close()
+        except (Exception, asyncio.CancelledError):
+            # The finalizer was detached before yielding. Clean up only the
+            # old session, even if a concurrent request opened a replacement.
+            if not session.closed:
+                self._force_close_session(session)
+            raise
 
     async def _set_session(self):
-        if self._session is not None and self._session.closed:
+        if getattr(self._session, "closed", False):
             self._session = None
             finalizer = getattr(self, "_session_finalizer", None)
             if finalizer is not None:
@@ -766,7 +800,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 finally:
                     if task.done() and self._ssl_context_task is task:
                         self._ssl_context_task = None
-                if self._session is not None and not self._session.closed:
+                if self._session is not None and not getattr(
+                    self._session, "closed", False
+                ):
                     return self._session
                 kwargs = {**kwargs, "connector": aiohttp.TCPConnector(ssl=ssl_context)}
             self._session = await get_client(**kwargs)

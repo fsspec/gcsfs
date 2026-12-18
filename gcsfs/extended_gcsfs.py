@@ -208,18 +208,33 @@ async def _get_mrd_size(mrd_or_pool):
 
 async def _close_pool(pool):
     """Close ``pool`` to completion even if the calling task is cancelled."""
-    close_task = asyncio.ensure_future(pool.close())
-    cancelled = False
-    while not close_task.done():
+    return await _wait_for_close(asyncio.ensure_future(pool.close()))
+
+
+async def _wait_for_close(task, timeout=None):
+    """Delay caller cancellation without resetting the shutdown deadline."""
+    loop = asyncio.get_running_loop()
+    deadline = None if timeout is None else loop.time() + timeout
+    cancelled = None
+    while not task.done():
+        # Check before yielding. Repeated cancellation can interrupt wait()
+        # every turn, even when its timeout has already elapsed.
+        remaining = None if deadline is None else deadline - loop.time()
+        if remaining is not None and remaining <= 0:
+            error = TimeoutError("Timed out waiting for filesystem shutdown")
+            if cancelled is not None:
+                raise cancelled from error
+            raise error
         try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        if not close_task.cancelled():
-            close_task.exception()
-        raise asyncio.CancelledError
-    return close_task.result()
+            # wait() leaves the child running and its result available below.
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+    if cancelled is not None:
+        if task.cancelled():
+            raise cancelled
+        raise cancelled from task.exception()
+    return task.result()
 
 
 def _parse_bool_flag(value, name):
@@ -355,7 +370,10 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         # RCU buckets (written over gRPC only with rcu_rapid_write).
         self.finalize_on_close = finalize_on_close
         self._grpc_client = None
+        self._grpc_loop = None
         self._storage_control_client = None
+        self._control_loop = None
+        self._aclose_task = None
         # Adds user-passed credentials to ExtendedGcsFileSystem to pass to gRPC/Storage Control clients.
         # We unwrap the nested credentials here because self.credentials is a GCSFS wrapper,
         # but the clients expect the underlying google.auth credentials object.
@@ -393,7 +411,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
     @staticmethod
     def _finalize_mrd_pool_cache(loop, cache):
         """Tear down the MRDPoolCache when ExtendedGcsFileSystem is garbage collected."""
-        if cache is None or getattr(cache, "_closed", False):
+        if cache is None or getattr(cache, "_closed", False) or not cache.has_pools:
             return
 
         try:
@@ -453,6 +471,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 client_info=ClientInfo(user_agent=f"{USER_AGENT}/{version}"),
                 client_options=client_options,
             )
+            self._grpc_loop = asyncio.get_running_loop()
         return self._grpc_client
 
     async def _get_control_plane_client(self):
@@ -486,9 +505,47 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             self._storage_control_client = storage_control_v2.StorageControlAsyncClient(
                 transport=transport
             )
+            self._control_loop = asyncio.get_running_loop()
         return self._storage_control_client
 
-    async def _close_resources(self):
+    async def aclose(self):
+        """Close idle downloaders, gRPC and HTTP before propagating cancellation."""
+        timeout = self.timeout or zb_hns_utils.DEFAULT_TEARDOWN_TIMEOUT_SECONDS
+        task = self._aclose_task
+        if task is None or task.done():
+            task = self._aclose_task = asyncio.create_task(self._aclose_clients())
+            task.add_done_callback(self._close_finished)
+        elif task.get_loop() is not asyncio.get_running_loop():
+            raise RuntimeError("aclose() must be awaited on the clients' event loop")
+        # Each of the four stages gets a timeout. Also bound the caller's
+        # wait if a transport ignores cancellation. A retry joins that task.
+        await _wait_for_close(task, timeout=4 * timeout)
+
+    def _close_finished(self, task):
+        if self._aclose_task is task:
+            self._aclose_task = None
+        # All callers may have timed out before a late failure.
+        if not task.cancelled():
+            task.exception()
+
+    async def _aclose_clients(self):
+        # Check ownership and open files immediately before starting the drain.
+        current = asyncio.get_running_loop()
+        owners = (
+            self._grpc_loop,
+            self._control_loop,
+            getattr(self._session, "_loop", None),
+        )
+        if any(loop is not None and loop is not current for loop in owners):
+            raise RuntimeError("aclose() must be awaited on the clients' event loop")
+        if self._mrd_pool_cache is not None and self._mrd_pool_cache.in_use:
+            raise RuntimeError("Close open downloaders before calling aclose()")
+        try:
+            await self._close_resources(reusable=True)
+        finally:
+            await super().aclose()
+
+    async def _close_resources(self, *, reusable=False):
         """
         Close gRPC clients, channels, and other resources.
 
@@ -496,23 +553,44 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         cache must be drained BEFORE the gRPC transport is closed. The storage
         control client owns a separate channel and is independent.
         """
-        if self._mrd_pool_cache is not None:
+        errors = []
+
+        async def close(resource, action):
             try:
-                await self._mrd_pool_cache.close()
-            except Exception as e:
-                logger.warning(f"Failed to close MRDPoolCache: {e}")
+                if reusable:
+                    timeout = (
+                        self.timeout or zb_hns_utils.DEFAULT_TEARDOWN_TIMEOUT_SECONDS
+                    )
+                    async with asyncio.timeout(timeout):
+                        await action()
+                else:
+                    await action()
+            except (Exception, asyncio.CancelledError) as exc:
+                if reusable:
+                    errors.append(exc)
+                    return False
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.warning("Failed to close %s: %s", resource, exc)
+            return True
+
+        cache = self._mrd_pool_cache
+        if cache is not None:
+            await close("MRDPoolCache", cache._drain if reusable else cache.close)
         if self._storage_control_client is not None:
-            try:
-                await self._storage_control_client.transport.close()
-            except Exception as e:
-                logger.warning(f"Failed to close storage_control_client: {e}")
-            self._storage_control_client = None
+            if await close(
+                "storage_control_client", self._storage_control_client.transport.close
+            ):
+                self._storage_control_client = None
+                self._control_loop = None
         if self._grpc_client is not None:
-            try:
-                await self._grpc_client.grpc_client.transport.close()
-            except Exception as e:
-                logger.warning(f"Failed to close grpc_client: {e}")
-            self._grpc_client = None
+            if await close(
+                "grpc_client", self._grpc_client.grpc_client.transport.close
+            ):
+                self._grpc_client = None
+                self._grpc_loop = None
+        if errors:
+            raise errors[0]
 
     async def _lookup_bucket_layout(self, bucket):
         if bucket in self._storage_layout_cache:
