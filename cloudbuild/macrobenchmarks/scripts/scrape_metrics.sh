@@ -35,6 +35,7 @@ if [ -n "${_CHECKPOINT_LOAD_PATH}" ] || [ "${_SEED_CHECKPOINT}" = "true" ]; then
 fi
 # Bucket whose read traffic monitoring.py reports as dataset_* columns.
 MONITORED_DATASET_BUCKET="$DATASET_BUCKET"
+ACCELERATOR="${_ACCELERATOR:-cpu}"
 case "${_WORKLOAD}" in
   adk-agent)
     # One row per scenario, so each scenario is its own BigQuery series.
@@ -48,7 +49,11 @@ case "${_WORKLOAD}" in
     MONITORED_DATASET_BUCKET=""
     ;;
   ray-data-ray-train-pytorch)
-    WORKLOAD_ID="${_WORKLOAD}"
+    if [[ "${ACCELERATOR}" == "gpu" || "${ACCELERATOR}" == "tpu" ]]; then
+      WORKLOAD_ID="${_WORKLOAD}-${ACCELERATOR}"
+    else
+      WORKLOAD_ID="${_WORKLOAD}"
+    fi
     PARSER_MODULE=metrics.parsers.ray_train
     PROFILE_ARGS=(--require-ray-metrics)
     # The strict profile derives exact write/restore sets from the observed
@@ -61,11 +66,25 @@ case "${_WORKLOAD}" in
     # Preserve 'hf-pytorch-lightning-cpu' as the stable workload_name ID in
     # BigQuery so historical time-series queries remain contiguous across the
     # directory rename to hf-datasets-pytorch-lightning.
-    WORKLOAD_ID="hf-pytorch-lightning-cpu"
+    if [[ "${ACCELERATOR}" == "gpu" || "${ACCELERATOR}" == "tpu" ]]; then
+      WORKLOAD_ID="hf-pytorch-lightning-${ACCELERATOR}"
+    else
+      WORKLOAD_ID="hf-pytorch-lightning-cpu"
+    fi
     PARSER_MODULE=metrics.parsers.hf
     PROFILE_ARGS=(--require-data-loading-metrics --require-data-wait-metrics)
     ;;
 esac
+LOGS_PROJECT="${CLUSTER_PROJECT:-${PROJECT_ID}}"
+PARSER_SCOPE_ARGS=()
+MONITORING_SCOPE_ARGS=()
+if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+  PARSER_SCOPE_ARGS=(--cluster-name "$CLUSTER_NAME" --namespace "$K8S_NAMESPACE")
+  if [[ -z "${MEASURED_NODE_NAMES:-}" ]]; then
+    echo "Warning: MEASURED_NODE_NAMES is empty in shared-cluster mode; skipping node capacity query (utilization columns will be N/A)."
+  fi
+  MONITORING_SCOPE_ARGS=(--namespace "$K8S_NAMESPACE" --node-names "${MEASURED_NODE_NAMES:-}")
+fi
 # Run the calculator over the current raw metrics into the summary file $1.
 run_calculate() {
   python3 -m metrics.calculate \
@@ -115,7 +134,8 @@ for ((attempt = 1; attempt <= SCRAPE_MAX_ATTEMPTS; attempt++)); do
   # through to the backoff like the ingestion-lag case, not abort the step via
   # set -e / the ERR trap. Guard it in a condition so a failure retries.
   if ! python3 -m "${PARSER_MODULE}" \
-      --run-id "$RUN_ID" --project "${PROJECT_ID}" \
+      --run-id "$RUN_ID" --project "$LOGS_PROJECT" \
+      "${PARSER_SCOPE_ARGS[@]}" \
       --start-time "$START_TIME" --end-time "$END_TIME" \
       --checkpoint-location "gs://$CHECKPOINT_BUCKET/checkpoints" \
       --out-dir "$RAW_DIR"; then
@@ -144,10 +164,12 @@ fi
 # metrics-complete summary already written above, so it's `|| true`/warn-only.
 sleep "${SYSTEM_METRICS_SETTLE_SECONDS:-900}"
 python3 -m metrics.monitoring \
-  --project "${PROJECT_ID}" --run-id "$RUN_ID" \
+  --project "${PROJECT_ID}" --metrics-project "$LOGS_PROJECT" \
+  --run-id "$RUN_ID" \
   --start-time "$START_TIME" --end-time "$END_TIME" \
   --checkpoint-bucket "$CHECKPOINT_BUCKET" --dataset-bucket "$MONITORED_DATASET_BUCKET" \
   --cluster "$CLUSTER_NAME" \
+  "${MONITORING_SCOPE_ARGS[@]}" \
   --out-dir "$RAW_DIR" || true
 run_calculate "$SUMMARY" \
   || echo "Warning: recompute with system metrics failed; uploading summary without them."

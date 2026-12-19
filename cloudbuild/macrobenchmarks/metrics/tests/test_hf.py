@@ -123,6 +123,29 @@ def test_accelerator_blocked_time():
     assert dl.accelerator_blocked_percent == 4.2
 
 
+def test_accelerator_blocked_time_scientific_notation():
+    # Fast GPU runs emit scientific notation (<1e-4) from Lightning's
+    # SimpleProfiler {:.5g} formatter.
+    lines = [
+        "| [_TrainingEpochLoop].train_dataloader_next | 0.00021251 | 3 | 0.00063752 | 5.7042e-05 |",
+        "| [_TrainingEpochLoop].train_dataloader_next | 1.2e-05 | 3 | 3.6e-05 | 2.1E-06 |",
+    ]
+    parsed = _parse(lines)
+    assert len(parsed.data_loading_metrics) == 2
+    assert parsed.data_loading_metrics[0].accelerator_blocked_time == pytest.approx(
+        0.00063752
+    )
+    assert parsed.data_loading_metrics[0].accelerator_blocked_percent == pytest.approx(
+        5.7042e-05
+    )
+    assert parsed.data_loading_metrics[1].accelerator_blocked_time == pytest.approx(
+        3.6e-05
+    )
+    assert parsed.data_loading_metrics[1].accelerator_blocked_percent == pytest.approx(
+        2.1e-06
+    )
+
+
 DATA_WAIT_SETUP_LINE = (
     "Data Wait : Rank : 3 : Fetch : 1 : Action : setup_train_dataloader : "
     "Duration : 12.500000 seconds : Total : 12.500000 seconds"
@@ -272,3 +295,47 @@ def test_build_filter_includes_all_patterns():
     for pattern in hf.ALL_PATTERNS:
         assert pattern in filter_str
     assert hf.CHECKPOINT_SIZE_PATTERN in hf.ALL_PATTERNS
+    assert "cluster_name" not in filter_str
+    assert "namespace_name" not in filter_str
+
+    scoped_filter = hf.build_filter(
+        project="p",
+        run_id="r",
+        start_time="2026-01-01T00:00:00Z",
+        end_time="2026-01-01T01:00:00Z",
+        cluster_name="c1",
+        namespace="ns1",
+    )
+    assert (
+        'resource.labels.cluster_name="c1" resource.labels.namespace_name="ns1"'
+        in scoped_filter
+    )
+
+
+def test_parse_entries_overwrites_orphaned_start_on_reattempt():
+    # An evicted attempt's unpaired start line must not poison the later
+    # attempt's save or restore duration when both fall in the log window.
+    stale_save_start = (
+        "Checkpoint Save : Rank: 0 : Step: 25 : Start time: 10.0 "
+        "seconds: Path: gs://b/ckpt/r/llama-00-25.ckpt"
+    )
+    stale_restore_start = (
+        "Checkpoint Restore Start : Rank : 0 : Start time: 5.0 "
+        "seconds : Path: gs://b/ckpt/r/llama-00-25.ckpt"
+    )
+    parsed = _parse(
+        [
+            stale_restore_start,
+            RESTORE_START,
+            RESTORE_END,
+            stale_save_start,
+            SAVE_START,
+            SAVE_END,
+        ]
+    )
+    assert len(parsed.restore_metrics[0]) == 1
+    assert parsed.restore_metrics[0][0].start_time == 50.0
+    assert parsed.restore_metrics[0][0].end_time == 58.0
+    assert len(parsed.write_metrics[0]) == 1
+    assert parsed.write_metrics[0][0].start_time == 100.0
+    assert parsed.write_metrics[0][0].end_time == 112.5

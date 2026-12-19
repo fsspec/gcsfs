@@ -57,8 +57,8 @@ skip_if_failed() {
 # only ever runs this exact binary. To bump: set HELM_VERSION and copy the
 # digest from https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum
 # (cross-check it against the GitHub release notes).
-HELM_VERSION="v4.3.2"
-HELM_SHA256="d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983"
+HELM_VERSION="v4.3.3"
+HELM_SHA256="6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656"
 
 # Put the pinned helm first on PATH. Downloads the release tarball, verifies it
 # against HELM_SHA256 and only then unpacks it; returns non-zero (with no new
@@ -281,13 +281,30 @@ EOF
   fi
 }
 
+# Authenticate kubectl to the target GKE cluster. In shared-cluster mode,
+# target CLUSTER_PROJECT / CLUSTER_LOCATION, scope the context to K8S_NAMESPACE,
+# and store Helm releases in ConfigMaps (no cluster-wide Secrets access needed).
+connect_cluster() {
+  local kubeconfig_dir
+  kubeconfig_dir=$(mktemp -d "${TMPDIR:-/tmp}/kubeconfig.XXXXXX") || return 1
+  export KUBECONFIG="${kubeconfig_dir}/config"
+  if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+    gcloud container clusters get-credentials "${CLUSTER_NAME}" --location="${CLUSTER_LOCATION}" --project="${CLUSTER_PROJECT}" || return 1
+    kubectl config set-context --current --namespace="${K8S_NAMESPACE}" || return 1
+    export HELM_DRIVER=configmap
+  else
+    gcloud container clusters get-credentials "${CLUSTER_NAME}" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}" || return 1
+  fi
+}
+
 shared_workload_helm_args() {
+  local acc="${1:-${_ACCELERATOR:-}}"
   SHARED_HELM_ARGS=(
     --set gcsfs.datasetPath="${RUN_DATASET_PATH:-${_DATASET_PATH}}"
     --set gcsfs.rcuRapidWrite="${RCU_RAPID_WRITE}"
     --set workload.modelId="${_MODEL_ID}"
     --set-string workload.image="${_IMAGE}"
-    --set workload.hfToken="${_HF_TOKEN}"
+    --set-string workload.hfToken="${_HF_TOKEN}"
     --set workload.nodes="${_NODES}"
     --set workload.ranksPerNode="${_RANKS_PER_NODE}"
     --set-literal workload.requirements="${_REQUIREMENTS}"
@@ -300,36 +317,422 @@ shared_workload_helm_args() {
     --set workload.dataloaderPrefetchFactor="${_DATALOADER_PREFETCH_FACTOR}"
     --set workload.dataloaderWorkers="${_DATALOADER_WORKERS}"
     --set workload.torchDistributedTimeoutSeconds="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}}"
-    --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"
     --set serviceAccount=default
   )
+  if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+    # Replace values_base.yaml's nodeSelector map via --set-json (Helm leaves
+    # null values intact when overriding -f files without a chart values.yaml).
+    SHARED_HELM_ARGS+=(
+      --set accelerator="${acc}"
+      --set gpu.gpusPerNode="${_GPUS_PER_NODE:-8}"
+      --set-json 'nodeSelector={}'
+      --set "nodeSelector.node\.kubernetes\.io/instance-type=${_MACHINE_TYPE}"
+      --set "nodeSelector.topology\.kubernetes\.io/zone=${_ZONE}"
+      --set-string kueueQueue="${_KUEUE_QUEUE:-}"
+      --set-string declaredDurationMinutes="${DECLARED_DURATION_MINUTES:-}"
+      # Backstop for a build that is cancelled or times out (no cleanup-helm):
+      # the Job stops itself 10 minutes after the pipeline's own run timeout
+      # would have. Kubernetes restarts this clock when a suspended Job
+      # resumes, so queue time and earlier evicted attempts do not count.
+      --set activeDeadlineSeconds="$(( ${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}} + 600 ))"
+      --set-string gpu.rdmaClaimTemplate="${_GPU_RDMA_CLAIM_TEMPLATE:-}"
+      --set-string workload.hostCachePath=""
+      --set workload.exclusiveNode=true
+      --set-string "jobsetLabels.gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}"
+    )
+    if [[ "${_WORKLOAD}" == "ray-data-ray-train-pytorch" ]]; then
+      # Evicted Ray JobSets are re-admitted with the same RUN_ID/SEED_RELEASE;
+      # clear any partial run directory from a prior attempt before starting.
+      SHARED_HELM_ARGS+=(--set workload.overwriteExistingRun=true)
+    fi
+    if [[ "${acc}" == "tpu" ]]; then
+      SHARED_HELM_ARGS+=(
+        --set-string tpu.accelerator="${_TPU_ACCELERATOR:-}"
+        --set-string tpu.topology="${_TPU_TOPOLOGY:-}"
+        --set-string tpu.priority="${_TPU_PRIORITY:-}"
+        --set tpu.chipsPerNode="${_TPU_CHIPS_PER_NODE:-4}"
+      )
+    fi
+  else
+    SHARED_HELM_ARGS+=(
+      --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"
+    )
+  fi
 }
 
-# Poll a JobSet until it reports Completed (return 0) or Failed/timeout (record
-# the failure in the ledger, dump diagnostics, return 1). Shared by the
-# seed-checkpoint and run-workload steps so the polling loop lives in one place.
-# Usage: wait_for_jobset <jobset-name> <step-id>
-wait_for_jobset() {
-  local jobset="$1" step="$2" complete failed i
-  local timeout_seconds="${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}}"
-  local max_iterations=$(( (timeout_seconds + 29) / 30 ))
-  echo "Waiting for JobSet $jobset to complete (timeout: ${timeout_seconds}s, up to ${max_iterations} checks)..."
-  for ((i = 1; i <= max_iterations; i++)); do
-    complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
-    failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
-    if [ "$complete" = "True" ]; then echo "JobSet $jobset completed."; return 0; fi
-    if [ "$failed" = "True" ]; then
-      echo "JobSet $jobset failed."
-      kubectl describe jobset "$jobset" || true
-      kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
-      record_failure "$step"
+# Validate a comma-separated list of key=value seed-pool taints and set
+# SEED_TOLERATIONS_JSON to the matching Kubernetes toleration list (Equal /
+# NoSchedule). Clears SEED_TOLERATIONS_JSON and returns 0 when empty; prints an
+# ERROR naming the bad item and returns 1 on invalid input.
+seed_tolerations_json() {
+  local LC_ALL=C raw="$1"
+  SEED_TOLERATIONS_JSON=""
+  if [[ -z "${raw}" ]]; then
+    return 0
+  fi
+  local dns_sub_re='^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+  local name_re='^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$'
+  local rest="${raw}," item key val prefix name
+  local json="[" sep=""
+  while [[ -n "${rest}" ]]; do
+    item="${rest%%,*}"
+    rest="${rest#*,}"
+    if [[ -z "${item}" ]]; then
+      echo "ERROR: _SEED_TOLERATIONS contains an empty item (got '${raw}')."
       return 1
     fi
-    sleep 30
+    if [[ "${item}" != *=* ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' must have the form key=value."
+      return 1
+    fi
+    key="${item%%=*}"
+    val="${item#*=}"
+    if [[ "${val}" == *=* ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' must contain exactly one '='."
+      return 1
+    fi
+    if [[ "${key}" == */* ]]; then
+      prefix="${key%%/*}"
+      name="${key#*/}"
+      if [[ "${name}" == */* ]] || (( ${#prefix} < 1 || ${#prefix} > 253 )) || ! [[ "${prefix}" =~ ${dns_sub_re} ]]; then
+        echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid key prefix '${prefix}'."
+        return 1
+      fi
+    else
+      name="${key}"
+    fi
+    if (( ${#name} < 1 || ${#name} > 63 )) || ! [[ "${name}" =~ ${name_re} ]]; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid key name '${name}'."
+      return 1
+    fi
+    if [[ -n "${val}" ]] && { (( ${#val} > 63 )) || ! [[ "${val}" =~ ${name_re} ]]; }; then
+      echo "ERROR: _SEED_TOLERATIONS item '${item}' has an invalid value '${val}'."
+      return 1
+    fi
+    json+="${sep}{\"key\":\"${key}\",\"operator\":\"Equal\",\"value\":\"${val}\",\"effect\":\"NoSchedule\"}"
+    sep=","
   done
-  echo "Timed out waiting for JobSet $jobset to complete after ${timeout_seconds}s."
+  SEED_TOLERATIONS_JSON="${json}]"
+}
+
+# Build SHARED_HELM_ARGS for the seed-checkpoint JobSet. In shared-cluster mode,
+# seeds run on a CPU node pool (no GPUs, TPUs, or RDMA) and tag the target
+# accelerator so checkpoint format matches the measured run.
+seed_workload_helm_args() {
+  if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+    shared_workload_helm_args cpu
+    SHARED_HELM_ARGS+=(
+      --set workload.nodes="${_SEED_NODES}"
+      --set workload.ranksPerNode="${_SEED_RANKS_PER_NODE}"
+      --set "nodeSelector.node\.kubernetes\.io/instance-type=${_SEED_MACHINE_TYPE}"
+      --set-string gpu.rdmaClaimTemplate=""
+    )
+    if [[ -n "${_ACCELERATOR:-}" && "${_ACCELERATOR}" != "cpu" ]]; then
+      SHARED_HELM_ARGS+=(
+        --set-string workload.seedTargetAccelerator="${_ACCELERATOR}"
+      )
+    fi
+    if [[ -n "${_SEED_TOLERATIONS:-}" ]]; then
+      seed_tolerations_json "${_SEED_TOLERATIONS}" || return 1
+      SHARED_HELM_ARGS+=(
+        --set-json "extraTolerations=${SEED_TOLERATIONS_JSON}"
+      )
+    fi
+  else
+    shared_workload_helm_args
+  fi
+}
+
+# Uninstall a Helm release. In shared-cluster mode, use foreground cascading
+# deletion and wait so accelerator pods terminate cleanly (never force-deleted).
+uninstall_release() {
+  local name="$1"
+  shift
+  if [[ "${SHARED_CLUSTER:-false}" == "true" || -n "${_CLUSTER:-}" ]]; then
+    helm_uninstall_retry "$name" --cascade=foreground --wait --timeout 10m
+  else
+    helm_uninstall_retry "$@" "$name"
+  fi
+}
+
+# Retry helm uninstall up to 3 times on transient API/webhook errors while
+# treating an already-deleted release ("not found") as done. Always returns 0;
+# a release it could not remove is reported as an ERROR line on stderr.
+helm_uninstall_retry() {
+  local out rc attempt
+  for attempt in 1 2 3; do
+    if out=$(helm uninstall "$@" 2>&1); then
+      [[ -n "$out" ]] && printf '%s\n' "$out"
+      return 0
+    else
+      rc=$?
+    fi
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    if printf '%s\n' "$out" | grep -qiE 'release: not found|not found'; then
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      echo "helm uninstall $* failed (attempt ${attempt}/3, rc=${rc}); retrying in 5s..." >&2
+      sleep 5
+    fi
+  done
+  # Best-effort for every caller, so say plainly that the release is still there.
+  echo "ERROR: helm uninstall $* still failed after 3 attempts (rc=${rc}); the release may be left on the cluster, and a JobSet it owns keeps its place in the queue or keeps running." >&2
+  return 0
+}
+
+_fail_wait_jobset() {
+  local jobset="$1" step="$2" msg="$3" uninstall="${4:-false}"
+  echo "$msg"
   kubectl describe jobset "$jobset" || true
   kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
+  if [[ "$uninstall" == "true" ]]; then
+    uninstall_release "$jobset" || true
+  fi
   record_failure "$step"
   return 1
+}
+
+# Read the pods of a completed JobSet. They belong to the final attempt only:
+# suspending a JobSet (a Kueue eviction) deletes its running pods, and
+# re-admission creates new ones.
+# Sets MEASURED_NODE_NAMES (comma-separated, deduplicated). When start_time_file
+# is given, moves it to the earliest pod start time, so the metrics window
+# covers the final attempt even when an eviction and re-admission fell between
+# two polls of wait_for_jobset and were never seen.
+# Never fails the step: a listing error (after 3 attempts) or missing start
+# times is reported on stderr and start_time_file keeps its poll-based value.
+# Usage: capture_final_attempt_pods <jobset-name> [<start-time-file>]
+capture_final_attempt_pods() {
+  local jobset="$1" start_time_file="${2:-}" pods="" attempt node started earliest=""
+  MEASURED_NODE_NAMES=""
+  for attempt in 1 2 3; do
+    if pods=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" \
+        -o jsonpath='{range .items[*]}{.spec.nodeName}{"|"}{.status.startTime}{"\n"}{end}') \
+        && [[ -n "$pods" ]]; then
+      break
+    fi
+    pods=""
+    if (( attempt < 3 )); then
+      sleep 5
+    fi
+  done
+  if [[ -z "$pods" ]]; then
+    echo "WARNING: could not list the pods of JobSet ${jobset} after 3 attempts; node names are unknown (utilization columns will be N/A) and the metrics window keeps its poll-based start." >&2
+    return 0
+  fi
+  MEASURED_NODE_NAMES=$(printf '%s\n' "$pods" | cut -d'|' -f1 | awk 'NF && !seen[$0]++' | paste -sd, -)
+  while IFS='|' read -r node started; do
+    # RFC 3339 UTC timestamps of equal length order as plain strings.
+    if [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+        && [[ -z "$earliest" || "$started" < "$earliest" ]]; then
+      earliest="$started"
+    fi
+  done <<< "$pods"
+  if [[ -z "$start_time_file" ]]; then
+    return 0
+  fi
+  if [[ -z "$earliest" ]]; then
+    echo "WARNING: the pods of JobSet ${jobset} report no start time; the metrics window keeps its poll-based start." >&2
+    return 0
+  fi
+  printf '%s\n' "$earliest" > "$start_time_file"
+  echo "Metrics window starts at ${earliest}, the earliest pod start of JobSet ${jobset}'s final attempt."
+}
+
+# Maximum number of Kueue evictions tolerated per JobSet in shared-cluster mode
+# before failing the step. Overridable via environment for tests.
+MAX_EVICTIONS="${MAX_EVICTIONS:-5}"
+
+# Poll a JobSet until it reports Completed (return 0) or Failed/timeout/too many
+# evictions (record the failure in the ledger, dump diagnostics, return 1).
+# Shared by the seed-checkpoint and run-workload steps so the polling loop lives
+# in one place.
+# In CPU mode (SHARED_CLUSTER != true), runs the single-phase poll loop (no
+# queue phase, no eviction check, no helm uninstall, ignoring reserve_seconds
+# and start_time_file), also stopping once date +%s reaches BUILD_DEADLINE_EPOCH
+# when set.
+# In shared-cluster mode with BUILD_DEADLINE_EPOCH set, loops over:
+#   phase 1: wait for Kueue admission (.spec.suspend != true) up to
+#            BUILD_DEADLINE_EPOCH - reserve - run_timeout;
+#   phase 2: run up to min(run_timeout, BUILD_DEADLINE_EPOCH - reserve).
+# If Kueue evicts an admitted JobSet (.spec.suspend == true), returns to phase 1
+# up to MAX_EVICTIONS times; the next eviction (or any .status.restarts > 0 or
+# Failed condition) fails and uninstalls the release. When start_time_file is
+# given, stamps each admission's UTC time there (the last poll that still saw
+# the JobSet suspended); capture_final_attempt_pods then tightens it to the
+# final attempt's pod start time, which also covers an eviction no poll saw.
+# Usage: wait_for_jobset <jobset-name> <step-id> [<reserve-seconds>] [<start-time-file>]
+wait_for_jobset() {
+  local jobset="$1" step="$2" reserve_seconds="${3:-0}" start_time_file="${4:-}" complete failed i now
+  local timeout_seconds="${WORKLOAD_TIMEOUT_SECONDS:-${_WORKLOAD_TIMEOUT_SECONDS:-14400}}"
+  if [[ "${SHARED_CLUSTER:-false}" != "true" || -z "${BUILD_DEADLINE_EPOCH:-}" ]]; then
+    local max_iterations=$(( (timeout_seconds + 29) / 30 ))
+    echo "Waiting for JobSet $jobset to complete (timeout: ${timeout_seconds}s, up to ${max_iterations} checks)..."
+    for ((i = 1; i <= max_iterations; i++)); do
+      complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>/dev/null || echo "")
+      failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
+      if [ "$complete" = "True" ]; then echo "JobSet $jobset completed."; return 0; fi
+      if [ "$failed" = "True" ]; then
+        _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." false
+        return 1
+      fi
+      if [[ -n "${BUILD_DEADLINE_EPOCH:-}" ]]; then
+        now=$(date +%s)
+        if (( now >= BUILD_DEADLINE_EPOCH )); then
+          break
+        fi
+      fi
+      sleep 30
+    done
+    _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${timeout_seconds}s." false
+    return 1
+  fi
+
+  local hard_deadline=$(( BUILD_DEADLINE_EPOCH - reserve_seconds ))
+  local queue_deadline=$(( hard_deadline - timeout_seconds ))
+  local max_evictions="${MAX_EVICTIONS:-5}"
+  local evictions=0
+  local not_found_polls=0
+  local max_not_found_polls=3
+  local err_file
+  err_file=$(mktemp "${TMPDIR:-/tmp}/kubectl-err.XXXXXX")
+  local suspend restarts start_epoch run_deadline effective_timeout evicted
+  local last_suspended_epoch="" poll_not_found window_start_epoch
+  while true; do
+    while true; do
+      if suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>"$err_file"); then
+        not_found_polls=0
+        if [[ "$suspend" != "true" ]]; then
+          break
+        fi
+        failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
+        if [ "$failed" = "True" ]; then
+          rm -f "$err_file"
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed while suspended." true
+          return 1
+        fi
+      elif grep -qiE 'notfound|not found' "$err_file"; then
+        not_found_polls=$(( not_found_polls + 1 ))
+        if (( not_found_polls >= max_not_found_polls )); then
+          rm -f "$err_file"
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was deleted (NotFound)." true
+          return 1
+        fi
+      else
+        not_found_polls=0
+      fi
+      now=$(date +%s)
+      if [[ "$suspend" == "true" ]]; then
+        last_suspended_epoch=$now
+      fi
+      if (( now >= queue_deadline )); then
+        rm -f "$err_file"
+        echo "JobSet $jobset evictions: ${evictions}"
+        _fail_wait_jobset "$jobset" "$step" "Timed out waiting in the queue for JobSet $jobset" true
+        return 1
+      fi
+      sleep 30
+    done
+
+    start_epoch=$(date +%s)
+    if [[ -n "$start_time_file" ]]; then
+      if [[ -n "$last_suspended_epoch" ]]; then
+        # Anchor to the last poll where the JobSet was still suspended so logs
+        # emitted in the up-to-30s gap after admission are never clipped.
+        window_start_epoch=$last_suspended_epoch
+        date -u -d "@${window_start_epoch}" +%Y-%m-%dT%H:%M:%SZ > "$start_time_file"
+      elif (( evictions > 0 )) || [[ ! -s "$start_time_file" ]]; then
+        date -u -d "@${start_epoch}" +%Y-%m-%dT%H:%M:%SZ > "$start_time_file"
+      fi
+    fi
+    last_suspended_epoch=""
+    run_deadline=$(( start_epoch + timeout_seconds ))
+    if (( hard_deadline < run_deadline )); then
+      run_deadline=$hard_deadline
+    fi
+    effective_timeout=$(( run_deadline - start_epoch ))
+    if (( effective_timeout < 0 )); then
+      effective_timeout=0
+    fi
+    echo "Waiting for JobSet $jobset to complete (timeout: ${effective_timeout}s)..."
+    evicted=false
+    while true; do
+      poll_not_found=false
+      if complete=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Completed")].status}' 2>"$err_file"); then
+        not_found_polls=0
+      else
+        complete=""
+        if grep -qiE 'notfound|not found' "$err_file"; then
+          poll_not_found=true
+        else
+          not_found_polls=0
+        fi
+      fi
+      if [[ "$poll_not_found" == "true" ]]; then
+        not_found_polls=$(( not_found_polls + 1 ))
+        if (( not_found_polls >= max_not_found_polls )); then
+          rm -f "$err_file"
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was deleted (NotFound)." true
+          return 1
+        fi
+        now=$(date +%s)
+        if (( now >= run_deadline )); then
+          break
+        fi
+        sleep 30
+        continue
+      fi
+      failed=$(kubectl get jobset "$jobset" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || echo "")
+      if [ "$complete" = "True" ]; then
+        rm -f "$err_file"
+        echo "JobSet $jobset completed."
+        echo "JobSet $jobset evictions: ${evictions}"
+        return 0
+      fi
+      if [ "$failed" = "True" ]; then
+        rm -f "$err_file"
+        echo "JobSet $jobset evictions: ${evictions}"
+        _fail_wait_jobset "$jobset" "$step" "JobSet $jobset failed." true
+        return 1
+      fi
+      suspend=$(kubectl get jobset "$jobset" -o jsonpath='{.spec.suspend}' 2>/dev/null || echo "")
+      restarts=$(kubectl get jobset "$jobset" -o jsonpath='{.status.restarts}' 2>/dev/null || echo "")
+      if [[ "$restarts" =~ ^[0-9]+$ && "$restarts" -gt 0 ]]; then
+        rm -f "$err_file"
+        echo "JobSet $jobset evictions: ${evictions}"
+        _fail_wait_jobset "$jobset" "$step" "JobSet $jobset restarted after admission (restarts=${restarts})." true
+        return 1
+      fi
+      if [[ "$suspend" == "true" ]]; then
+        evictions=$(( evictions + 1 ))
+        if (( evictions > max_evictions )); then
+          rm -f "$err_file"
+          echo "JobSet $jobset evictions: ${evictions}"
+          _fail_wait_jobset "$jobset" "$step" "JobSet $jobset was evicted ${evictions} times (limit: ${max_evictions})." true
+          return 1
+        fi
+        echo "JobSet $jobset was evicted (${evictions}/${max_evictions}); returning to queue to wait for re-admission..."
+        last_suspended_epoch=$(date +%s)
+        evicted=true
+        break
+      fi
+      now=$(date +%s)
+      if (( now >= run_deadline )); then
+        break
+      fi
+      sleep 30
+    done
+    if [[ "$evicted" == "true" ]]; then
+      sleep 30
+      continue
+    fi
+    rm -f "$err_file"
+    echo "JobSet $jobset evictions: ${evictions}"
+    _fail_wait_jobset "$jobset" "$step" "Timed out waiting for JobSet $jobset to complete after ${effective_timeout}s." true
+    return 1
+  done
 }

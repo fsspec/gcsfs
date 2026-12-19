@@ -125,6 +125,24 @@ def _validate_rm_concurrency(concurrency):
         )
 
 
+def _align_resumable_chunksize(chunksize):
+    """Align a positive ``chunksize`` to a multiple of ``GCS_MIN_BLOCK_SIZE``."""
+    # GCS requires non-final resumable upload chunks to be multiples of 256 KiB.
+    if chunksize < GCS_MIN_BLOCK_SIZE:
+        warnings.warn(
+            f"Rounding chunksize {chunksize} up to GCS minimum block size "
+            f"{GCS_MIN_BLOCK_SIZE}."
+        )
+        return GCS_MIN_BLOCK_SIZE
+    aligned = (chunksize // GCS_MIN_BLOCK_SIZE) * GCS_MIN_BLOCK_SIZE
+    if aligned != chunksize:
+        warnings.warn(
+            f"Rounding chunksize {chunksize} down to {aligned} "
+            f"(a multiple of {GCS_MIN_BLOCK_SIZE})."
+        )
+    return aligned
+
+
 # Define allowed parameters for the GCS list API
 _VALID_LIST_PARAMS = {
     "delimiter",
@@ -441,8 +459,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         e.g., access control.
     token: None, dict or string
         (see description of authentication methods, above)
-    consistency: 'none', 'size', 'md5'
-        Check method when writing files. Can be overridden in open().
+    consistency: 'none', 'size', 'md5', 'crc32c'
+        Check method when writing files and on ``get``/``get_file`` downloads.
+        Can be overridden per call (for example, in ``open()`` or ``get_file()``).
     cache_timeout: float, seconds
         Cache expiration time in seconds for object metadata cache.
         Set cache_timeout <= 0 for no caching, None for no cache expiration.
@@ -817,8 +836,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _make_bucket_requester_pays(self, path, state=True):
         # this is really some form of setACL/chmod
         # perhaps should be automatic if gcs.requester_pays
+        path = path.rstrip("/")
         json = {"billing": {"requesterPays": state}}
-        await self._call("PATCH", f"b/{path}", json=json)
+        await self._call("PATCH", "b/{}", path, json=json)
 
     make_bucket_requester_pays = asyn.sync_wrapper(_make_bucket_requester_pays)
 
@@ -1306,7 +1326,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         bucket = bucket.rstrip("/")
         if "/" in bucket:
             return
-        await self._call("DELETE", "b/" + bucket, json_out=False)
+        await self._call("DELETE", "b/{}", bucket, json_out=False)
         self.invalidate_cache(bucket)
         self.invalidate_cache("")
         self.invalidate_storage_layout_cache(bucket)
@@ -1330,7 +1350,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         path = self._strip_protocol(path).rstrip("/")
         if "/" not in path:
             try:
-                out = await self._call("GET", f"b/{path}", json_out=True)
+                out = await self._call("GET", "b/{}", path, json_out=True)
                 out.update(size=0, type="directory")
             except OSError:
                 # GET bucket failed, try ls; will have no metadata
@@ -2007,6 +2027,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     rm = asyn.sync_wrapper(_rm)
 
+    @staticmethod
+    def _validate_upload_chunksize(chunksize):
+        """Check that ``chunksize`` is a positive integer and return it as ``int``."""
+        if (
+            isinstance(chunksize, bool)
+            or not isinstance(chunksize, numbers.Integral)
+            or chunksize < 1
+        ):
+            raise ValueError(f"chunksize must be a positive integer, got {chunksize!r}")
+        return int(chunksize)
+
     async def _pipe_file(
         self,
         path,
@@ -2021,7 +2052,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         kms_key_name=None,
         **kwargs,
     ):
-        # enforce blocksize should be a multiple of 2**18
+        chunksize = self._validate_upload_chunksize(chunksize)
         if content_type is None:
             content_type = "application/octet-stream"
         consistency = consistency or self.consistency
@@ -2049,6 +2080,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 if_generation_match=if_generation_match,
             )
         else:
+            if size > chunksize:
+                chunksize = _align_resumable_chunksize(chunksize)
             location = await initiate_upload(
                 self,
                 bucket,
@@ -2094,7 +2127,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         kms_key_name=None,
         **kwargs,
     ):
-        # enforce blocksize should be a multiple of 2**18
+        chunksize = self._validate_upload_chunksize(chunksize)
         if os.path.isdir(lpath):
             return
         if content_type is None:
@@ -2130,6 +2163,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 callback.absolute_update(size)
 
             else:
+                if size > chunksize:
+                    chunksize = _align_resumable_chunksize(chunksize)
                 location = await initiate_upload(
                     self,
                     bucket,
@@ -2540,6 +2575,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _get_file(self, rpath, lpath, callback=None, **kwargs):
         if os.path.isdir(lpath):
             return
+
+        # Check before the download's error cleanup can remove an existing file.
+        if kwargs.get("generation") is not None:
+            _, _, path_generation = self.split_path(rpath)
+            _coalesce_generation(kwargs["generation"], path_generation)
+            if path_generation is not None:
+                # The URL already includes this generation.
+                del kwargs["generation"]
 
         callback = callback or NoOpCallback()
 
@@ -3122,7 +3165,13 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
         # explicit.
         if self.mode != "rb":
             raise RuntimeError("Pickling a writeable file is not supported")
-        cache_type = None if self.cache_source == "default" else self.cache_type
+        cache_name = getattr(self.cache, "name", None)
+        if cache_name and cache_name != self.cache_type:
+            # The cache was replaced after open, e.g. blockcache:: opens with
+            # cache_type="none" and then installs an MMapCache: replay that cache.
+            cache_type = cache_name
+        else:
+            cache_type = None if self.cache_source == "default" else self.cache_type
         return fsspec.spec.reopen, (
             self.fs,
             self.path,

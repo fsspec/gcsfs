@@ -1,0 +1,157 @@
+"""Tests for hf-datasets-pytorch-lightning/helm_chart/launcher.sh."""
+
+from __future__ import annotations
+
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+WORKLOAD_DIR = Path(__file__).resolve().parents[1]
+LAUNCHER = WORKLOAD_DIR / "helm_chart" / "launcher.sh"
+
+
+def _write_exe(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _setup_launcher_env(
+    tmp_path: Path,
+    *,
+    include_nvidia_smi: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[dict[str, str], Path, Path]:
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    (config_dir / "requirements.txt").write_text("datasets>=5.2.0\n", encoding="utf-8")
+
+    pip_log = tmp_path / "pip_calls.log"
+    torchrun_env_log = tmp_path / "torchrun_env.log"
+
+    _write_exe(
+        stub_dir / "pip3",
+        f"""#!/bin/bash
+if [[ "$1" == "list" && "$2" == "--format=columns" ]]; then
+  printf 'Package             Version        Editable project location\\n'
+  printf -- '------------------- -------------- -------------------------\\n'
+  printf 'torch               2.99.0a0+nv    /opt/pytorch\\n'
+  printf 'nvidia-nccl-cu13    2.30.7\\n'
+  printf 'requests            2.0\\n'
+  exit 0
+fi
+printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
+""",
+    )
+    _write_exe(
+        stub_dir / "torchrun",
+        f"""#!/bin/bash
+printf 'ACCELERATOR=%s\\n' "${{ACCELERATOR:-}}" > "{torchrun_env_log}"
+printf 'NCCL_DEBUG=%s\\n' "${{NCCL_DEBUG:-}}" >> "{torchrun_env_log}"
+printf 'LOCAL_MODEL_PATH=%s\\n' "${{LOCAL_MODEL_PATH:-}}" >> "{torchrun_env_log}"
+printf 'ARGS=%s\\n' "$*" >> "{torchrun_env_log}"
+""",
+    )
+    for name in ("gcloud", "curl"):
+        _write_exe(stub_dir / name, "#!/bin/bash\nexit 0\n")
+    if include_nvidia_smi:
+        _write_exe(stub_dir / "nvidia-smi", "#!/bin/bash\nexit 0\n")
+
+    env = {
+        "PATH": f"{stub_dir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "JOB_COMPLETION_INDEX": "0",
+        "NNODES": "1",
+        "MASTER_ADDR": "localhost",
+        "MASTER_PORT": "1",
+        "PYTHON_MAIN": "x.py",
+        "MODEL_ID": str(tmp_path / "local-model"),
+        "WORKLOAD_CONFIG_DIR": str(config_dir),
+    }
+    if extra_env:
+        env.update(extra_env)
+    return env, pip_log, torchrun_env_log
+
+
+def _read_pip_calls(pip_log: Path) -> list[tuple[str, str]]:
+    if not pip_log.exists():
+        return []
+    calls = []
+    for line in pip_log.read_text(encoding="utf-8").splitlines():
+        argv, _, constraint = line.partition("\tPIP_CONSTRAINT=")
+        calls.append((argv, constraint))
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "include_nvidia_smi", "expect_nccl"),
+    [
+        ({"ACCELERATOR": "gpu", "REQUIREMENTS": "gcsfs"}, True, True),
+        ({"ACCELERATOR": "cpu", "SEED_TARGET_ACCELERATOR": "gpu"}, False, False),
+    ],
+    ids=["gpu", "cpu-seed-for-gpu"],
+)
+def test_launcher_pins_image_torch_and_skips_cpu_index(
+    tmp_path, extra_env, include_nvidia_smi, expect_nccl
+):
+    image_pins = tmp_path / "image-pins.txt"
+    env, pip_log, torchrun_env_log = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=include_nvidia_smi,
+        extra_env=extra_env,
+    )
+    res = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+
+    pip_calls = _read_pip_calls(pip_log)
+    assert pip_calls, "expected pip3 install calls"
+    for argv, constraint in pip_calls:
+        assert "download.pytorch.org/whl/cpu" not in argv
+        assert constraint == str(image_pins)
+
+    pins = image_pins.read_text(encoding="utf-8").splitlines()
+    assert pins == ["torch==2.99.0a0+nv", "nvidia-nccl-cu13==2.30.7"]
+    assert all(" @ " not in line for line in pins)
+
+    if expect_nccl:
+        assert "NCCL_DEBUG=WARN" in torchrun_env_log.read_text(encoding="utf-8")
+
+
+def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
+    image_pins = tmp_path / "image-pins.txt"
+    env, pip_log, torchrun_env_log = _setup_launcher_env(
+        tmp_path,
+        include_nvidia_smi=False,
+    )
+    res = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "ACCELERATOR=cpu" in torchrun_env_log.read_text(encoding="utf-8")
+
+    pip_calls = _read_pip_calls(pip_log)
+    assert pip_calls[0] == (
+        "install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch",
+        "",
+    )
+    assert (
+        pip_calls[1][0]
+        == f"install --no-cache-dir -r {env['WORKLOAD_CONFIG_DIR']}/requirements.txt"
+    )
+    assert not image_pins.exists()

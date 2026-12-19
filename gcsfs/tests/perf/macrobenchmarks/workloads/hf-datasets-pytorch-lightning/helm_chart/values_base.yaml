@@ -9,12 +9,30 @@
 # (fewer total ranks -> lower aggregate GCS throughput, but per-rank IO -- the
 # thing under test -- is unchanged).
 
+# Accelerator type: cpu (default) or gpu.
+accelerator: cpu
+# Kueue LocalQueue name for shared-cluster scheduling (empty disables Kueue).
+kueueQueue: ""
+# Pod template label declared-duration-minutes (empty omits the label).
+declaredDurationMinutes: ""
+# Job activeDeadlineSeconds. Empty or 0 omits the deadline; the shared-cluster
+# pipeline sets it just above its run timeout.
+activeDeadlineSeconds: ""
+# Extra labels added to the JobSet metadata.labels.
+jobsetLabels: {}
+# Extra Kubernetes toleration objects appended to pod spec.tolerations.
+extraTolerations: []
+
+gpu:
+  gpusPerNode: 8
+  # DRA ResourceClaimTemplate name for RDMA NICs (empty disables DRA).
+  rdmaClaimTemplate: ""
+
 # Pins workloads to the c4-standard-192 node pool created by the run pipeline.
 nodeSelector:
   cloud.google.com/gke-nodepool: c4-standard-192
 
 serviceAccount: default
-namespace: default
 workload_launcher: launcher.sh
 
 workload:
@@ -24,6 +42,10 @@ workload:
   nodes: 2
   ranksPerNode: 4
   singlePodPerNode: true
+  # When true, labels pods with gcsfs-macrobench/exclusive-node="true" and adds
+  # a cross-namespace hostname anti-affinity term against that label so pods of
+  # different runs never share a node on a shared cluster.
+  exclusiveNode: false
   steps: 100
   # Passes over the dataset. Binds only if steps: -1.
   epochs: 3
@@ -62,6 +84,8 @@ workload:
   dataParallelSize: 2
   # Per-step simulated compute time in seconds (stands in for GPU compute).
   simulatedStepComputeSeconds: 1.0
+  # Optional target accelerator ("" or "gpu") when seeding on CPU.
+  seedTargetAccelerator: ""
   # Packages installed/overridden for the run (gcsfs under test and/or a custom
   # lightning build, etc.); fed to the launcher REQUIREMENTS install (runs last,
   # so it overrides requirements.txt pins).

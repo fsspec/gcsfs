@@ -9,7 +9,7 @@ trap 'record_failure run-workload' ERR
 skip_if_failed
 source "${BUILD_VARS_FILE}"
 install_helm
-gcloud container clusters get-credentials "$CLUSTER_NAME" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}"
+connect_cluster
 CHART="gcsfs/tests/perf/macrobenchmarks/workloads/${_WORKLOAD}/helm_chart"
 # Restore precedence: an external checkpoint wins; otherwise, when seeding is on,
 # restore the per-run seed produced by the seed-checkpoint step. Empty => fresh
@@ -44,10 +44,20 @@ helm install "$RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   --set workload.gradAccum="${_GRAD_ACCUM}" \
   --set workload.simulatedStepComputeSeconds="${_SIMULATED_STEP_COMPUTE_SECONDS}" \
   --set-string workload.scenario="${_SCENARIO:-}"
-if ! wait_for_jobset "$RUN_ID" run-workload; then
+if ! wait_for_jobset "$RUN_ID" run-workload 2700 "${WORKSPACE_DIR}/start_time.txt"; then
   exit 1
 fi
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${WORKSPACE_DIR}/end_time.txt"
+if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+  # Only the final attempt's pods are left, so they give both the measured
+  # nodes and the start of the metrics window (see capture_final_attempt_pods).
+  capture_final_attempt_pods "$RUN_ID" "${WORKSPACE_DIR}/start_time.txt"
+else
+  MEASURED_NODE_NAMES=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${RUN_ID}" \
+    -o jsonpath='{.items[*].spec.nodeName}' 2>/dev/null \
+    | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd, - || true)
+fi
+printf 'export MEASURED_NODE_NAMES=%q\n' "${MEASURED_NODE_NAMES}" >> "${BUILD_VARS_FILE}"
 # z rows measure RAPID saves; helper skips if no checkpoint was written (possible on short Ray runs).
 if [ "${RCU_STATE}" = "z" ]; then
   verify_written_as_rapid "gs://${CHECKPOINT_BUCKET}/checkpoints/"
