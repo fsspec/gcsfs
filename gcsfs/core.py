@@ -124,6 +124,24 @@ def _validate_rm_concurrency(concurrency):
         )
 
 
+def _align_resumable_chunksize(chunksize):
+    """Align a positive ``chunksize`` to a multiple of ``GCS_MIN_BLOCK_SIZE``."""
+    # GCS requires non-final resumable upload chunks to be multiples of 256 KiB.
+    if chunksize < GCS_MIN_BLOCK_SIZE:
+        warnings.warn(
+            f"Rounding chunksize {chunksize} up to GCS minimum block size "
+            f"{GCS_MIN_BLOCK_SIZE}."
+        )
+        return GCS_MIN_BLOCK_SIZE
+    aligned = (chunksize // GCS_MIN_BLOCK_SIZE) * GCS_MIN_BLOCK_SIZE
+    if aligned != chunksize:
+        warnings.warn(
+            f"Rounding chunksize {chunksize} down to {aligned} "
+            f"(a multiple of {GCS_MIN_BLOCK_SIZE})."
+        )
+    return aligned
+
+
 # Define allowed parameters for the GCS list API
 _VALID_LIST_PARAMS = {
     "delimiter",
@@ -817,8 +835,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _make_bucket_requester_pays(self, path, state=True):
         # this is really some form of setACL/chmod
         # perhaps should be automatic if gcs.requester_pays
-        # A trailing slash is not part of the bucket name: quoting it would send
-        # "<bucket>%2F" and GCS answers 404.
+        # A trailing slash is not part of the bucket name, and a "gs://" prefix is
+        # not either: quoting either one would send a bucket name GCS does not have.
         path = self._strip_protocol(path).rstrip("/")
         json = {"billing": {"requesterPays": state}}
         await self._call("PATCH", "b/{}", path, json=json)
@@ -1996,6 +2014,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     rm = asyn.sync_wrapper(_rm)
 
+    @staticmethod
+    def _validate_upload_chunksize(chunksize):
+        """Check that ``chunksize`` is a positive integer and return it as ``int``."""
+        if (
+            isinstance(chunksize, bool)
+            or not isinstance(chunksize, numbers.Integral)
+            or chunksize < 1
+        ):
+            raise ValueError(f"chunksize must be a positive integer, got {chunksize!r}")
+        return int(chunksize)
+
     async def _pipe_file(
         self,
         path,
@@ -2010,7 +2039,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         kms_key_name=None,
         **kwargs,
     ):
-        # enforce blocksize should be a multiple of 2**18
+        chunksize = self._validate_upload_chunksize(chunksize)
         if content_type is None:
             content_type = "application/octet-stream"
         consistency = consistency or self.consistency
@@ -2038,6 +2067,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 if_generation_match=if_generation_match,
             )
         else:
+            if size > chunksize:
+                chunksize = _align_resumable_chunksize(chunksize)
             location = await initiate_upload(
                 self,
                 bucket,
@@ -2083,7 +2114,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         kms_key_name=None,
         **kwargs,
     ):
-        # enforce blocksize should be a multiple of 2**18
+        chunksize = self._validate_upload_chunksize(chunksize)
         if os.path.isdir(lpath):
             return
         if content_type is None:
@@ -2119,6 +2150,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 callback.absolute_update(size)
 
             else:
+                if size > chunksize:
+                    chunksize = _align_resumable_chunksize(chunksize)
                 location = await initiate_upload(
                     self,
                     bucket,
@@ -2529,6 +2562,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _get_file(self, rpath, lpath, callback=None, **kwargs):
         if os.path.isdir(lpath):
             return
+
+        # Check before the download's error cleanup can remove an existing file.
+        if kwargs.get("generation") is not None:
+            _, _, path_generation = self.split_path(rpath)
+            _coalesce_generation(kwargs["generation"], path_generation)
+            if path_generation is not None:
+                # The URL already includes this generation.
+                del kwargs["generation"]
 
         callback = callback or NoOpCallback()
 

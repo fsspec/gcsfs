@@ -2983,6 +2983,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             ``NotImplementedError`` on older SDK releases and on RCU
             ``rcu_rapid_write`` uploads.
         """
+        chunksize = self._validate_upload_chunksize(chunksize)
         bucket, key, generation = self.split_path(rpath)
         layout = await self._lookup_bucket_layout(bucket)
         if self.parallel_upload:
@@ -3168,6 +3169,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         """
         # Before the writer opens and replaces the object, so that data that is
         # not bytes-like fails first; chunksize then counts bytes.
+        chunksize = self._validate_upload_chunksize(chunksize)
         data = as_byte_buffer(data)
         bucket, key, generation = self.split_path(path)
         if generation is not None:
