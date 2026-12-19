@@ -1383,6 +1383,28 @@ def test_url(gcs):
         assert "http" in f.url()
 
 
+def test_requester_pays_strips_protocol_and_trailing_slash():
+    """A gs:// URL must not reach the PATCH as a bucket name.
+
+    ``make_bucket_requester_pays`` is the one bucket-only call that takes a path a
+    caller may have written as a URL. "gs://a#b/" has to be reduced to "a#b"
+    before it is interpolated, because quoting the scheme or the trailing slash
+    sends a bucket name GCS does not have.
+    """
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    calls = []
+
+    async def fake_call(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {}, b""
+
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        fs.make_bucket_requester_pays("gs://a#b/", state=False)
+
+    assert [c[0] for c in calls] == [("PATCH", "b/{}", "a#b")]
+    assert fs._format_path("b/{}", ["a#b"]) == f"{fs.base}b/a%23b"
+
+
 def test_seek(gcs):
     with gcs.open(a, "wb") as f:
         f.write(b"123")
