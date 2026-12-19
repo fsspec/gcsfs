@@ -817,6 +817,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _make_bucket_requester_pays(self, path, state=True):
         # this is really some form of setACL/chmod
         # perhaps should be automatic if gcs.requester_pays
+        # A trailing slash is not part of the bucket name: quoting it would send
+        # "<bucket>%2F" and GCS answers 404.
+        path = self._strip_protocol(path).rstrip("/")
         json = {"billing": {"requesterPays": state}}
         await self._call("PATCH", "b/{}", path, json=json)
 

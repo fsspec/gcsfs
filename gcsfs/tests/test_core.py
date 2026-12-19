@@ -1102,6 +1102,30 @@ def test_bucket_only_requests_quote_the_bucket(monkeypatch):
         assert "#" not in url, url
 
 
+def test_requester_pays_ignores_a_trailing_slash(monkeypatch):
+    # The bucket name is quoted now, so a trailing "/" would become "%2F" and the
+    # PATCH would target a bucket that does not exist. _rmdir and _info already
+    # strip it before building the URL.
+    from gcsfs.core import GCSFileSystem, quote
+
+    fs = GCSFileSystem(skip_instance_cache=True, token="anon")
+    seen = []
+
+    async def fake_request(method, path, *args, **kwargs):
+        seen.append((method, fs._format_path(path, args)))
+        return 200, {}, {"name": "bucket"}, b"{}"
+
+    monkeypatch.setattr(fs, "_request", fake_request)
+
+    asyncio.run(fs._make_bucket_requester_pays("a#b/"))
+
+    assert len(seen) == 1
+    method, url = seen[0]
+    assert method == "PATCH"
+    assert url.endswith("/b/" + quote("a#b")), url
+    assert "%2F" not in url, url
+
+
 def test_seek(gcs):
     with gcs.open(a, "wb") as f:
         f.write(b"123")
