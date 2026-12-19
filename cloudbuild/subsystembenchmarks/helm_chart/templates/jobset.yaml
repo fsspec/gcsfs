@@ -160,6 +160,10 @@ spec:
               - name: NCCL_DEBUG
                 value: WARN
               {{- end }}
+              {{- if .Values.ingestThreads }}
+              - name: GCSFS_SUBSYSTEM_INGEST_THREADS
+                value: {{ .Values.ingestThreads | toString | quote }}
+              {{- end }}
               - name: SSB_IMAGE
                 value: {{ include "ssb.image" . | quote }}
               - name: SSB_GROUP

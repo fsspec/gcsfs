@@ -27,7 +27,10 @@ tpu:
   accelerator: "tpu7x"
   chipsPerNode: 4
   # Kueue priority label and pod priorityClassName. The cluster needs a
-  # PriorityClass with this name. Set "" to leave both unset.
+  # PriorityClass with this name. Set "" to leave both unset. On
+  # bodaborg-tpu7x-nap use "medium": the ClusterQueue borrows from its cohort
+  # by default, and "low" waited about 8 hours behind "medium" jobs.
+  # InCohortReclamation can still preempt and requeue a "medium" JobSet.
   priority: "low"
   durationMinutes: 180
   # Optional for multi-node releases. Leave empty when the cluster injects one.
@@ -36,6 +39,11 @@ tpu:
   # already bundle torchtitan.experiments.tpu.
   torchtitanRepo: "https://github.com/google-pytorch/torchtitan.git"
   torchtitanRef: "main"
+  # Whitespace-separated pip specs that replace the same packages' pins in the
+  # cloned repo's requirement files. The base requirements pin
+  # renderers==0.1.11, which needs Python <3.14 and fails in the torch-tpu
+  # image.
+  requirementOverrides: "renderers>=0.1.12"
   topology:
     "1": "2x2x1"
     "2": "2x2x2"

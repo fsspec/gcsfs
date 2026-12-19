@@ -414,7 +414,15 @@ in the repository.
   a `PriorityClass` of that name) and `declared-duration-minutes` (`1` to
   `180`, default `180`). Release names are at most 20 characters. A placement policy
   for 2-node slices is optional (`--tpu-placement-policy`); clusters that
-  inject one need none. Lightning cases are rejected on TPU.
+  inject one need none. Lightning cases are rejected on TPU. On
+  `bodaborg-tpu7x-nap`, pass `--priority medium`: the ClusterQueue borrows
+  from its cohort by default, and `low` releases have waited about 8 hours
+  behind `medium` jobs. `medium` can still be preempted by InCohortReclamation,
+  which requeues the JobSet.
+- **Dataloading ingest:** pods set `GCSFS_SUBSYSTEM_INGEST_THREADS` from the
+  `ingestThreads` chart value (default `8`) to cap the datagen write pool. The
+  Python default of 64 processes overloads the GKE metadata server with token
+  requests and fails cases.
 - **Images** are pinned by digest in `helm_chart/values.yaml`; each pod exports
   its image in `SSB_IMAGE`, and node 0 publishes the resolved packages
   (including `torch`, `torch_tpu` and `libtpu`) with every result row.
@@ -569,7 +577,7 @@ hours, so its build timeout is Cloud Build's maximum (24 h):
 | `_GKE_NAMESPACE` | `default` | Target Kubernetes namespace for Helm releases and pods. |
 | `_GKE_QUEUE` | empty | Kueue LocalQueue label (`kueue.x-k8s.io/queue-name`); required for `gpu`, optional for `tpu`. |
 | `_GKE_SERVICE_ACCOUNT` | empty | Kubernetes service account the pods run as (Workload Identity); required for `tpu`. Empty on `gpu` uses the namespace's `default` service account. |
-| `_TPU_PRIORITY` | `low` | TPU Kueue priority class and pod priority class (`medium`, `low`, or `very-low`). |
+| `_TPU_PRIORITY` | `low` | TPU Kueue priority class and pod priority class (`medium`, `low`, or `very-low`). Use `medium` on `bodaborg-tpu7x-nap`, where `low` can wait hours behind cohort borrowing. InCohortReclamation can still preempt and requeue a `medium` JobSet. |
 | `_TPU_DURATION` | `180` | TPU `declared-duration-minutes` (1-180); set it no higher than the namespace's own time limit. |
 | `_TPU_PLACEMENT_POLICY` | empty | Optional `cloud.google.com/placement-policy-name` for multi-node TPU releases (leave empty when the cluster injects one). |
 | `_MAX_CASES_PER_RELEASE` | empty | Cap cases per release on both GPU (otherwise every case for a node count runs in one release; set this on shared queues with a runtime cap) and TPU (overrides the batch size derived from `_TPU_DURATION` and per-group case budgets). |

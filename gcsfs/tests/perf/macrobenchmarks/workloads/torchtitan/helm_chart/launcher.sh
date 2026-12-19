@@ -3,8 +3,10 @@ set -euo pipefail
 
 # Usage: write_pip_inputs CONSTRAINTS_OUT [SRC_REQS DST_REQS]...
 # Pins the image's accelerator stack (PIN_PACKAGES) in CONSTRAINTS_OUT, then
-# copies each requirements file without those packages or gcsfs, so framework
-# pins cannot replace the image's builds and gcsfs is installed last.
+# copies each requirements file without those packages, gcsfs, or the packages
+# named in REQUIREMENT_OVERRIDES (whitespace-separated specs the caller installs
+# instead), so framework pins cannot replace the image's builds or the
+# overrides, and gcsfs is installed last.
 write_pip_inputs() {
   TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - "$@" <<'PY'
 import importlib.metadata
@@ -15,6 +17,10 @@ import sys
 
 def normalize(name):
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def requirement_name(spec):
+    return re.split(r"[=<>!~;@\s\[]", spec.strip(), maxsplit=1)[0]
 
 
 constraints_path, *pairs = sys.argv[1:]
@@ -28,10 +34,12 @@ with open(constraints_path, "w", encoding="utf-8") as out:
     out.writelines(f"{pin}\n" for pin in pins.values())
 
 skip = set(pins) | {"gcsfs"}
+for spec in os.environ.get("REQUIREMENT_OVERRIDES", "").split():
+    skip.add(normalize(requirement_name(spec)))
 for src, dst in zip(pairs[::2], pairs[1::2]):
     with open(src, encoding="utf-8") as fin, open(dst, "w", encoding="utf-8") as out:
         for line in fin:
-            name = re.split(r"[=<>!~;@\s\[]", line.strip(), maxsplit=1)[0]
+            name = requirement_name(line)
             if name.startswith(("#", "-")) or normalize(name) not in skip:
                 out.write(line)
 PY
@@ -339,11 +347,14 @@ PY
     TORCHTITAN_CLONE_DIR="/workspace/torchtitan"
     checkout_git_repo "${TPU_TORCHTITAN_REPO}" "${TPU_TORCHTITAN_REF}" "${TORCHTITAN_CLONE_DIR}"
 
-    # google-pytorch/torchtitan has no pyproject.toml; install TPU and base deps
-    # in separate pip calls because tokamax and tyro declare conflicting typeguard pins.
+    # Install the TPU and base requirement files (torchtitan itself runs from
+    # PYTHONPATH) in separate pip calls because tokamax and tyro declare
+    # conflicting typeguard pins. TPU_REQUIREMENT_OVERRIDES replaces matching
+    # pins in both files, e.g. renderers==0.1.11 needs Python <3.14.
     TPU_REQS_FILTERED=/tmp/torchtitan_tpu_requirements.txt
     BASE_REQS_FILTERED=/tmp/torchtitan_base_requirements.txt
-    write_pip_inputs "${TORCH_CONSTRAINT}" \
+    read -r -a TPU_REQUIREMENT_OVERRIDE_SPECS <<< "${TPU_REQUIREMENT_OVERRIDES:-}"
+    REQUIREMENT_OVERRIDES="${TPU_REQUIREMENT_OVERRIDES:-}" write_pip_inputs "${TORCH_CONSTRAINT}" \
       "${TORCHTITAN_CLONE_DIR}/torchtitan/experiments/tpu/requirements.txt" "${TPU_REQS_FILTERED}" \
       "${TORCHTITAN_CLONE_DIR}/requirements.txt" "${BASE_REQS_FILTERED}"
 
@@ -354,7 +365,7 @@ PY
     # jax.experimental.hijax.HiPrimitive, so require a newer flax.
     pip install -r "${TPU_REQS_FILTERED}" "flax>=0.12.10"
     echo "Installing google-pytorch/torchtitan base dependencies..."
-    pip install -r "${BASE_REQS_FILTERED}"
+    pip install -r "${BASE_REQS_FILTERED}" "${TPU_REQUIREMENT_OVERRIDE_SPECS[@]}"
     export PYTHONPATH="${TORCHTITAN_CLONE_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
   fi
 fi

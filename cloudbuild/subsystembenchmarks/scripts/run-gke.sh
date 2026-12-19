@@ -36,7 +36,8 @@ Optional:
                             fetchable from --repo (checked before queueing)
   --requirements SPECS      Whitespace-separated pip requirements installed last
   --require-amplification   Require Cloud Monitoring read-amplification metrics
-  --priority PRIO           TPU Kueue priority class (default: low)
+  --priority PRIO           TPU Kueue priority class (default: low). Use medium on
+                            bodaborg-tpu7x-nap, where low waits behind cohort borrowing
   --duration MINUTES        TPU declared-duration-minutes (default: 180)
   --tpu-placement-policy P  Optional placement policy for multi-node TPU releases
   --queue-name NAME         Optional Kueue LocalQueue label (kueue.x-k8s.io/queue-name)
