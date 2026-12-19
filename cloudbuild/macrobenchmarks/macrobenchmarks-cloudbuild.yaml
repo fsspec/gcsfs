@@ -77,6 +77,9 @@ substitutions:
   # ephemeral CPU mode (creates and deletes a per-run GKE cluster).
   _CLUSTER: ""
   _NAMESPACE: "default"
+  # Kubernetes service account in _NAMESPACE that the seed and measured pods
+  # run as (shared-cluster mode only). Bind the run's GCS identity to it.
+  _K8S_SERVICE_ACCOUNT: "default"
   _KUEUE_QUEUE: ""
   _GPU_RDMA_CLAIM_TEMPLATE: ""
   # GPUs per node on the shared GPU pool (enforces full-node multi-node runs).
@@ -143,6 +146,7 @@ steps:
       - "_ACCELERATOR=${_ACCELERATOR}"
       - "_CLUSTER=${_CLUSTER}"
       - "_NAMESPACE=${_NAMESPACE}"
+      - "_K8S_SERVICE_ACCOUNT=${_K8S_SERVICE_ACCOUNT}"
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
       - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
@@ -212,6 +216,7 @@ steps:
       - "_ZONE=${_ZONE}"
       - "_CLUSTER=${_CLUSTER}"
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_K8S_SERVICE_ACCOUNT=${_K8S_SERVICE_ACCOUNT}"
     args: ["cloudbuild/macrobenchmarks/scripts/check_cluster.sh"]
     waitFor: ["init-variables"]
 
@@ -266,6 +271,7 @@ steps:
       - "_INFRA_PREFIX=${_INFRA_PREFIX}"
       - "_ACCELERATOR=${_ACCELERATOR}"
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_K8S_SERVICE_ACCOUNT=${_K8S_SERVICE_ACCOUNT}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
       - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
       - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"
@@ -338,6 +344,7 @@ steps:
       - "_INFRA_PREFIX=${_INFRA_PREFIX}"
       - "_ACCELERATOR=${_ACCELERATOR}"
       - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_K8S_SERVICE_ACCOUNT=${_K8S_SERVICE_ACCOUNT}"
       - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
       - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
       - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"

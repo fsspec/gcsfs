@@ -127,7 +127,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `cleanup-leaked-resources` | Best-effort reap of orphaned infra from prior failed builds with the same `_INFRA_PREFIX`: resources older than 6 h whose build (the ID suffix in their name) is no longer running. In shared-cluster mode, never touches clusters, networks, or subnets; only reaps this pipeline's shared per-run buckets and labeled Helm releases older than 24 h. |
 | `create-buckets` | Creates the per-run checkpoint bucket and per-run dataset bucket (copying `_DATASET_PATH` in), and ensures the shared results bucket exists. |
 | `create-cluster` | Ephemeral mode only (skipped when `_CLUSTER` is set): creates the dedicated VPC/subnet, the GKE cluster + a `_MACHINE_TYPE` node pool in `_ZONE` (with TIER_1 networking when enabled), and installs the JobSet controller. If the control plane can't be created in `_ZONE`, it retries in the region's other zones. |
-| `check-cluster` | Shared-cluster mode only (no-op in ephemeral mode): authenticates to `_CLUSTER`, verifies the `jobsets.jobset.x-k8s.io` CRD exists, checks the JobSet, ConfigMap, Service, and Pod permissions the pipeline uses in `_NAMESPACE`, and, when it may read LocalQueues, that `_KUEUE_QUEUE` exists. Runs before any bucket is created. |
+| `check-cluster` | Shared-cluster mode only (no-op in ephemeral mode): authenticates to `_CLUSTER`, verifies the `jobsets.jobset.x-k8s.io` CRD exists, checks the JobSet, ConfigMap, Service, and Pod permissions the pipeline uses in `_NAMESPACE`, and, when it may read LocalQueues, that `_KUEUE_QUEUE` exists, and, when it may read service accounts, that a non-default `_K8S_SERVICE_ACCOUNT` exists. Runs before any bucket is created. |
 | `rcu-stage` | RCU bucket types only: stages the dataset in the state the type measures and checks its storage class (see [Rapid Cache Ultra bucket types](#rapid-cache-ultra-bucket-types)). |
 | `seed-checkpoint` | When `_SEED_CHECKPOINT=true` and no external checkpoint is given, generates a per-run checkpoint so the measured run exercises the **restore** path. In shared-cluster mode, runs on a CPU node pool (`_SEED_*`). |
 | `rcu-prepare-reads` | RCU bucket types only: checks the seed checkpoint's storage class, then warms the cache (warm) or replaces the objects the seed run read (cold). |
@@ -184,6 +184,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `_ACCELERATOR` | `cpu` | Accelerator type (`cpu`, `gpu`, or `tpu`). Non-`cpu` requires `_CLUSTER`. Shared-cluster mode accepts `gpu` (`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch`) or `tpu` (`ray-data-ray-train-pytorch` only). |
 | `_CLUSTER` | `""` | Existing shared GKE cluster in `<project>/<location>/<cluster>` form. Empty runs in ephemeral CPU mode. |
 | `_NAMESPACE` | `default` | Kubernetes namespace on the shared cluster (DNS label). |
+| `_K8S_SERVICE_ACCOUNT` | `default` | Shared-cluster mode only: Kubernetes service account in `_NAMESPACE` (DNS label) that the seed and measured pods run as. On a namespace other tenants can use, set a dedicated service account and bind the run's GCS identity to it. Must be `default` in ephemeral CPU mode. |
 | `_KUEUE_QUEUE` | `""` | Kueue `LocalQueue` name for shared-cluster scheduling (empty disables Kueue). |
 | `_GPU_RDMA_CLAIM_TEMPLATE` | `""` | DRA `ResourceClaimTemplate` name for GPU RDMA NICs (empty disables DRA; must be empty when `_ACCELERATOR=tpu`). |
 | `_GPUS_PER_NODE` | `8` | Physical GPUs per node on the shared GPU pool (enforces `_RANKS_PER_NODE <= _GPUS_PER_NODE` and full-node multi-node Kueue runs). |
@@ -508,10 +509,16 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
   * Optional: `get` on `localqueues.kueue.x-k8s.io`, so `check-cluster` can
     reject a `_KUEUE_QUEUE` that does not exist instead of leaving the JobSet
     suspended until the queue timeout.
+  * Optional: `get` on `serviceaccounts`, so `check-cluster` can reject a
+    non-default `_K8S_SERVICE_ACCOUNT` that does not exist instead of leaving
+    the JobSet without pods until the queue timeout.
   * No cluster-scoped CRD RBAC is required (`check-cluster` verifies
     `jobset.x-k8s.io/v1alpha2` via standard Kubernetes API discovery).
-* **Pod identity** (the `default` Kubernetes service account in `_NAMESPACE`,
-  via Workload Identity or node SA):
+* **Pod identity** (the `_K8S_SERVICE_ACCOUNT` Kubernetes service account in
+  `_NAMESPACE`, `default` unless set, via Workload Identity or node SA). Any
+  pod that can run as that service account gets these grants, so on a
+  namespace shared with other tenants use a dedicated service account rather
+  than `default`:
   * `roles/storage.objectAdmin` on the build project's per-run dataset and
     checkpoint buckets (or on the build project).
   * Read access (`roles/storage.objectViewer`) to `_MODEL_ID` when staged in
