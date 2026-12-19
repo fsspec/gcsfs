@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import logging
 import multiprocessing
 import os
 import pickle
@@ -465,6 +466,29 @@ async def test_retry_request_outcomes():
         with pytest.raises(HttpError):
             await wrapped_500()
         assert call_count_retriable == 3
+
+
+@pytest.mark.asyncio
+async def test_retry_request_logs_uncaught_exception(caplog):
+    from gcsfs.retry import retry_request
+
+    call_count = 0
+
+    async def raise_forbidden():
+        nonlocal call_count
+        call_count += 1
+        raise OSError("Forbidden: retry-log-bucket/object")
+
+    wrapped = retry_request(raise_forbidden, retries=3)
+    with caplog.at_level(logging.DEBUG, logger="gcsfs"):
+        with pytest.raises(OSError, match="retry-log-bucket"):
+            await wrapped()
+    assert call_count == 1
+    assert any(
+        r.levelno == logging.DEBUG
+        and "raise_forbidden raised OSError" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 @contextlib.asynccontextmanager

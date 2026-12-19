@@ -175,6 +175,55 @@ def test_isfile(gcs):
             gcs.version_aware = original_version_aware
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "info_error",
+    [
+        OSError("Forbidden: isfile-bucket/forbidden-object"),
+        TimeoutError("isfile-bucket/slow-object timed out"),
+        RuntimeError("isfile-bucket/broken-object failed"),
+    ],
+)
+async def test_isfile_propagates_non_missing_info_errors(info_error):
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    with mock.patch.object(fs, "_info", new=mock.AsyncMock(side_effect=info_error)):
+        with pytest.raises(type(info_error), match=str(info_error)):
+            await fs._isfile("isfile-bucket/object")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "info_result, expected",
+    [
+        (FileNotFoundError("isfile-bucket/missing-object"), False),
+        ({"name": "isfile-bucket/some-dir", "type": "directory"}, False),
+        ({"name": "isfile-bucket/some-file", "type": "file"}, True),
+    ],
+)
+async def test_isfile_maps_info_result(info_result, expected):
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    mock_info = mock.AsyncMock()
+    if isinstance(info_result, Exception):
+        mock_info.side_effect = info_result
+    else:
+        mock_info.return_value = info_result
+    with mock.patch.object(fs, "_info", new=mock_info):
+        assert await fs._isfile("isfile-bucket/path") is expected
+
+
+def test_sync_isfile_propagates_forbidden():
+    # PyArrow's FSSpecHandler calls the sync isfile and maps False to
+    # FileNotFoundError, so a 403 must not be reported as False.
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    with mock.patch.object(
+        fs,
+        "_info",
+        new=mock.AsyncMock(side_effect=OSError("Forbidden: sync-bucket/object")),
+    ):
+        with pytest.raises(OSError, match="Forbidden: sync-bucket/object"):
+            fs.isfile("sync-bucket/object")
+
+
 def test_dircache_filled(gcs):
     assert not dict(gcs.dircache)
     gcs.ls(TEST_BUCKET)
