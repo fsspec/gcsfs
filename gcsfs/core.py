@@ -2560,6 +2560,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         if os.path.isdir(lpath):
             return
 
+        # Check before the download's error cleanup can remove an existing file.
+        if kwargs.get("generation") is not None:
+            _, _, path_generation = self.split_path(rpath)
+            _coalesce_generation(kwargs["generation"], path_generation)
+            if path_generation is not None:
+                # The URL already includes this generation.
+                del kwargs["generation"]
+
         callback = callback or NoOpCallback()
 
         concurrency = kwargs.pop("concurrency", DEFAULT_CONCURRENCY)
