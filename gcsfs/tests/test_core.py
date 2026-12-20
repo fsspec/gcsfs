@@ -1036,6 +1036,79 @@ async def test_rm_batch_error(gcs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, count",
+    [
+        ({}, 2),
+        ({"Content-Type": "multipart/mixed"}, 2),
+        ({"Content-Type": "multipart/mixed; boundary=batch"}, 1),
+        ({"Content-Type": "multipart/mixed; boundary=batch"}, 3),
+    ],
+)
+async def test_rm_batch_invalid_response(headers, count):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    paths = [a, b]
+    part = (
+        b"--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 204 No Content\r\n"
+    )
+    with (
+        mock.patch.object(
+            fs, "_call", return_value=(headers, part * count + b"--batch--")
+        ),
+        mock.patch.object(fs, "_rm_files_cache_update") as update,
+    ):
+        out = await fs._rm_files(paths)
+
+    assert len(out) == len(paths)
+    for path, error in zip(paths, out):
+        assert isinstance(error, OSError)
+        assert path in str(error)
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformation", ["unclosed", "nested"])
+async def test_rm_batch_rejects_malformed_parts_with_matching_count(malformation):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    paths = [a, b]
+    headers = {"Content-Type": "multipart/mixed; boundary=batch"}
+    result = b"Content-Type: application/http\r\n\r\nHTTP/1.1 204 No Content\r\n"
+    first = b"--batch\r\n" + result
+    if malformation == "unclosed":
+        content = first * len(paths)
+    else:
+        nested = (
+            b"--batch\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n"
+            b"--inner\r\n" + result + b"--inner--\r\n"
+        )
+        content = first + nested + b"--batch--\r\n"
+
+    with (
+        mock.patch.object(fs, "_call", return_value=(headers, content)),
+        mock.patch.object(fs, "_rm_files_cache_update") as update,
+    ):
+        errors = await fs._rm_files(paths)
+
+    assert len(errors) == len(paths)
+    for path, error in zip(paths, errors):
+        assert isinstance(error, OSError)
+        assert str(error) == f"{path}: invalid batch delete response"
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rm_batch_quoted_boundary():
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    headers = {"Content-Type": 'multipart/mixed; boundary="batch"'}
+    content = (
+        b"--batch\r\nContent-Type: application/http\r\n\r\n"
+        b"HTTP/1.1 204 No Content\r\n--batch--\r\n"
+    )
+    with mock.patch.object(fs, "_call", return_value=(headers, content)):
+        assert await fs._rm_files([a]) == [a]
+
+
+@pytest.mark.asyncio
 async def test_rm_batch_not_found_invalidates_stale_cache(gcs):
     parent = TEST_BUCKET + "/cached"
     path = parent + "/already_gone"
