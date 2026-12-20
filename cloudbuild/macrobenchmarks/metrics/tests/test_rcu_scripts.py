@@ -18,14 +18,10 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[4]
-STEPS = {
-    step["id"]: step
-    for step in yaml.safe_load(
-        (
-            REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"
-        ).read_text()
-    )["steps"]
-}
+STEP_LIST = yaml.safe_load(
+    (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text()
+)["steps"]
+STEPS = {step["id"]: step for step in STEP_LIST}
 PLUMBING = (
     "PATH",
     "STUB_LOG",
@@ -213,6 +209,21 @@ def test_rcu_steps_run_after_provisioning_and_seeding_and_before_the_clock():
     assert sorted(STEPS["seed-checkpoint"]["waitFor"]) == ["check-cluster", "rcu-stage"]
     assert STEPS["rcu-prepare-reads"]["waitFor"] == ["seed-checkpoint"]
     assert STEPS["run-workload"]["waitFor"] == ["rcu-prepare-reads"]
+
+
+def test_wait_for_references_only_earlier_steps():
+    # Cloud Build rejects forward waitFor references with INVALID_ARGUMENT.
+    seen_step_ids = set()
+    for step in STEP_LIST:
+        step_id = step["id"]
+        assert step_id not in seen_step_ids, f"duplicate step id: {step_id}"
+        for dependency in step.get("waitFor", []):
+            if dependency != "-":
+                assert dependency in seen_step_ids, (
+                    f"step {step_id!r} waits for {dependency!r}, "
+                    "which is not defined earlier in steps"
+                )
+        seen_step_ids.add(step_id)
 
 
 # --- init-variables -------------------------------------------------------
