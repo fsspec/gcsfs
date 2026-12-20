@@ -144,6 +144,11 @@ def test_gpu_shared_cluster_render():
     assert len(resources) == 4
     assert all(r["metadata"]["namespace"] == "ns1" for r in resources)
     assert ".ns1.svc." in env["MASTER_ADDR"]
+    # 26.10-py3 needs a newer NCCL than GKE GPU nodes provide.
+    assert container["image"] == (
+        "nvcr.io/nvidia/pytorch:26.08-py3@sha256:"
+        "3becd068f49bd2ad38f90db5f9a4803019a76933a24e63d821376c44e7a9200a"
+    )
     assert container["resources"]["requests"] == {"nvidia.com/gpu": 8}
     assert container["resources"]["limits"] == {"nvidia.com/gpu": 8}
     assert container["resources"]["claims"] == [{"name": "rdma"}]

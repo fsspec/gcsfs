@@ -27,7 +27,10 @@ tpu:
   accelerator: "tpu7x"
   chipsPerNode: 4
   # Kueue priority label and pod priorityClassName. The cluster needs a
-  # PriorityClass with this name. Set "" to leave both unset.
+  # PriorityClass with this name. Set "" to leave both unset. On shared TPU
+  # clusters whose ClusterQueue borrows from a cohort, use "medium": "low" jobs
+  # can wait hours behind "medium" ones, and in-cohort reclamation can still
+  # requeue a "medium" JobSet.
   priority: "low"
   durationMinutes: 180
   # Optional for multi-node releases. Leave empty when the cluster injects one.
