@@ -300,7 +300,12 @@ class TestExtendedGcsFileSystemMv:
                 gcs_hns, "_mv_file", new_callable=mock.AsyncMock
             ) as move_file,
         ):
-            mocks["control_client"].get_folder.side_effect = FileNotFoundError(source)
+            # The real client raises NotFound, which _get_directory_info turns
+            # into FileNotFoundError; mocking the translated error would skip
+            # that handler.
+            mocks["control_client"].get_folder.side_effect = api_exceptions.NotFound(
+                source
+            )
             mocks["info"].return_value = {"type": "file", "name": source}
 
             gcs_hns.mv(f"{source}/", destination)
@@ -308,6 +313,32 @@ class TestExtendedGcsFileSystemMv:
             mocks["control_client"].get_folder.assert_awaited_once()
             mocks["control_client"].rename_folder.assert_not_awaited()
             move_file.assert_awaited_once()
+
+    def test_hns_explicit_slash_propagates_a_failed_folder_lookup(
+        self, gcs_hns, gcs_hns_mocks
+    ):
+        """A permission or availability error while looking up an explicit
+        folder path must reach the caller, not become a silent object-level
+        fallback that moves nothing.
+        """
+        source = f"{TEST_HNS_BUCKET}/shared"
+        destination = f"{TEST_HNS_BUCKET}/destination"
+
+        with (
+            gcs_hns_mocks(layouts.STANDARD_HIERARCHICAL, gcs_hns) as mocks,
+            mock.patch.object(
+                gcs_hns, "_mv_file", new_callable=mock.AsyncMock
+            ) as move_file,
+        ):
+            mocks["control_client"].get_folder.side_effect = (
+                api_exceptions.PermissionDenied(source)
+            )
+
+            with pytest.raises(api_exceptions.PermissionDenied):
+                gcs_hns.mv(f"{source}/", destination)
+
+            move_file.assert_not_awaited()
+            mocks["control_client"].rename_folder.assert_not_awaited()
 
     def test_hns_folder_rename_with_protocol(self, gcs_hns, gcs_hns_mocks):
         """Test successful HNS folder rename when paths include the protocol."""

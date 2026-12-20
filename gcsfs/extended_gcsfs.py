@@ -1927,17 +1927,21 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             )
             return await super()._mv(path1, path2, **kwargs)
 
+        # An explicit folder path takes precedence over cached object metadata.
+        # This lookup runs before the try block: a permission, availability or
+        # deadline error from it must reach the caller rather than being caught
+        # below and turned into a silent object-level fallback.
+        info1 = None
+        if bucket1 == bucket2 and generation1 is None and key1.endswith("/"):
+            try:
+                # Only reached when generation1 is None: a generation names an
+                # object version, and folders have no generations.
+                info1 = await self._get_directory_info(path1, bucket1, key1, None)
+            except FileNotFoundError:
+                pass
+
         rename_submitted = False
         try:
-            info1 = None
-            if bucket1 == bucket2 and generation1 is None and key1.endswith("/"):
-                # An explicit folder path takes precedence over cached object metadata.
-                try:
-                    # Only reached when generation1 is None: a generation names
-                    # an object version, and folders have no generations.
-                    info1 = await self._get_directory_info(path1, bucket1, key1, None)
-                except FileNotFoundError:
-                    pass
             if info1 is None:
                 info1 = await self._info(path1)
             is_folder = info1.get("type") == "directory"
