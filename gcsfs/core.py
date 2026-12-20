@@ -1662,6 +1662,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             json=i_json,
             json_out=True,
         )
+        # Cached listings hold the object's metadata. A metadata update cannot
+        # create a directory, so listings above the parent are still valid.
+        self.dircache.pop(self._parent(path), None)
         return o_json.get("metadata", {})
 
     setxattrs = asyn.sync_wrapper(_setxattrs)
