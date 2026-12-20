@@ -2294,31 +2294,61 @@ def test_shared_and_seed_args_render_pod_service_account(env, renderer):
         _SEED_NODES="4",
         _SEED_RANKS_PER_NODE="4",
         _SEED_MACHINE_TYPE="n2d-standard-64",
-        _K8S_SERVICE_ACCOUNT="gcsfs-bench",
+        _K8S_SERVICE_ACCOUNT="team.bench-ksa",
     )
     for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
         jobset = renderer(_collect_helm_args(fn_name, env, **overrides))
         pod_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
             "spec"
         ]
-        assert pod_spec["serviceAccountName"] == "gcsfs-bench", fn_name
+        assert pod_spec["serviceAccountName"] == "team.bench-ksa", fn_name
 
 
-@pytest.mark.parametrize("value", ["default", "gcsfs-bench", ""])
+# Longest valid ServiceAccount name: 253 characters of dot-separated labels.
+MAX_LENGTH_SERVICE_ACCOUNT = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "default",
+        "gcsfs-bench",
+        "",
+        "team.bench-ksa",
+        "a.b.c",
+        "0bench",
+        MAX_LENGTH_SERVICE_ACCOUNT,
+    ],
+)
 def test_init_shared_accepts_k8s_service_account(shared_init_env, value):
     proc, _ = _run_step("init-variables", shared_init_env, _K8S_SERVICE_ACCOUNT=value)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize(
-    "value", ["Bad_SA", "-leading-dash", "trailing-dash-", "has.dot", "has space"]
+    "value",
+    [
+        "Bad-SA",
+        "bad_sa",
+        "-leading-dash",
+        "trailing-dash-",
+        ".leading-dot",
+        "trailing-dot.",
+        "consecutive..dots",
+        "label-.dash",
+        "label.-dash",
+        "has space",
+        MAX_LENGTH_SERVICE_ACCOUNT + "d",
+    ],
 )
 def test_init_shared_rejects_bad_k8s_service_account(shared_init_env, value):
     proc, calls = _run_step(
         "init-variables", shared_init_env, _K8S_SERVICE_ACCOUNT=value
     )
     assert proc.returncode == 1, f"{value}: expected failure, got 0: {proc.stdout}"
-    assert "ERROR: _K8S_SERVICE_ACCOUNT must be a valid DNS label" in proc.stdout
+    assert (
+        "ERROR: _K8S_SERVICE_ACCOUNT must be a valid RFC 1123 subdomain" in proc.stdout
+    )
     assert _calls(calls, "gcloud storage buckets") == []
 
 

@@ -228,8 +228,12 @@ if [ -n "${_CLUSTER:-}" ]; then
   if ! [[ "${K8S_NAMESPACE}" =~ ${K8S_NAME_RE} ]]; then
     echo "ERROR: _NAMESPACE must be a valid DNS label (got '${K8S_NAMESPACE}')."; exit 1
   fi
-  if ! [[ "${_K8S_SERVICE_ACCOUNT:-default}" =~ ${K8S_NAME_RE} ]]; then
-    echo "ERROR: _K8S_SERVICE_ACCOUNT must be a valid DNS label (got '${_K8S_SERVICE_ACCOUNT}')."; exit 1
+  # ServiceAccount names are RFC 1123 subdomains: dot-separated labels, up to
+  # 253 characters.
+  K8S_SUBDOMAIN_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+  K8S_SERVICE_ACCOUNT="${_K8S_SERVICE_ACCOUNT:-default}"
+  if (( ${#K8S_SERVICE_ACCOUNT} > 253 )) || ! [[ "${K8S_SERVICE_ACCOUNT}" =~ ${K8S_SUBDOMAIN_RE} ]]; then
+    echo "ERROR: _K8S_SERVICE_ACCOUNT must be a valid RFC 1123 subdomain of at most 253 characters (got '${_K8S_SERVICE_ACCOUNT}')."; exit 1
   fi
   if [ -n "${_KUEUE_QUEUE:-}" ] && ! [[ "${_KUEUE_QUEUE}" =~ ${K8S_NAME_RE} ]]; then
     echo "ERROR: _KUEUE_QUEUE must be a valid DNS label (got '${_KUEUE_QUEUE}')."; exit 1

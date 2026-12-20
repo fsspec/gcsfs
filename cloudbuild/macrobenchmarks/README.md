@@ -184,7 +184,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `_ACCELERATOR` | `cpu` | Accelerator type (`cpu`, `gpu`, or `tpu`). Non-`cpu` requires `_CLUSTER`. Shared-cluster mode accepts `gpu` (`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch`) or `tpu` (`ray-data-ray-train-pytorch` only). |
 | `_CLUSTER` | `""` | Existing shared GKE cluster in `<project>/<location>/<cluster>` form. Empty runs in ephemeral CPU mode. |
 | `_NAMESPACE` | `default` | Kubernetes namespace on the shared cluster (DNS label). |
-| `_K8S_SERVICE_ACCOUNT` | `default` | Shared-cluster mode only: Kubernetes service account in `_NAMESPACE` (DNS label) that the seed and measured pods run as. On a namespace other tenants can use, set a dedicated service account and bind the run's GCS identity to it. Must be `default` in ephemeral CPU mode. |
+| `_K8S_SERVICE_ACCOUNT` | `default` | Shared-cluster mode only: Kubernetes service account in `_NAMESPACE` (RFC 1123 subdomain, up to 253 characters) that the seed and measured pods run as. A dedicated service account keeps pods that do not name one from using the run's GCS identity. It does not isolate that identity from other tenants of `_NAMESPACE` (see [Prerequisites (shared-cluster mode)](#prerequisites-shared-cluster-mode)). Must be `default` in ephemeral CPU mode. |
 | `_KUEUE_QUEUE` | `""` | Kueue `LocalQueue` name for shared-cluster scheduling (empty disables Kueue). |
 | `_GPU_RDMA_CLAIM_TEMPLATE` | `""` | DRA `ResourceClaimTemplate` name for GPU RDMA NICs (empty disables DRA; must be empty when `_ACCELERATOR=tpu`). |
 | `_GPUS_PER_NODE` | `8` | Physical GPUs per node on the shared GPU pool (enforces `_RANKS_PER_NODE <= _GPUS_PER_NODE` and full-node multi-node Kueue runs). |
@@ -515,14 +515,24 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
   * No cluster-scoped CRD RBAC is required (`check-cluster` verifies
     `jobset.x-k8s.io/v1alpha2` via standard Kubernetes API discovery).
 * **Pod identity** (the `_K8S_SERVICE_ACCOUNT` Kubernetes service account in
-  `_NAMESPACE`, `default` unless set, via Workload Identity or node SA). Any
-  pod that can run as that service account gets these grants, so on a
-  namespace shared with other tenants use a dedicated service account rather
-  than `default`:
-  * `roles/storage.objectAdmin` on the build project's per-run dataset and
-    checkpoint buckets (or on the build project).
+  `_NAMESPACE`, `default` unless set, via Workload Identity or node SA):
+  * `roles/storage.objectAdmin` on the per-run dataset and checkpoint buckets.
+    Their names change every run, so scope the grant with an IAM condition on
+    the bucket name prefix, for example
+    `resource.name.startsWith("projects/_/buckets/<_INFRA_PREFIX>-macrobench-shared-")`.
+    IAM conditions only apply to buckets with uniform bucket-level access.
+    A grant on the whole build project also works, but it reaches every
+    bucket in the project, so avoid it when other tenants share `_NAMESPACE`.
   * Read access (`roles/storage.objectViewer`) to `_MODEL_ID` when staged in
     GCS.
+
+  Any pod in `_NAMESPACE` that runs as `_K8S_SERVICE_ACCOUNT` gets these
+  grants. A dedicated service account only keeps pods that omit
+  `serviceAccountName` (and so run as `default`) from picking them up. Anyone
+  who can create pods or JobSets in `_NAMESPACE` can still set
+  `serviceAccountName` to it. To isolate the grants from other tenants, run in
+  a dedicated namespace or enforce an admission policy that restricts which
+  workloads may use the service account.
 
 Shared-cluster TPU runs need the same IAM roles and in-cluster RBAC as GPU
 runs (no extra Kubernetes permissions are required). When `_TPU_PRIORITY` is
