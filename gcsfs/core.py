@@ -2156,12 +2156,19 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             return False
 
     async def _isfile(self, path):
-        # Only a missing path means "not a file". Other errors (403, timeouts)
-        # propagate so callers don't mistake them for FileNotFoundError.
+        # Check only the object: root and bucket paths are never files, and the
+        # listing in _info can 403 for callers who may get but not list objects.
+        # Only a missing object means "not a file". Other errors (403 on the
+        # object, timeouts) propagate instead of looking like a missing file.
+        path = self._strip_protocol(path).rstrip("/")
+        _, key, _ = self.split_path(path)
+        if not key:
+            return False
         try:
-            return (await self._info(path))["type"] == "file"
+            info = await self._get_object(path)
         except FileNotFoundError:
             return False
+        return not _is_directory_marker(info)
 
     async def _find(
         self,

@@ -203,6 +203,8 @@ async def retry_request(func, retries=6, *args, **kwargs):
                 continue
             logger.exception(f"{func.__name__} non-retriable exception: {e}")
             raise e
+        except FileNotFoundError:
+            raise
         except Exception as e:
             logger.debug(f"{func.__name__} raised {e!r}, not retrying.")
             raise

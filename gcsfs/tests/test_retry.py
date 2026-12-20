@@ -491,6 +491,20 @@ async def test_retry_request_logs_uncaught_exception(caplog):
     )
 
 
+@pytest.mark.asyncio
+async def test_retry_request_does_not_log_file_not_found(caplog):
+    from gcsfs.retry import retry_request
+
+    async def raise_missing():
+        raise FileNotFoundError("retry-log-bucket/missing-object")
+
+    wrapped = retry_request(raise_missing, retries=3)
+    with caplog.at_level(logging.DEBUG, logger="gcsfs"):
+        with pytest.raises(FileNotFoundError, match="missing-object"):
+            await wrapped()
+    assert not [r for r in caplog.records if "raise_missing" in r.getMessage()]
+
+
 @contextlib.asynccontextmanager
 async def _local_server(respond):
     """An HTTP server on loopback that answers each request with ``respond``.
