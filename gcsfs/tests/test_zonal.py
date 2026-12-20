@@ -5,6 +5,7 @@ These tests exercise gRPC rapid plane features (MRD, AAOW) and require a live Zo
 import asyncio
 import contextlib
 import io
+import logging
 import multiprocessing
 import os
 import pickle
@@ -17,7 +18,9 @@ from unittest import mock
 
 import fsspec
 import pytest
+from google.api_core import exceptions as api_exceptions
 from google.cloud.storage.asyncio.async_appendable_object_writer import (
+    _DEFAULT_FLUSH_INTERVAL_BYTES,
     AsyncAppendableObjectWriter,
 )
 from google.cloud.storage.asyncio.async_multi_range_downloader import (
@@ -25,7 +28,8 @@ from google.cloud.storage.asyncio.async_multi_range_downloader import (
 )
 from google.cloud.storage.exceptions import DataCorruption
 
-from gcsfs import caching
+import gcsfs.checkers
+from gcsfs import caching, zb_hns_utils
 from gcsfs.extended_gcsfs import (
     ExtendedGcsFileSystem,
     _get_mrd_from_pool_or_mrd,
@@ -40,9 +44,10 @@ from gcsfs.tests.conftest import (
     csv_files,
     files,
     requires_rapid,
+    requires_real_gcs,
     text_files,
 )
-from gcsfs.tests.settings import TEST_BUCKET, TEST_ZONAL_BUCKET
+from gcsfs.tests.settings import TEST_BUCKET, TEST_KMS_KEY, TEST_ZONAL_BUCKET
 from gcsfs.tests.utils import is_real_gcs, tempdir, tmpfile
 from gcsfs.zb_hns_utils import MRDPool
 from gcsfs.zonal_file import ZonalFile
@@ -64,9 +69,16 @@ c = TEST_ZONAL_BUCKET + "/zonal/test/c"
 pytestmark = [requires_rapid]
 
 
-@pytest.fixture
-def gcs_bucket_mocks():
-    """A factory fixture for mocking bucket functionality for different bucket types."""
+@pytest.fixture(params=[bytes, memoryview], ids=["bytes", "memoryview"])
+def gcs_bucket_mocks(request):
+    """A factory fixture for mocking bucket functionality for different bucket types.
+
+    The mocked downloader hands chunks over as ``bytes`` or, like the SDK's
+    zero-copy parser, as ``memoryview`` objects.
+    """
+    chunk_type = request.param
+    if is_real_gcs() and chunk_type is not bytes:
+        pytest.skip("chunk type is the SDK's choice against a real bucket")
 
     @contextlib.contextmanager
     def _gcs_bucket_mocks_factory(file_data, bucket_type_val):
@@ -90,7 +102,9 @@ def gcs_bucket_mocks():
             for param_offset, param_length, buffer_arg in read_requests:
                 if hasattr(buffer_arg, "write"):
                     buffer_arg.write(
-                        file_data[param_offset : param_offset + param_length]
+                        chunk_type(
+                            file_data[param_offset : param_offset + param_length]
+                        )
                     )
 
         mock_downloader = mock.Mock(spec=AsyncMultiRangeDownloader)
@@ -98,6 +112,7 @@ def gcs_bucket_mocks():
             side_effect=download_side_effect
         )
         mock_downloader.persisted_size = None
+        mock_downloader.object_metadata = None
         mock_downloader.bucket_name = "mock_bucket"
         mock_downloader.object_name = "mock_object"
 
@@ -113,6 +128,13 @@ def gcs_bucket_mocks():
 
         mock_pool.close.side_effect = close_pool
 
+        # On an HNS bucket, _info probes get_folder alongside the object lookup.
+        # Answer it like the service does for an object so no real channel connects.
+        mock_control_plane_client = mock.Mock()
+        mock_control_plane_client.get_folder = mock.AsyncMock(
+            side_effect=api_exceptions.NotFound("not a folder")
+        )
+
         with (
             mock.patch(
                 patch_target_sync_lookup_bucket_layout, return_value=bucket_type_val
@@ -120,6 +142,11 @@ def gcs_bucket_mocks():
             mock.patch(
                 patch_target_lookup_bucket_layout,
                 return_value=bucket_type_val,
+            ),
+            mock.patch(
+                "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_control_plane_client",
+                new_callable=mock.AsyncMock,
+                return_value=mock_control_plane_client,
             ),
             mock.patch(patch_target_create_mrd, mock_create_mrd),
             mock.patch(
@@ -868,6 +895,7 @@ async def test_simple_upload_zonal(
             None,
             if_generation_match=expected_match,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
         zonal_write_mocks["aaow"].append.assert_awaited_once_with(data)
         zonal_write_mocks["aaow"].close.assert_awaited_once_with(finalize_on_close=True)
@@ -897,6 +925,7 @@ async def test_initiate_upload_zonal(
             None,
             if_generation_match=expected_match,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
         assert writer is zonal_write_mocks["aaow"]
     else:
@@ -1017,6 +1046,7 @@ async def test_put_file_zonal(
                 None,
                 if_generation_match=expected_match,
                 storage_class=zonal_write_mocks["storage_class"],
+                content_type="application/octet-stream",
             )
             zonal_write_mocks["aaow"].append.assert_awaited_once_with(data)
 
@@ -1051,11 +1081,131 @@ async def test_pipe_file_zonal(
             None,
             if_generation_match=expected_match,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
         zonal_write_mocks["aaow"].append.assert_awaited_once_with(data)
         zonal_write_mocks["aaow"].close.assert_awaited_once_with(finalize_on_close=True)
     else:
         assert await async_gcs._cat(file_path) == data
+
+
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_kms_key_name(extended_gcsfs, zonal_write_mocks, file_path):
+    """Zonal writes support kms_key_name when Preconditions is available and fail
+    closed otherwise; RCU rapid writes always reject kms_key_name."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    layout = extended_gcsfs._sync_lookup_bucket_layout(bucket)
+    data = b"cmek-zonal-payload"
+
+    if layout.is_rcu or zb_hns_utils.Preconditions is None:
+        with pytest.raises(NotImplementedError, match="kms_key_name"):
+            extended_gcsfs.open(
+                file_path, "wb", finalize_on_close=True, kms_key_name=TEST_KMS_KEY
+            )
+        if zonal_write_mocks:
+            zonal_write_mocks["init_aaow"].assert_not_called()
+        else:
+            assert not extended_gcsfs.exists(file_path)
+        return
+
+    if zonal_write_mocks:
+        with extended_gcsfs.open(
+            file_path, "wb", finalize_on_close=True, kms_key_name=TEST_KMS_KEY
+        ) as f:
+            f.write(data)
+        zonal_write_mocks["init_aaow"].assert_awaited_once_with(
+            extended_gcsfs.grpc_client,
+            bucket,
+            key,
+            None,
+            _DEFAULT_FLUSH_INTERVAL_BYTES,
+            if_generation_match=None,
+            storage_class=None,
+            kms_key_name=TEST_KMS_KEY,
+            content_type="application/octet-stream",
+        )
+    else:
+        append_path = f"{file_path}-append"
+        plain_path = f"{file_path}-plain"
+        try:
+            with extended_gcsfs.open(
+                file_path, "wb", finalize_on_close=True, kms_key_name=TEST_KMS_KEY
+            ) as f:
+                f.write(data)
+            assert extended_gcsfs.cat(file_path) == data
+            assert TEST_KMS_KEY in extended_gcsfs.info(file_path)["kmsKeyName"]
+
+            with extended_gcsfs.open(
+                append_path, "ab", finalize_on_close=False, kms_key_name=TEST_KMS_KEY
+            ) as f:
+                f.write(b"part1-")
+            with extended_gcsfs.open(
+                append_path, "ab", finalize_on_close=True, kms_key_name=TEST_KMS_KEY
+            ) as f:
+                f.write(b"part2")
+            assert extended_gcsfs.cat(append_path) == b"part1-part2"
+            assert TEST_KMS_KEY in extended_gcsfs.info(append_path)["kmsKeyName"]
+
+            with extended_gcsfs.open(plain_path, "wb", finalize_on_close=False) as f:
+                f.write(b"plain")
+            with pytest.raises(ValueError, match="Cannot append with kms_key_name"):
+                with extended_gcsfs.open(
+                    plain_path, "ab", kms_key_name=TEST_KMS_KEY
+                ) as f:
+                    f.write(b"-more")
+        finally:
+            for p in (file_path, append_path, plain_path):
+                with contextlib.suppress(FileNotFoundError):
+                    extended_gcsfs.rm_file(p)
+
+
+@requires_real_gcs
+def test_zonal_pipe_file_stores_object_metadata(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """Rapid writes store content_type, metadata and fixed-key metadata, a
+    second create-only write fails, and the default content type is stored,
+    also for an explicit content_type=None."""
+    default_path = f"{file_path}-default"
+    none_path = f"{file_path}-none"
+    try:
+        extended_gcsfs.pipe_file(
+            file_path,
+            b"metadata-payload",
+            mode="create",
+            finalize_on_close=True,
+            content_type="text/csv",
+            metadata={"owner": "team-a"},
+            fixed_key_metadata={"content_language": "fr", "cache_control": "no-cache"},
+        )
+        info = extended_gcsfs.info(file_path)
+        assert info["contentType"] == "text/csv"
+        assert info["metadata"] == {"owner": "team-a"}
+        assert info["contentLanguage"] == "fr"
+        assert info["cacheControl"] == "no-cache"
+        assert extended_gcsfs.cat(file_path) == b"metadata-payload"
+
+        with pytest.raises(FileExistsError):
+            extended_gcsfs.pipe_file(
+                file_path, b"second-payload", mode="create", content_type="text/plain"
+            )
+        assert extended_gcsfs.cat(file_path) == b"metadata-payload"
+
+        extended_gcsfs.pipe_file(
+            default_path, b"default-payload", finalize_on_close=True
+        )
+        info = extended_gcsfs.info(default_path)
+        assert info["contentType"] == "application/octet-stream"
+
+        extended_gcsfs.pipe_file(
+            none_path, b"none-payload", finalize_on_close=True, content_type=None
+        )
+        info = extended_gcsfs.info(none_path)
+        assert info["contentType"] == "application/octet-stream"
+    finally:
+        for p in (file_path, default_path, none_path):
+            with contextlib.suppress(FileNotFoundError):
+                extended_gcsfs.rm_file(p)
 
 
 def test_get_file_from_zonal_bucket(extended_gcsfs, gcs_bucket_mocks):
@@ -1088,6 +1238,7 @@ async def create_mrd_side_effect(
     downloader = mock.Mock(spec=AsyncMultiRangeDownloader)
     downloader.download_ranges = mock.AsyncMock(side_effect=download_side_effect)
     downloader.persisted_size = len(file_data)
+    downloader.object_metadata = None
     downloader.close = mock.AsyncMock()
     downloader.bucket_name = "bucket"
     downloader.object_name = object_name
@@ -1308,7 +1459,7 @@ def test_mrd_stream_cleanup(extended_gcsfs, gcs_bucket_mocks):
             mocks["downloader"].close.assert_awaited()
 
 
-def _mrd_pool_with_downloads():
+def _mrd_pool_with_downloads(chunk_type=bytes):
     mock_pool = mock.AsyncMock(spec=MRDPool)
     mock_mrd = mock.AsyncMock(spec=AsyncMultiRangeDownloader)
     mock_mrd.object_name = "test_object"
@@ -1316,17 +1467,21 @@ def _mrd_pool_with_downloads():
 
     async def fake_download(ranges, metadata=None):
         for offset, length, buf in ranges:
-            buf.write(b"A" * length)
+            buf.write(chunk_type(b"A" * length))
 
     mock_mrd.download_ranges.side_effect = fake_download
     return mock_pool, mock_mrd
 
 
 @pytest.mark.asyncio
-async def test_concurrent_mrd_fetch_success(extended_gcsfs, monkeypatch):
-    """Tests that _concurrent_mrd_fetch successfully downloads and stitches chunks."""
+@pytest.mark.parametrize("chunk_type", [bytes, memoryview], ids=["bytes", "memoryview"])
+async def test_concurrent_mrd_fetch_success(extended_gcsfs, monkeypatch, chunk_type):
+    """Tests that _concurrent_mrd_fetch successfully downloads and stitches chunks.
+
+    The SDK's zero-copy read path hands chunks over as memoryview objects.
+    """
     monkeypatch.setattr(extended_gcsfs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 1)
-    mock_pool, mock_mrd = _mrd_pool_with_downloads()
+    mock_pool, mock_mrd = _mrd_pool_with_downloads(chunk_type)
 
     result = await extended_gcsfs._concurrent_mrd_fetch(
         offset=0, length=4, concurrency=4, mrd_or_pool=mock_pool
@@ -1708,3 +1863,133 @@ def test_extended_gcsfs_garbage_collection():
     gc.collect()
 
     assert ref() is None
+
+
+def test_generation_pinned_reads_after_overwrite_zb(extended_gcsfs, tmp_path):
+    """Pinned generation= reads return live version and raise FileNotFoundError on overwritten version."""
+    if not extended_gcsfs.on_google:
+        pytest.skip("Generation overwrite test requires a live GCS backend.")
+
+    target = f"{TEST_ZONAL_BUCKET}/zonal/test/gen_overwrite_{uuid.uuid4().hex}"
+    v1 = b"v1-initial-payload"
+    v2 = b"v2-overwritten-longer-payload"
+    try:
+        extended_gcsfs.pipe_file(target, v1, finalize_on_close=True)
+        gen1 = extended_gcsfs.info(target)["generation"]
+        assert extended_gcsfs.cat_file(target, generation=gen1) == v1
+
+        extended_gcsfs.pipe_file(target, v2, finalize_on_close=True)
+        gen2 = extended_gcsfs.info(target)["generation"]
+        assert gen2 != gen1
+
+        assert extended_gcsfs.cat_file(target, generation=gen2) == v2
+        assert extended_gcsfs.cat_ranges([target], [0], [10], generation=gen2) == [
+            v2[:10]
+        ]
+        lpath = tmp_path / "gen2.bin"
+        extended_gcsfs.get_file(target, str(lpath), generation=gen2)
+        assert lpath.read_bytes() == v2
+
+        with pytest.raises(FileNotFoundError):
+            extended_gcsfs.cat_file(target, generation=gen1)
+        err_res = extended_gcsfs.cat_ranges([target], [0], [5], generation=gen1)
+        assert len(err_res) == 1 and isinstance(err_res[0], FileNotFoundError)
+        with pytest.raises(FileNotFoundError):
+            extended_gcsfs.cat_ranges(
+                [target], [0], [5], on_error="raise", generation=gen1
+            )
+        with pytest.raises(FileNotFoundError):
+            extended_gcsfs.get_file(target, str(tmp_path / "gen1.bin"), generation=gen1)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            extended_gcsfs.rm_file(target)
+
+
+@requires_real_gcs
+@pytest.mark.skipif(
+    not hasattr(AsyncMultiRangeDownloader, "object_metadata"),
+    reason="Requires google-cloud-storage with AsyncMultiRangeDownloader.object_metadata",
+)
+@pytest.mark.parametrize(
+    "initial_size,append_size,checker_target",
+    [
+        pytest.param(
+            16 * 1024,
+            32 * 1024,
+            "gcsfs.extended_gcsfs.get_consistency_checker",
+            id="sequential_below_5mib",
+        ),
+        pytest.param(
+            2 * 1024 * 1024,
+            4 * 1024 * 1024,
+            "gcsfs.core.get_consistency_checker",
+            id="concurrent_above_5mib",
+        ),
+    ],
+)
+def test_get_file_grown_unfinalized_validates_stream_crc32c_live(
+    extended_gcsfs,
+    gcs_factory,
+    caplog,
+    tmp_path,
+    request,
+    initial_size,
+    append_size,
+    checker_target,
+):
+    """Test grown unfinalized downloads keep crc32c verification on a live RAPID bucket."""
+    _require_live_non_rcu_zonal(extended_gcsfs, request)
+    prefix = f"{TEST_ZONAL_BUCKET}/zonal/test/unfinalized_crc32c_{uuid.uuid4().hex}"
+    target = f"{prefix}/obj.bin"
+    initial = os.urandom(initial_size)
+    appended = os.urandom(append_size)
+    lpath = tmp_path / "downloaded.bin"
+    reader = gcs_factory(skip_instance_cache=True)
+
+    try:
+        with extended_gcsfs.open(target, "wb", finalize_on_close=False) as f:
+            f.write(initial)
+        reader.ls(prefix, detail=True)
+        cached = reader.info(target)
+        assert cached.get("timeFinalized") is None
+        assert cached["size"] < len(initial) + len(appended)
+        with extended_gcsfs.open(target, "ab", finalize_on_close=False) as f:
+            f.write(appended)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            mock.patch(
+                checker_target, wraps=gcsfs.checkers.get_consistency_checker
+            ) as spy_checker,
+        ):
+            reader.get_file(target, str(lpath), consistency="crc32c")
+
+        spy_checker.assert_called_with("crc32c")
+        assert all(c.args == ("crc32c",) for c in spy_checker.call_args_list)
+        assert "checking 'size' instead of 'crc32c'" not in caplog.text
+        assert lpath.read_bytes() == initial + appended
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            extended_gcsfs.rm(prefix, recursive=True)
+
+
+@pytest.mark.asyncio
+async def test_anon_grpc_client_tls_reaches_real_gcs():
+    """Anonymous gRPC calls to GCS must complete TLS and receive a GCS API error."""
+    if not is_real_gcs():
+        pytest.skip("Requires live GCS endpoint")
+
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    try:
+        client = await fs._get_grpc_client()
+        nonexistent_bucket = f"gcsfs-anon-tls-check-{uuid.uuid4().hex}"
+        with pytest.raises(
+            api_exceptions.NotFound,
+            match="The specified bucket does not exist",
+        ):
+            await asyncio.wait_for(
+                client.get_object(nonexistent_bucket, "obj"),
+                timeout=15.0,
+            )
+    finally:
+        await fs._close_resources()

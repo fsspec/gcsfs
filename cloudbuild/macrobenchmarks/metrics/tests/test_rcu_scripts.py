@@ -45,7 +45,7 @@ RCU_TYPES = [
     "hns_rcu_warm",
     "hns_rcu_cold",
 ]
-SEED = "gs://ckpt-bucket/seed/buildid-test-seed/model.ckpt"
+SEED = "gs://ckpt-bucket/seed/buildid-test-s/model.ckpt"
 GiB = 1 << 30
 
 # STUB_FAIL is a regex matched against the arguments (its error message is
@@ -65,6 +65,8 @@ case "$*" in
     # BUCKET in STUB_CACHES stands for the listed bucket.
     b="${6#gs://}"; [ -n "$STUB_CACHES" ] && printf '%s\n' "${STUB_CACHES//BUCKET/$b}" ;;
   "storage buckets list"*) [ -n "$STUB_BUCKETS" ] && printf '%s\n' "$STUB_BUCKETS" ;;
+  "container clusters list"*) [ -n "$STUB_CLUSTERS" ] && printf '%s\n' "$STUB_CLUSTERS" ;;
+  "builds list"*) [ -n "$STUB_ONGOING_BUILDS" ] && printf '%s\n' "$STUB_ONGOING_BUILDS" ;;
   "storage du"*) [ -n "$STUB_DU" ] && printf '%s\n' "$STUB_DU" ;;
   "storage ls"*) [ -n "$STUB_LS" ] && printf '%s\n' "$STUB_LS" ;;
 esac
@@ -87,6 +89,19 @@ def _stub(body):
     return f"#!/usr/bin/env bash\n{body}\n"
 
 
+# Reports the pinned version, so lib.sh's install_helm skips the download.
+PINNED_HELM_VERSION = re.search(
+    r'^HELM_VERSION="([^"]+)"',
+    (REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh").read_text(),
+    re.M,
+).group(1)
+HELM_STUB = _stub(
+    'echo "helm $*" >> "$STUB_LOG"\n'
+    f'[[ "$1" == version ]] && echo "{PINNED_HELM_VERSION}"\n'
+    "exit 0"
+)
+
+
 @pytest.fixture
 def env(tmp_path):
     """Stub plumbing plus default substitution values."""
@@ -95,7 +110,7 @@ def env(tmp_path):
     for name, body in {
         "gcloud": GCLOUD_STUB,
         "kubectl": KUBECTL_STUB,
-        "helm": _stub('echo "helm $*" >> "$STUB_LOG"'),
+        "helm": HELM_STUB,
         "curl": _stub('echo "curl $*" >> "$STUB_LOG"'),
         "sleep": _stub('echo "sleep $*" >> "$STUB_LOG"'),
         "python3": _stub('echo "python3 is not in the gcloud image" >&2; exit 1'),
@@ -192,8 +207,10 @@ def _job(env):
 
 
 def test_rcu_steps_run_after_provisioning_and_seeding_and_before_the_clock():
+    assert STEPS["check-cluster"]["waitFor"] == ["init-variables"]
+    assert STEPS["create-buckets"]["waitFor"] == ["check-cluster"]
     assert sorted(STEPS["rcu-stage"]["waitFor"]) == ["create-buckets", "create-cluster"]
-    assert STEPS["seed-checkpoint"]["waitFor"] == ["rcu-stage"]
+    assert sorted(STEPS["seed-checkpoint"]["waitFor"]) == ["check-cluster", "rcu-stage"]
     assert STEPS["rcu-prepare-reads"]["waitFor"] == ["seed-checkpoint"]
     assert STEPS["run-workload"]["waitFor"] == ["rcu-prepare-reads"]
 
@@ -235,6 +252,14 @@ def test_init_accepts_rcu_bucket_types(init_env, bucket_type):
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _build_var(init_env, "RUN_ID") == "buildid-1234abcd"
+    assert _build_var(init_env, "DATASET_BUCKET") == "pfx-macrobench-dataset-1234abcd"
+
+
+def test_init_omits_dataset_bucket_when_dataset_path_is_empty(init_env):
+    proc, _ = _run_step("init-variables", init_env, _DATASET_PATH="")
+
+    assert proc.returncode == 1
+    assert _build_var(init_env, "DATASET_BUCKET") is None
 
 
 @pytest.mark.parametrize("bucket_type", ["rcu_z", "standard_rcu", "standard_rcu_hot"])
@@ -308,6 +333,7 @@ def test_create_buckets_adds_a_rapid_cache_in_the_run_zone(env, bucket_type, hns
         (create,) = _calls(calls, f"gcloud storage buckets create gs://{bucket} ")
         assert "--location=us-central1" in create
         assert "--uniform-bucket-level-access" in create
+        assert "--soft-delete-duration=0" in create
         assert ("--enable-hierarchical-namespace" in create) == hns
         assert "--placement" not in create and "RAPID" not in create
         (cache,) = _calls(
@@ -453,6 +479,7 @@ def test_create_buckets_adds_no_cache_for_non_rcu_types(env, bucket_type):
 
     assert proc.returncode == 0, proc.stderr
     assert _calls(calls, "gcloud alpha") == []
+    assert not any("--soft-delete-duration" in c for c in calls)
 
 
 # --- delete-buckets / cleanup-leaked-resources ------------------------------
@@ -490,6 +517,28 @@ def test_delete_buckets_keeps_going_when_teardown_calls_fail(env):
     assert [d.split()[4] for d in deletes] == [
         "gs://ckpt-bucket",
         "gs://dataset-bucket",
+    ]
+
+
+@pytest.mark.parametrize("dataset_line", ["", "export DATASET_BUCKET=\n"])
+def test_delete_buckets_skips_dataset_bucket_when_unset_or_empty(env, dataset_line):
+    build_vars = Path(env["BUILD_VARS_FILE"])
+    build_vars.write_text(
+        build_vars.read_text().replace(
+            "export DATASET_BUCKET=dataset-bucket\n", dataset_line
+        )
+    )
+
+    proc, calls = _run_step("delete-buckets", env)
+
+    assert proc.returncode == 0, proc.stderr
+    assert calls == [
+        "gcloud storage rm --recursive --project=test-project gs://ckpt-bucket",
+        (
+            "gcloud alpha storage buckets rapid-caches list gs://ckpt-bucket "
+            "--project=test-project --format=value(id,state)"
+        ),
+        "gcloud storage buckets delete gs://ckpt-bucket --project=test-project --quiet",
     ]
 
 
@@ -853,13 +902,55 @@ def test_workload_releases_enable_rcu_rapid_write_only_for_rcu_z(
 
 
 @pytest.mark.parametrize(
-    ("listing", "failures"),
-    [("model.ckpt\tRAPID", []), ("model.ckpt\tSTANDARD", ["run-workload"])],
+    ("listing", "failures", "expected_stdout"),
+    [
+        pytest.param(
+            "model.ckpt\tRAPID\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000",
+            [],
+            "1 RAPID, 0 transitioned to STANDARD",
+            id="rapid-object-passes",
+        ),
+        pytest.param(
+            (
+                "model.ckpt\tRAPID\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000\n"
+                ".validate_storage_marker\tSTANDARD\t2026-12-08T03:32:58+0000\t2026-12-08T04:33:12+0000"
+            ),
+            [],
+            "1 RAPID, 1 transitioned to STANDARD",
+            id="rapid-and-transitioned-standard-pass",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000",
+            ["run-workload"],
+            None,
+            id="direct-standard-equal-timestamps-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD",
+            ["run-workload"],
+            None,
+            id="standard-missing-timestamps-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD\t\t2026-12-08T04:33:12+0000",
+            ["run-workload"],
+            None,
+            id="standard-missing-creation-time-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tNEARLINE\t2026-12-08T03:32:58+0000\t2026-12-08T04:33:12+0000",
+            ["run-workload"],
+            None,
+            id="non-standard-class-later-update-fails",
+        ),
+    ],
 )
-def test_run_workload_checks_z_checkpoint_saves_are_rapid(env, listing, failures):
+def test_run_workload_checks_z_checkpoint_saves_were_written_as_rapid(
+    env, listing, failures, expected_stdout
+):
     _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
 
-    _, calls = _run_step(
+    proc, calls = _run_step(
         "run-workload",
         env,
         _BUCKET_TYPE="standard_rcu_z",
@@ -868,9 +959,138 @@ def test_run_workload_checks_z_checkpoint_saves_are_rapid(env, listing, failures
     )
 
     assert _failures(env) == failures
-    listings = _calls(calls, "gcloud storage objects list")
-    assert listings
-    assert all(
-        c.startswith("gcloud storage objects list gs://ckpt-bucket/checkpoints/** ")
-        for c in listings
+    if expected_stdout is not None:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert expected_stdout in proc.stdout
+    else:
+        assert proc.returncode != 0
+    (listing_call,) = _calls(calls, "gcloud storage objects list")
+    assert listing_call == (
+        "gcloud storage objects list gs://ckpt-bucket/checkpoints/** "
+        "--format=value(name,storage_class,creation_time,storage_class_update_time)"
     )
+
+
+def test_run_workload_skips_z_checkpoint_check_when_no_objects_exist(env):
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
+
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _BUCKET_TYPE="standard_rcu_z",
+        _SEED_CHECKPOINT="false",
+        STUB_LIST="",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+    assert "skipping RAPID save check" in proc.stdout
+    (listing_call,) = _calls(calls, "gcloud storage objects list")
+    assert listing_call == (
+        "gcloud storage objects list gs://ckpt-bucket/checkpoints/** "
+        "--format=value(name,storage_class,creation_time,storage_class_update_time)"
+    )
+
+
+def test_run_workload_fails_when_z_checkpoint_listing_errors(env):
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
+
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _BUCKET_TYPE="standard_rcu_z",
+        _SEED_CHECKPOINT="false",
+        STUB_FAIL="storage objects list",
+    )
+
+    assert proc.returncode != 0
+    assert _failures(env) == ["run-workload"]
+    assert len(_calls(calls, "gcloud storage objects list")) == 1
+
+
+def test_verify_written_as_rapid_fails_on_gcloud_error_without_errexit(env):
+    helper_env = {**env, "STUB_FAIL": "storage objects list"}
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                "source cloudbuild/macrobenchmarks/scripts/lib.sh "
+                '&& verify_written_as_rapid "gs://ckpt-bucket/checkpoints/"'
+            ),
+        ],
+        cwd=REPO,
+        env=helper_env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode != 0
+    assert "skipping RAPID save check" not in proc.stdout
+
+
+@pytest.mark.parametrize("step", ["seed-checkpoint", "run-workload"])
+def test_workload_releases_pass_requirements_via_set_literal(env, step):
+    comma_reqs = "google-adk[fsspec,eval]==2.15.1 gcsfs>=2026.9.0,<2027"
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/", SEEDED_CKPT_PATH=SEED)
+
+    proc, calls = _run_step(step, env, _REQUIREMENTS=comma_reqs, STUB_LS=SEED)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (install,) = _calls(calls, "helm install")
+    assert f"--set-literal workload.requirements={comma_reqs}" in install
+    assert "--set workload.requirements=" not in install
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="needs helm")
+def test_shared_workload_helm_args_preserves_comma_requirements_with_helm():
+    comma_reqs = "google-adk[fsspec,eval]==2.15.1 gcsfs>=2026.9.0,<2027"
+    chart = (
+        REPO
+        / "gcsfs/tests/perf/macrobenchmarks/workloads/hf-datasets-pytorch-lightning/helm_chart"
+    )
+    helm_env = {
+        "PATH": os.environ["PATH"],
+        "_DATASET_PATH": "gs://src-bucket/data",
+        "_MODEL_ID": "gs://models/llama",
+        "_IMAGE": "test-image:1",
+        "_HF_TOKEN": "",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "4",
+        "_REQUIREMENTS": comma_reqs,
+        "_TRAINING_STRATEGY": "ddp",
+        "_TENSOR_PARALLEL_SIZE": "4",
+        "_DATA_PARALLEL_SIZE": "2",
+        "_EPOCHS": "3",
+        "_SHUFFLE_BUFFER_SIZE": "1000",
+        "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS": "10",
+        "_DATALOADER_PREFETCH_FACTOR": "2",
+        "_DATALOADER_WORKERS": "4",
+        "_MACHINE_TYPE": "c4-standard-192",
+    }
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                "source cloudbuild/macrobenchmarks/scripts/lib.sh "
+                "&& shared_workload_helm_args "
+                '&& helm template test "$1" -f "$1/values_base.yaml" '
+                '"${SHARED_HELM_ARGS[@]}"'
+            ),
+            "_",
+            str(chart),
+        ],
+        cwd=REPO,
+        env=helm_env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    docs = [doc for doc in yaml.safe_load_all(proc.stdout) if doc]
+    (jobset,) = [doc for doc in docs if doc["kind"] == "JobSet"]
+    container = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+        "spec"
+    ]["containers"][0]
+    env_map = {item["name"]: item.get("value") for item in container["env"]}
+    assert env_map["REQUIREMENTS"] == comma_reqs

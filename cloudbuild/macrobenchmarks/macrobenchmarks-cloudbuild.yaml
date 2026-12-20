@@ -59,9 +59,40 @@ substitutions:
   _WORKLOAD_TIMEOUT_SECONDS: "14400"
   _JOBSET_VERSION: "v0.12.0"
   _SKIP_CLEANUP: "false"
+  # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
+  _RUN_SOURCE: "manual"
   # *_rcu_warm only: seconds to wait after the warm-up reads for the cache to
   # ingest the objects. Empty => 120 + 1.5 per GiB of the warmed objects.
   _RCU_WARMUP_SETTLE_SECONDS: ""
+  # _WORKLOAD=adk-agent only: iterative-workspace, genmedia-pipeline or
+  # hitl-handoff. Needs _SEED_CHECKPOINT=false.
+  _SCENARIO: "iterative-workspace"
+  # _WORKLOAD=hf-datasets-pytorch-lightning only: "" (gcsfs default), true or
+  # false turns gcsfs parallel upload on or off for the measured run. true needs
+  # _TRAINING_STRATEGY ddp, fsdp_full or model_parallel_full.
+  _PARALLEL_UPLOAD: ""
+  # Accelerator type ("cpu", "gpu", or "tpu"). Non-cpu requires _CLUSTER.
+  _ACCELERATOR: "cpu"
+  # Shared-cluster target in "<project>/<location>/<name>" form. Empty runs in
+  # ephemeral CPU mode (creates and deletes a per-run GKE cluster).
+  _CLUSTER: ""
+  _NAMESPACE: "default"
+  _KUEUE_QUEUE: ""
+  _GPU_RDMA_CLAIM_TEMPLATE: ""
+  # GPUs per node on the shared GPU pool (enforces full-node multi-node runs).
+  _GPUS_PER_NODE: "8"
+  # Shared-cluster TPU knobs (_ACCELERATOR=tpu, _WORKLOAD=ray-data-ray-train-pytorch).
+  _TPU_ACCELERATOR: ""
+  _TPU_TOPOLOGY: ""
+  _TPU_PRIORITY: ""
+  _TPU_CHIPS_PER_NODE: "4"
+  # Shared-cluster seed-checkpoint topology (runs on a CPU node pool).
+  _SEED_MACHINE_TYPE: ""
+  _SEED_NODES: ""
+  _SEED_RANKS_PER_NODE: ""
+  # Optional comma-separated key=value taints of the shared seed CPU node pool
+  # (each becomes an Equal / NoSchedule toleration on the seed pods only).
+  _SEED_TOLERATIONS: ""
 
 # Each step's logic lives in scripts/<step>.sh; the step bodies below are just
 # the env wiring (Cloud Build substitutions reach the scripts as environment
@@ -78,6 +109,7 @@ steps:
       - "_ZONE=${_ZONE}"
       - "_GKE_SERVICE_ACCOUNT=${_GKE_SERVICE_ACCOUNT}"
       - "_WORKLOAD=${_WORKLOAD}"
+      - "_SCENARIO=${_SCENARIO}"
       - "_DATASET_PATH=${_DATASET_PATH}"
       - "_REQUIREMENTS=${_REQUIREMENTS}"
       - "_BUCKET_TYPE=${_BUCKET_TYPE}"
@@ -89,6 +121,7 @@ steps:
       - "_CKPT_TO_KEEP=${_CKPT_TO_KEEP}"
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
       - "_MODEL_ID=${_MODEL_ID}"
+      - "_HF_TOKEN=${_HF_TOKEN}"
       - "_TRAINING_STRATEGY=${_TRAINING_STRATEGY}"
       - "_TENSOR_PARALLEL_SIZE=${_TENSOR_PARALLEL_SIZE}"
       - "_DATA_PARALLEL_SIZE=${_DATA_PARALLEL_SIZE}"
@@ -105,6 +138,23 @@ steps:
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
       - "_RCU_WARMUP_SETTLE_SECONDS=${_RCU_WARMUP_SETTLE_SECONDS}"
+      - "_RUN_SOURCE=${_RUN_SOURCE}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
+      - "_CLUSTER=${_CLUSTER}"
+      - "_NAMESPACE=${_NAMESPACE}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
+      - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"
+      - "_TPU_TOPOLOGY=${_TPU_TOPOLOGY}"
+      - "_TPU_PRIORITY=${_TPU_PRIORITY}"
+      - "_TPU_CHIPS_PER_NODE=${_TPU_CHIPS_PER_NODE}"
+      - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
+      - "_SEED_NODES=${_SEED_NODES}"
+      - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
+      - "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}"
+      - "BUILD_TIMEOUT_SECONDS=86400"
     args: ["cloudbuild/macrobenchmarks/scripts/init_variables.sh"]
     waitFor: ["-"]
 
@@ -114,7 +164,12 @@ steps:
     allowFailure: true
     env:
       - "PROJECT_ID=${PROJECT_ID}"
+      - "LOCATION=${LOCATION}"
       - "_INFRA_PREFIX=${_INFRA_PREFIX}"
+      - "_CLUSTER=${_CLUSTER}"
+      - "_ZONE=${_ZONE}"
+      # Keep in sync with the timeout at the bottom of this file.
+      - "BUILD_TIMEOUT_SECONDS=86400"
     args: ["cloudbuild/macrobenchmarks/scripts/cleanup_leaked_resources.sh"]
     waitFor: ["init-variables"]
 
@@ -127,9 +182,10 @@ steps:
       - "LOCATION=${LOCATION}"
       - "_BUCKET_TYPE=${_BUCKET_TYPE}"
       - "_ZONE=${_ZONE}"
+      - "_WORKLOAD=${_WORKLOAD}"
       - "_DATASET_PATH=${_DATASET_PATH}"
     args: ["cloudbuild/macrobenchmarks/scripts/create_buckets.sh"]
-    waitFor: ["init-variables"]
+    waitFor: ["check-cluster"]
 
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "create-cluster"
@@ -138,12 +194,25 @@ steps:
     env:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
+      - "_CLUSTER=${_CLUSTER}"
       - "_GKE_SERVICE_ACCOUNT=${_GKE_SERVICE_ACCOUNT}"
       - "_MACHINE_TYPE=${_MACHINE_TYPE}"
       - "_NODES=${_NODES}"
       - "_JOBSET_VERSION=${_JOBSET_VERSION}"
       - "_ENABLE_TIER1_NETWORKING=${_ENABLE_TIER1_NETWORKING}"
     args: ["cloudbuild/macrobenchmarks/scripts/create_cluster.sh"]
+    waitFor: ["init-variables"]
+
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "check-cluster"
+    entrypoint: "bash"
+    allowFailure: true
+    env:
+      - "PROJECT_ID=${PROJECT_ID}"
+      - "_ZONE=${_ZONE}"
+      - "_CLUSTER=${_CLUSTER}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+    args: ["cloudbuild/macrobenchmarks/scripts/check_cluster.sh"]
     waitFor: ["init-variables"]
 
   # *_rcu_* only: stage the dataset in the state the bucket type measures.
@@ -184,7 +253,9 @@ steps:
       - "_REQUIREMENTS=${_REQUIREMENTS}"
       - "_SEED_CHECKPOINT=${_SEED_CHECKPOINT}"
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
-      # Seed and measured runs must use identical shard order for restore.
+      # Seed and measured runs must use identical batch shape and shard order for restore.
+      - "_PER_DEVICE_BATCH=${_PER_DEVICE_BATCH}"
+      - "_GRAD_ACCUM=${_GRAD_ACCUM}"
       - "_EPOCHS=${_EPOCHS}"
       - "_SHUFFLE_BUFFER_SIZE=${_SHUFFLE_BUFFER_SIZE}"
       - "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS=${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}"
@@ -192,8 +263,21 @@ steps:
       - "_DATALOADER_WORKERS=${_DATALOADER_WORKERS}"
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
+      - "_INFRA_PREFIX=${_INFRA_PREFIX}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
+      - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"
+      - "_TPU_TOPOLOGY=${_TPU_TOPOLOGY}"
+      - "_TPU_PRIORITY=${_TPU_PRIORITY}"
+      - "_TPU_CHIPS_PER_NODE=${_TPU_CHIPS_PER_NODE}"
+      - "_SEED_MACHINE_TYPE=${_SEED_MACHINE_TYPE}"
+      - "_SEED_NODES=${_SEED_NODES}"
+      - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
+      - "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}"
     args: ["cloudbuild/macrobenchmarks/scripts/seed_checkpoint.sh"]
-    waitFor: ["rcu-stage"]
+    waitFor: ["rcu-stage", "check-cluster"]
 
   # *_rcu_* only: put the seed checkpoint and the dataset in the state the
   # bucket type measures (warm-up reads, or fresh copies for cold) before
@@ -222,6 +306,7 @@ steps:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
       - "_WORKLOAD=${_WORKLOAD}"
+      - "_SCENARIO=${_SCENARIO}"
       - "_BUCKET_TYPE=${_BUCKET_TYPE}"
       - "_DATASET_PATH=${_DATASET_PATH}"
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
@@ -249,6 +334,16 @@ steps:
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
+      - "_INFRA_PREFIX=${_INFRA_PREFIX}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_GPU_RDMA_CLAIM_TEMPLATE=${_GPU_RDMA_CLAIM_TEMPLATE}"
+      - "_GPUS_PER_NODE=${_GPUS_PER_NODE}"
+      - "_TPU_ACCELERATOR=${_TPU_ACCELERATOR}"
+      - "_TPU_TOPOLOGY=${_TPU_TOPOLOGY}"
+      - "_TPU_PRIORITY=${_TPU_PRIORITY}"
+      - "_TPU_CHIPS_PER_NODE=${_TPU_CHIPS_PER_NODE}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
     waitFor: ["rcu-prepare-reads"]
 
@@ -267,6 +362,7 @@ steps:
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
       - "_SEED_CHECKPOINT=${_SEED_CHECKPOINT}"
       - "_WORKLOAD=${_WORKLOAD}"
+      - "_SCENARIO=${_SCENARIO}"
       - "_REQUIREMENTS=${_REQUIREMENTS}"
       - "_IMAGE=${_IMAGE}"
       - "_BUCKET_TYPE=${_BUCKET_TYPE}"
@@ -287,6 +383,8 @@ steps:
       - "_SHUFFLE_BUFFER_SIZE=${_SHUFFLE_BUFFER_SIZE}"
       - "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS=${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}"
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
     args: ["cloudbuild/macrobenchmarks/scripts/scrape_metrics.sh"]
     waitFor: ["run-workload"]
 
@@ -313,6 +411,7 @@ steps:
     env:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
+      - "_CLUSTER=${_CLUSTER}"
       - "_SKIP_CLEANUP=${_SKIP_CLEANUP}"
     args: ["cloudbuild/macrobenchmarks/scripts/cleanup_cluster.sh"]
     waitFor: ["cleanup-helm"]
@@ -332,7 +431,7 @@ steps:
     args: ["cloudbuild/macrobenchmarks/scripts/check_failure.sh"]
     waitFor: ["cleanup-cluster", "delete-buckets", "upload-summary"]
 
-timeout: "21600s"
+timeout: "86400s"
 
 options:
   logging: CLOUD_LOGGING_ONLY

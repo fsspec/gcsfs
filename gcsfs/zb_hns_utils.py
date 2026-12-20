@@ -3,6 +3,9 @@ import collections
 import concurrent.futures
 import contextlib
 import ctypes
+import datetime
+import functools
+import inspect
 import logging
 import os
 import sys
@@ -12,6 +15,7 @@ from io import BytesIO
 
 from fsspec.asyn import FSTimeoutError
 from google.api_core.exceptions import FailedPrecondition, NotFound
+from google.cloud.storage import Blob, Bucket
 from google.cloud.storage.asyncio.async_appendable_object_writer import (
     _DEFAULT_FLUSH_INTERVAL_BYTES,
     AsyncAppendableObjectWriter,
@@ -21,6 +25,8 @@ from google.cloud.storage.asyncio.async_multi_range_downloader import (
 )
 
 from gcsfs.retry import GenerationMismatchError
+from gcsfs.telemetry import manager as telemetry_manager
+from gcsfs.telemetry.context import GRPC_METADATA_KEY
 
 try:
     from google.cloud.storage.asyncio.async_appendable_object_writer import (
@@ -30,6 +36,7 @@ except ImportError:  # releases before googleapis/google-cloud-python#18641
     Preconditions = None
 
 MRD_MAX_RANGES = 1000  # MRD supports up to 1000 ranges per request
+ZERO_COPY_BIDI_READ_ENV_VAR = "GCS_PYTHON_CLIENT_ZERO_COPY_BIDI_READ"
 try:
     DEFAULT_CONCURRENCY = int(os.environ.get("DEFAULT_GCSFS_CONCURRENCY", "4"))
 except ValueError:
@@ -37,20 +44,94 @@ except ValueError:
 MAX_PREFETCH_SIZE = 256 * 1024 * 1024
 logger = logging.getLogger("gcsfs")
 
+SUPPORTED_FIXED_KEY_METADATA = {
+    "content_encoding": "contentEncoding",
+    "cache_control": "cacheControl",
+    "content_disposition": "contentDisposition",
+    "content_language": "contentLanguage",
+    "custom_time": "customTime",
+}
+
 
 try:
-    PyBytes_FromStringAndSize = ctypes.pythonapi.PyBytes_FromStringAndSize
+    # A private handle to the interpreter: ctypes.pythonapi shares one function
+    # object per symbol with every other library in the process, so setting
+    # argtypes there would be a process-wide mutation.
+    _pythonapi = ctypes.PyDLL(ctypes.pythonapi._name, handle=ctypes.pythonapi._handle)
+
+    PyBytes_FromStringAndSize = _pythonapi.PyBytes_FromStringAndSize
     PyBytes_FromStringAndSize.argtypes = (ctypes.c_void_p, ctypes.c_ssize_t)
     PyBytes_FromStringAndSize.restype = ctypes.py_object
 
-    PyBytes_AsString = ctypes.pythonapi.PyBytes_AsString
+    PyBytes_AsString = _pythonapi.PyBytes_AsString
     PyBytes_AsString.argtypes = (ctypes.py_object,)
     PyBytes_AsString.restype = ctypes.c_void_p
+
+    class _PyBuffer(ctypes.Structure):
+        _fields_ = [
+            ("buf", ctypes.c_void_p),
+            ("obj", ctypes.c_void_p),
+            ("len", ctypes.c_ssize_t),
+            ("itemsize", ctypes.c_ssize_t),
+            ("readonly", ctypes.c_int),
+            ("ndim", ctypes.c_int),
+            ("format", ctypes.c_char_p),
+            ("shape", ctypes.c_void_p),
+            ("strides", ctypes.c_void_p),
+            ("suboffsets", ctypes.c_void_p),
+            ("internal", ctypes.c_void_p),
+        ]
+
+    # PyDLL raises the pending Python exception itself when a call returns -1,
+    # so PyObject_GetBuffer needs no return-code check at the call site.
+    PyObject_GetBuffer = _pythonapi.PyObject_GetBuffer
+    PyObject_GetBuffer.argtypes = (
+        ctypes.py_object,
+        ctypes.POINTER(_PyBuffer),
+        ctypes.c_int,
+    )
+    PyObject_GetBuffer.restype = ctypes.c_int
+    PyBuffer_Release = _pythonapi.PyBuffer_Release
+    PyBuffer_Release.argtypes = (ctypes.POINTER(_PyBuffer),)
+    PyBuffer_Release.restype = None
     HAS_CPYTHON_API = True
 except Exception:
     PyBytes_FromStringAndSize = None
     PyBytes_AsString = None
+    PyObject_GetBuffer = None
+    PyBuffer_Release = None
     HAS_CPYTHON_API = False
+
+
+def _enable_zero_copy_bidi_read():
+    """Opt into google-cloud-storage's zero-copy BidiReadObject parser unless already set."""
+    os.environ.setdefault(ZERO_COPY_BIDI_READ_ENV_VAR, "1")
+
+
+@functools.lru_cache(maxsize=32)
+def _method_accepts_memoryview(download_ranges_attr):
+    try:
+        params = inspect.signature(download_ranges_attr).parameters
+    except (TypeError, ValueError):
+        return False
+    return "accepts_memoryview" in params
+
+
+def _download_ranges_kwargs(mrd_type):
+    """Extra keyword arguments for ``mrd_type.download_ranges()``.
+
+    google-cloud-storage releases with ``download_ranges(accepts_memoryview=)``
+    can hand each chunk over as a memoryview of the received gRPC message
+    instead of copying it into ``bytes`` first; the zonal read sinks
+    (``BytesIO``, ``PartialView``, ``DirectMemmoveBuffer``) copy from any
+    buffer, so ask for that. Older releases get no extra argument.
+    """
+    attr = getattr(mrd_type, "download_ranges", None)
+    try:
+        supported = _method_accepts_memoryview(attr)
+    except TypeError:
+        supported = False
+    return {"accepts_memoryview": True} if supported else {}
 
 
 async def init_mrd(
@@ -67,10 +148,16 @@ async def init_mrd(
     """
     from gcsfs.core import _get_cache_type_header_value
 
-    metadata = None
+    _enable_zero_copy_bidi_read()
+
+    metadata = []
     cache_val = _get_cache_type_header_value(cache_type, cache_source)
     if cache_val:
-        metadata = [("x-goog-api-client", cache_val)]
+        metadata.append(("x-goog-api-client", cache_val))
+
+    encoded = telemetry_manager.default_usage_tracker.encode_features()
+    if encoded:
+        metadata.append((GRPC_METADATA_KEY, encoded))
 
     kwargs = {}
     if metadata:
@@ -94,7 +181,9 @@ async def download_range(offset, length, mrd):
     if length == 0:
         return b""
     buffer = BytesIO()
-    await mrd.download_ranges([(offset, length, buffer)])
+    await mrd.download_ranges(
+        [(offset, length, buffer)], **_download_ranges_kwargs(type(mrd))
+    )
     data = buffer.getvalue()
     bytes_downloaded = len(data)
 
@@ -140,7 +229,10 @@ async def download_ranges(ranges, mrd):
     if tasks:
         # The MRD expects list of (offset, length, buffer)
         # We extract these from our task list
-        await mrd.download_ranges([(off, length, buf) for _, off, length, buf in tasks])
+        await mrd.download_ranges(
+            [(off, length, buf) for _, off, length, buf in tasks],
+            **_download_ranges_kwargs(type(mrd)),
+        )
 
     # Map results back to their original positions
     results = [b""] * len(ranges)
@@ -169,6 +261,73 @@ async def download_ranges(ranges, mrd):
     return results
 
 
+def _normalize_kms_generation(generation):
+    """Validate and normalize ``generation`` to ``int`` when ``kms_key_name`` is set."""
+    if isinstance(generation, bool) or not isinstance(generation, (int, str)):
+        raise ValueError(
+            f"generation must be a non-negative integer, got {generation!r}"
+        )
+    try:
+        gen_int = int(generation)
+    except ValueError as e:
+        raise ValueError(
+            f"generation must be a non-negative integer, got {generation!r}"
+        ) from e
+    if gen_int < 0:
+        raise ValueError(
+            f"generation must be a non-negative integer, got {generation!r}"
+        )
+    return gen_int
+
+
+def build_blob(
+    bucket,
+    key,
+    content_type,
+    metadata,
+    fixed_key_metadata,
+    storage_class,
+    kms_key_name,
+    generation=None,
+):
+    """Returns the ``Blob`` describing the object to create.
+
+    A value of ``None`` (or an empty ``metadata`` or ``kms_key_name``) leaves
+    its field unset. ``metadata`` keys and values are sent as strings.
+    ``fixed_key_metadata`` keys other than the ones in
+    ``SUPPORTED_FIXED_KEY_METADATA`` are ignored.
+    """
+    blob = Blob(key, Bucket(None, bucket), generation=generation)
+    if content_type is not None:
+        blob.content_type = content_type
+    if metadata:
+        blob.metadata = {
+            str(k): "" if v is None else str(v) for k, v in metadata.items()
+        }
+    if storage_class is not None:
+        blob.storage_class = storage_class
+    if kms_key_name:
+        if "/cryptoKeyVersions/" in kms_key_name:
+            raise ValueError(
+                "kms_key_name must not include /cryptoKeyVersions/: GCS encrypts "
+                "new objects with the key's primary version."
+            )
+        blob.kms_key_name = kms_key_name
+    fixed_key_metadata = fixed_key_metadata or {}
+    for name in SUPPORTED_FIXED_KEY_METADATA:
+        value = fixed_key_metadata.get(name)
+        if value is None:
+            continue
+        if name == "custom_time":
+            if isinstance(value, str):
+                value = datetime.datetime.fromisoformat(value)
+            # Blob.custom_time expects UTC.
+            if value.tzinfo is not None:
+                value = value.astimezone(datetime.timezone.utc)
+        setattr(blob, name, value)
+    return blob
+
+
 async def init_aaow(
     grpc_client,
     bucket_name,
@@ -177,6 +336,10 @@ async def init_aaow(
     flush_interval_bytes=None,
     if_generation_match=None,
     storage_class=None,
+    kms_key_name=None,
+    content_type=None,
+    metadata=None,
+    fixed_key_metadata=None,
 ):
     """
     Creates and opens the AsyncAppendableObjectWriter.
@@ -192,6 +355,17 @@ async def init_aaow(
     default new objects to ``STANDARD``, which appendable writes reject, so
     writes to them must request ``"RAPID"``; Zonal buckets already default to
     ``RAPID`` and leave it unset.
+
+    ``kms_key_name`` encrypts newly created or overwritten objects via
+    ``AsyncAppendableObjectWriter.from_blob`` (requires a google-cloud-storage
+    release whose ``AsyncAppendableObjectWriter.from_blob`` accepts
+    ``Preconditions``). Combining ``kms_key_name`` with a positive
+    ``generation`` raises ``ValueError`` because ``AppendObjectSpec`` resumes an
+    existing object without reading ``Blob`` metadata.
+
+    ``content_type``, ``metadata`` and ``fixed_key_metadata`` are set on the
+    ``Blob`` of a newly created or overwritten object. Appends to an existing
+    generation ignore them with a warning.
     """
     writer_options = {}
     # Only pass flush_interval_bytes if the user explicitly provided a
@@ -206,6 +380,13 @@ async def init_aaow(
         raise ValueError(
             "if_generation_match cannot be combined with an explicit generation"
         )
+    if kms_key_name and generation is not None:
+        gen_int = _normalize_kms_generation(generation)
+        if gen_int > 0:
+            raise ValueError(
+                "kms_key_name cannot be set for an existing object generation"
+            )
+        generation = gen_int
     if if_generation_match == 0:
         # Every SDK release maps generation=0 to WriteObjectSpec(if_generation_match=0).
         generation = 0
@@ -216,18 +397,60 @@ async def init_aaow(
                 "release whose AsyncAppendableObjectWriter accepts Preconditions"
             )
         kwargs["preconditions"] = Preconditions(if_generation_match=if_generation_match)
-    if storage_class is not None:
-        kwargs["storage_class"] = storage_class
-    writer = AsyncAppendableObjectWriter(
-        client=grpc_client,
-        bucket_name=bucket_name,
-        object_name=object_name,
-        generation=generation,
-        writer_options=writer_options,
-        **kwargs,
-    )
+    has_metadata = bool(content_type or metadata or fixed_key_metadata)
+    if has_metadata and generation not in (None, 0, "0"):
+        # AppendObjectSpec resumes the existing object and ignores the resource.
+        ignored = {
+            "content_type": content_type,
+            "metadata": metadata,
+            "fixed_key_metadata": fixed_key_metadata,
+        }
+        logger.warning(
+            "%s ignored when appending to an existing object.",
+            ", ".join(name for name, value in ignored.items() if value),
+        )
+        has_metadata = False
+    if kms_key_name or has_metadata:
+        if kms_key_name and Preconditions is None:
+            raise NotImplementedError(
+                "kms_key_name on Zonal buckets requires a google-cloud-storage "
+                "release whose AsyncAppendableObjectWriter.from_blob accepts Preconditions."
+            )
+        # Released from_blob takes no generation argument and passes
+        # blob.generation to the writer, so create-only puts 0 on the Blob.
+        blob = build_blob(
+            bucket_name,
+            object_name,
+            content_type,
+            metadata,
+            fixed_key_metadata,
+            storage_class,
+            kms_key_name,
+            generation,
+        )
+        if kms_key_name:
+            kwargs["generation"] = generation
+        writer = AsyncAppendableObjectWriter.from_blob(
+            client=grpc_client,
+            blob=blob,
+            writer_options=writer_options,
+            **kwargs,
+        )
+    else:
+        if storage_class is not None:
+            kwargs["storage_class"] = storage_class
+        writer = AsyncAppendableObjectWriter(
+            client=grpc_client,
+            bucket_name=bucket_name,
+            object_name=object_name,
+            generation=generation,
+            writer_options=writer_options,
+            **kwargs,
+        )
+    encoded = telemetry_manager.default_usage_tracker.encode_features()
+    open_kwargs = {"metadata": [(GRPC_METADATA_KEY, encoded)]} if encoded else {}
     try:
-        await writer.open()
+        await writer.open(**open_kwargs)
     except FailedPrecondition as e:
         if if_generation_match is None:
             # No precondition was requested (e.g. appending to a finalized
@@ -388,23 +611,52 @@ class PartialView:
         """
         Schedules a write operation to memory mapping.
         """
-        if not isinstance(data, bytes):
-            raise ValueError(f"Expected bytes, but got {type(data)}")
+        owned_view = None
+        if type(data) is not bytes:
+            # Any C-contiguous buffer-protocol object, as an unsigned-byte view
+            # so len() is the byte count the memmove and accounting rely on.
+            try:
+                with memoryview(data) as view:
+                    if not view.c_contiguous:
+                        raise TypeError("underlying buffer is not C-contiguous")
+                    if view.nbytes == 0:
+                        data = b""
+                    elif (
+                        view.nbytes == self.parent.expected_size
+                        and view.nbytes
+                        <= DirectMemmoveBuffer.THRESHOLD_BYTES_FOR_SCHEDULING
+                    ):
+                        # A small chunk covering the whole buffer: one copy into
+                        # new bytes takes the bytes fastpath, which is cheaper
+                        # than allocating and copying through ctypes.
+                        data = view.tobytes()
+                    else:
+                        owned_view = view.cast("B")
+                        data = owned_view
+            except (TypeError, BufferError) as e:
+                raise ValueError(
+                    f"Expected a contiguous bytes-like object, but got {type(data)}: {e}"
+                ) from None
 
-        size = len(data)
-        with self._view_lock:
-            if self.current_offset + size > self.expected_size:
-                error_msg = (
-                    f"Attempted to write {size} bytes "
-                    f"at offset {self.current_offset}. "
-                    f"Max capacity is {self.expected_size} bytes."
-                )
-                raise BufferError(error_msg)
+        try:
+            size = len(data)
+            with self._view_lock:
+                if self.current_offset + size > self.expected_size:
+                    error_msg = (
+                        f"Attempted to write {size} bytes "
+                        f"at offset {self.current_offset}. "
+                        f"Max capacity is {self.expected_size} bytes."
+                    )
+                    raise BufferError(error_msg)
 
-            abs_offset = self.start_offset + self.current_offset
-            self.current_offset += size
+                abs_offset = self.start_offset + self.current_offset
+                self.current_offset += size
 
-        return self.parent._submit_write(abs_offset, data, size)
+            return self.parent._submit_write(abs_offset, data, size)
+        except BaseException:
+            if owned_view is not None:
+                owned_view.release()
+            raise
 
     def close(self):
         """
@@ -431,6 +683,13 @@ class DirectMemmoveBuffer:
     Memory allocation is natively deferred. If the payload precisely aligns
     with expected bounds sequentially, it gracefully overrides manual memmoves
     using true Zero-Copy payload replacement safely under the hood.
+
+    A chunk handed to `write()` may be copied on an executor thread after the
+    call returns, so its memory must stay valid and unchanged until the
+    returned future completes. `bytes` chunks are immutable; the memoryview
+    chunks of google-cloud-storage's zero-copy parser reference the received
+    message, which is immutable and kept alive by the view (documented on
+    `AsyncMultiRangeDownloader.download_ranges`).
 
     Note: This class is now strictly Thread-Safe
     """
@@ -506,7 +765,7 @@ class DirectMemmoveBuffer:
             if self._pending_count == 0:
                 self._done_event.set()
 
-    def _submit_write(self, dest_offset, data_bytes, size):
+    def _submit_write(self, dest_offset, data, size):
         if size == 0:
             with self._lock:
                 if self._stop_accepting_writes or self._is_closed:
@@ -529,9 +788,15 @@ class DirectMemmoveBuffer:
                     raise self._error
 
                 if self._result_bytes is None:
-                    if dest_offset == 0 and size == self.expected_size:
-                        # fastpath: return buffer directly
-                        self._result_bytes = data_bytes
+                    if (
+                        dest_offset == 0
+                        and size == self.expected_size
+                        and type(data) is bytes
+                    ):
+                        # fastpath: a bytes chunk covering the whole buffer is the
+                        # result itself. Not taken for memoryview chunks over the
+                        # scheduling threshold, which alias the gRPC message.
+                        self._result_bytes = data
                         self.semaphore.release()  # Release because we skip the executor
                         fut = concurrent.futures.Future()
                         fut.set_result(None)
@@ -565,7 +830,7 @@ class DirectMemmoveBuffer:
         if size <= self.THRESHOLD_BYTES_FOR_SCHEDULING:
             # Fast path, no need to send it to executor
             try:
-                self._do_memmove(dest_offset, data_bytes, size)
+                self._do_memmove(dest_offset, data, size)
             except BaseException:
                 # The exception is already captured in self._error by _do_memmove
                 pass
@@ -580,16 +845,14 @@ class DirectMemmoveBuffer:
         else:
             try:
                 # Slow path, schedule it on executor.
-                return self.executor.submit(
-                    self._do_memmove, dest_offset, data_bytes, size
-                )
+                return self.executor.submit(self._do_memmove, dest_offset, data, size)
             except BaseException as e:
                 with self._lock:
                     self._error = e
                 self._decrement_pending()
                 raise e
 
-    def _do_memmove(self, dest_offset, data_bytes, size):
+    def _do_memmove(self, dest_offset, data, size):
         try:
             with self._lock:
                 if self._error:
@@ -599,11 +862,20 @@ class DirectMemmoveBuffer:
             # PyPy uses memory-safe native slice assignment.
             if HAS_CPYTHON_API:
                 dest = self._start_address + dest_offset
-                ctypes.memmove(dest, data_bytes, size)
+                if type(data) is bytes:
+                    ctypes.memmove(dest, data, size)
+                else:
+                    # ctypes.memmove only accepts bytes; borrow the raw
+                    # pointer of any other buffer via the buffer protocol
+                    # (PyObject_GetBuffer raises if data does not support it).
+                    view = _PyBuffer()
+                    PyObject_GetBuffer(data, ctypes.byref(view), 0)
+                    try:
+                        ctypes.memmove(dest, view.buf, size)
+                    finally:
+                        PyBuffer_Release(ctypes.byref(view))
             else:
-                memoryview(self._result_bytes)[
-                    dest_offset : dest_offset + size
-                ] = data_bytes
+                memoryview(self._result_bytes)[dest_offset : dest_offset + size] = data
 
             with self._lock:
                 self._total_bytes_written += size
@@ -614,6 +886,10 @@ class DirectMemmoveBuffer:
                     self._error = e
             raise
         finally:
+            if isinstance(data, memoryview):
+                # PartialView.write's private byte view: stop exporting the
+                # source before the write future completes.
+                data.release()
             self._decrement_pending()
 
     def get_value(self):
@@ -695,7 +971,8 @@ class MRDPool:
         # operations (_create_mrd) will emit this initial cache_source telemetry,
         # even if triggered by a request with a different cache_source.
         self.cache_source = cache_source
-        self._key = (bucket_name, object_name, generation, cache_type)
+        cache_gen = str(generation) if generation is not None else None
+        self._key = (bucket_name, object_name, cache_gen, cache_type)
         self.pool_size = pool_size
         self._free_mrds = asyncio.Queue(maxsize=pool_size)
         self._active_count = 0
@@ -719,9 +996,9 @@ class MRDPool:
         # MRD still being driven by a round-robin sharer is never closed/requeued
         # out from under it.
         self._inflight = {}
-        # Idle cached MRDs skipped by scale-up because they were opened before
-        # an append (see _is_stale). close() closes them; closing them in
-        # get_mrd() would need an await, and a cancellation there leaks them.
+        # Idle cached MRDs skipped because their persisted_size is stale (see
+        # _is_stale). close() closes them; closing them in get_mrd() would need
+        # an await, and a cancellation there leaks them.
         self._stale_mrds = []
 
     def _mark_inflight(self, mrd):
@@ -764,19 +1041,28 @@ class MRDPool:
         )
         return mrd
 
+    def _finalized_size(self):
+        """Return the integer finalized object size from ``details``, or ``None``."""
+        if not self.finalized:
+            return None
+        size = (self.details or {}).get("size")
+        return size if isinstance(size, int) else None
+
     def _is_stale(self, mrd):
-        """True if an idle cached MRD was opened before the object grew.
+        """True if an idle cached MRD has an out-of-date persisted size.
 
         Appends keep an unfinalized object's generation, and so does finalizing
         it afterwards, so the cache can hold idle MRDs under this pool's key
-        whose persisted_size is older than the one this pool was initialized
-        with.
+        whose persisted_size differs from the pool's. Reject any size mismatch
+        once finalized, or smaller sizes while unfinalized.
         """
-        return (
-            isinstance(self.persisted_size, int)
-            and isinstance(mrd.persisted_size, int)
-            and mrd.persisted_size < self.persisted_size
-        )
+        if not (
+            isinstance(self.persisted_size, int) and isinstance(mrd.persisted_size, int)
+        ):
+            return False
+        if self.finalized:
+            return mrd.persisted_size != self.persisted_size
+        return mrd.persisted_size < self.persisted_size
 
     def _take_idle_mrd(self):
         """Pops the first idle cached MRD that is not stale, or returns None.
@@ -799,11 +1085,11 @@ class MRDPool:
 
             if not self._initialized and self._active_count == 0:
                 if self.finalized:
-                    # Reuse an idle cached MRD unless it was opened before the
-                    # object reached its finalized size.
-                    size = (self.details or {}).get("size")
-                    if isinstance(size, int):
-                        self.persisted_size = size
+                    # Reuse an idle cached MRD only when its persisted_size
+                    # matches the finalized size.
+                    finalized_size = self._finalized_size()
+                    if finalized_size is not None:
+                        self.persisted_size = finalized_size
                     mrd = self._take_idle_mrd() or await self._create_mrd()
                 else:
                     # Always create a new MRD for unfinalized objects to get the up-to-date persisted_size
@@ -823,9 +1109,10 @@ class MRDPool:
 
         If a downloader is available in the pool, it is yielded immediately. If the
         pool is empty but hasn't reached `pool_size`, a new downloader is spawned
-        on demand or fetched from the cache. Cached downloaders opened before
-        the object grew are skipped. Automatically
-        returns the downloader to the free queue upon exit.
+        on demand or fetched from the cache. Cached downloaders with a stale
+        `persisted_size` (smaller when unfinalized, or different when finalized)
+        are skipped. Automatically returns the downloader to the free queue upon
+        exit.
 
         Yields:
             AsyncMultiRangeDownloader: An active downloader ready for requests.
@@ -936,7 +1223,9 @@ class MRDPool:
         Cleanly shut down all MRDs.
 
         Iterates through all instantiated downloaders and releases them back to
-        the cache if available, otherwise closes them.
+        the cache if available, otherwise closes them. Finalized MRDs whose
+        ``persisted_size`` disagrees with the finalized metadata size are
+        closed instead of returned to the cache.
 
         In-flight MRDs are not touched here; the last get_mrd() holder closes them on return once _closed is set.
         """
@@ -954,7 +1243,18 @@ class MRDPool:
 
             try:
                 if self._cache is not None:
-                    await self._cache.release(self._key, free_mrds)
+                    finalized_size = self._finalized_size()
+                    if finalized_size is not None:
+                        cacheable_mrds = []
+                        for mrd in free_mrds:
+                            mrd_size = mrd.persisted_size
+                            if isinstance(mrd_size, int) and mrd_size != finalized_size:
+                                stale_mrds.append(mrd)
+                            else:
+                                cacheable_mrds.append(mrd)
+                    else:
+                        cacheable_mrds = free_mrds
+                    await self._cache.release(self._key, cacheable_mrds)
                 else:
                     await _close_mrds(free_mrds, raise_exception=True)
             finally:
@@ -981,7 +1281,8 @@ class MRDPoolCache:
     Lifecycle:
     1. `get()` returns an `MRDPool`.
     2. When the pool is closed, it returns its MRDs to this cache via `release()`.
-    3. When a key's refcount hits zero, it becomes eligible for LRU eviction.
+    3. When a key's refcount hits zero, it is dropped if it has no idle MRDs;
+       otherwise it becomes eligible for LRU eviction.
     """
 
     def __init__(self, gcsfs, max_idle_pools: int = 16, max_queue_size: int = 8):
@@ -1022,8 +1323,10 @@ class MRDPoolCache:
 
     def _decref(self, key):
         """Release one reference on `key`. When the last reference goes,
-        mark the key evictable and run LRU eviction. Returns MRDs whose
-        keys were evicted and must be closed by the caller.
+        drop keys with empty queues immediately so an empty key never evicts a
+        healthy idle pool; otherwise mark the key evictable and run LRU
+        eviction. Returns MRDs whose keys were evicted and must be closed by
+        the caller.
         """
         refcount = self._refcounts.get(key, 0) - 1
         if refcount > 0:
@@ -1032,6 +1335,11 @@ class MRDPoolCache:
 
         self._refcounts.pop(key, None)
         if self._closed:
+            return []
+
+        if not self._mrd_queues.get(key):
+            self._mrd_queues.pop(key, None)
+            self._evictable_keys.pop(key, None)
             return []
 
         self._evictable_keys[key] = None
@@ -1070,10 +1378,16 @@ class MRDPoolCache:
         if fs is None:
             raise RuntimeError("ExtendedGcsFileSystem has been garbage collected.")
 
-        info = await fs._info(f"{bucket_name}/{object_name}", generation=generation)
+        path = f"{bucket_name}/{object_name}"
+        if fs.version_aware and generation is not None:
+            # _info re-splits the path: keep a key ending in "#<digits>" intact
+            # by making the generation the final selector.
+            path = f"{path}#{generation}"
+        info = await fs._info(path, generation=generation)
         if generation is None:
             generation = info.get("generation")
-        key = (bucket_name, object_name, generation, cache_type)
+        cache_gen = str(generation) if generation is not None else None
+        key = (bucket_name, object_name, cache_gen, cache_type)
         finalized = info.get("timeFinalized") is not None
 
         self._incref(key)

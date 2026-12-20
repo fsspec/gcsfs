@@ -359,6 +359,21 @@ def test_build_filter_scopes_to_the_run_pods_and_time_window():
     assert 'resource.labels.pod_name:"run-1-workload-0-"' in filter_string
     assert 'timestamp>="2026-01-01T00:00:00Z"' in filter_string
     assert 'timestamp<="2026-01-01T01:00:00Z"' in filter_string
+    assert "cluster_name" not in filter_string
+    assert "namespace_name" not in filter_string
+
+    scoped_filter = ray_train.build_filter(
+        project="proj",
+        run_id="run-1",
+        start_time="2026-01-01T00:00:00Z",
+        end_time="2026-01-01T01:00:00Z",
+        cluster_name="c1",
+        namespace="ns1",
+    )
+    assert (
+        'resource.labels.cluster_name="c1" resource.labels.namespace_name="ns1"'
+        in scoped_filter
+    )
 
 
 def test_build_filter_selects_metric_prefixes_for_strict_parser_validation():

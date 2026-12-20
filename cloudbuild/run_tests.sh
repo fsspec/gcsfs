@@ -87,8 +87,9 @@ STATUS=0
 
 # Core test deselections for the zonal-core suite, whose Zonal bucket writes go
 # through the gRPC appendable writer.
-# 1. KMS & Metadata Support: gRPC appendable writes do not forward 'kmsKeyName',
-#    'contentType', or custom metadata.
+# 1. Metadata Support: gRPC appendable writes do not forward 'contentType' or
+#    custom metadata (including 'test_multi_upload_with_kms', which asserts
+#    'contentType == "text/plain"').
 # 2. Copy/Merge: Server-side Rewrite/Compose are not supported on RAPID objects.
 # 3. Write/Flush Mechanics: ZonalFile flushes directly to GCS via the SDK writer
 #    rather than GCSFile's HTTP resumable buffer, does not support transaction
@@ -97,8 +98,6 @@ STATUS=0
 #    targets standard HTTP buckets, and requester-pays buckets are not provisioned
 #    for Rapid suites.
 RAPID_CORE_DESELECTS=(
-  "--deselect=gcsfs/tests/test_core.py::test_simple_upload_with_kms"
-  "--deselect=gcsfs/tests/test_core.py::test_large_upload_with_kms"
   "--deselect=gcsfs/tests/test_core.py::test_multi_upload_with_kms"
   "--deselect=gcsfs/tests/test_core.py::test_multi_upload"
   "--deselect=gcsfs/tests/test_core.py::test_fixed_key_metadata"
@@ -151,6 +150,9 @@ case "$TEST_SUITE" in
       gcsfs/tests/test_zonal_file.py \
       gcsfs/tests/test_async.py \
       gcsfs/tests/test_hns.py \
+      gcsfs/tests/test_telemetry_method_pickling.py \
+      gcsfs/tests/test_pickle_e2e.py \
+      gcsfs/tests/test_telemetry_grpc_and_env_e2e.py \
       --deselect gcsfs/tests/test_hns.py::TestExtendedGcsFileSystemHnsRequesterPays::test_hns_mkdir_fails_without_quota_project \
       --deselect gcsfs/tests/test_hns.py::TestExtendedGcsFileSystemHnsRequesterPays::test_hns_bucket_type_detection_with_req_pays || STATUS=$?
     ;;
@@ -192,7 +194,10 @@ case "$TEST_SUITE" in
       "--deselect=gcsfs/tests/test_core.py::test_rm_wildcards_non_recursive"
     )
 
-    run_pytest "${ARGS[@]}" "${ZONAL_DESELECTS[@]}" gcsfs/tests/test_core.py || STATUS=$?
+    run_pytest "${ARGS[@]}" "${ZONAL_DESELECTS[@]}" \
+      gcsfs/tests/test_core.py \
+      gcsfs/tests/test_telemetry_method_pickling.py \
+      gcsfs/tests/test_pickle_e2e.py || STATUS=$?
     ;;
 
   "rcu")
@@ -212,7 +217,10 @@ case "$TEST_SUITE" in
       gcsfs/tests/test_rcu.py \
       gcsfs/tests/test_zonal.py \
       gcsfs/tests/test_zonal_file.py \
-      gcsfs/tests/test_core.py || STATUS=$?
+      gcsfs/tests/test_core.py \
+      gcsfs/tests/test_telemetry_method_pickling.py \
+      gcsfs/tests/test_pickle_e2e.py \
+      gcsfs/tests/test_telemetry_grpc_and_env_e2e.py || STATUS=$?
     ;;
 
   "hns-rcu")
@@ -231,8 +239,70 @@ case "$TEST_SUITE" in
       gcsfs/tests/test_zonal_file.py \
       gcsfs/tests/test_async.py \
       gcsfs/tests/test_hns.py \
+      gcsfs/tests/test_telemetry_method_pickling.py \
+      gcsfs/tests/test_pickle_e2e.py \
+      gcsfs/tests/test_telemetry_grpc_and_env_e2e.py \
       --deselect gcsfs/tests/test_hns.py::TestExtendedGcsFileSystemHnsRequesterPays::test_hns_mkdir_fails_without_quota_project \
       --deselect gcsfs/tests/test_hns.py::TestExtendedGcsFileSystemHnsRequesterPays::test_hns_bucket_type_detection_with_req_pays || STATUS=$?
+    ;;
+
+  "adk")
+    # ADK's FsspecArtifactService end-to-end tests against this gcsfs. ADK is
+    # installed with only its fsspec extra next to this gcsfs. ADK_REF picks
+    # the adk-python branch, tag or commit.
+    GCSFS_DIR="$(pwd)"
+    ADK_DIR="${HOME}/adk-python"
+    # uv gets its own venv so this suite never writes to the shared env while
+    # the other suites run from it.
+    deactivate
+    python3 -m venv "${HOME}/adk-uv-env"
+    "${HOME}/adk-uv-env/bin/pip" install --quiet "uv>=0.13.4"
+    UV="${HOME}/adk-uv-env/bin/uv"
+    if [[ "${INSTALL_GCSFS_FROM_PYPI:-false}" == "true" ]]; then
+      GCSFS_SPEC=("gcsfs")
+    else
+      # The build's checkout has no tags, so the editable gcsfs would report
+      # version 0.0.post1 and fail ADK's minimum gcsfs version check. Fetching
+      # upstream history and tags lets it report its real version.
+      if [[ "$(git -C "${GCSFS_DIR}" rev-parse --is-shallow-repository 2>/dev/null)" == "true" ]]; then
+        GCSFS_FETCH_DEPTH=(--unshallow)
+      else
+        GCSFS_FETCH_DEPTH=()
+      fi
+      git -C "${GCSFS_DIR}" fetch --quiet "${GCSFS_FETCH_DEPTH[@]}" --tags -- https://github.com/fsspec/gcsfs.git ||
+        echo "WARN: could not fetch gcsfs tags, so ADK may see version 0.0.post1"
+      echo "gcsfs version from git: $(git -C "${GCSFS_DIR}" describe --tags 2>/dev/null || echo unknown)"
+      GCSFS_SPEC=("-e" "${GCSFS_DIR}")
+    fi
+    {
+      git init --quiet "${ADK_DIR}" &&
+        git -C "${ADK_DIR}" fetch --quiet --depth 1 -- https://github.com/google/adk-python.git "${ADK_REF:-main}" &&
+        git -C "${ADK_DIR}" checkout --quiet FETCH_HEAD &&
+        echo "adk-python commit: $(git -C "${ADK_DIR}" rev-parse HEAD)" &&
+        cd "${ADK_DIR}" &&
+        "${UV}" venv --quiet --no-config .venv &&
+        # Only ADK's fsspec extra, this gcsfs and pytest plugins: the suite
+        # needs nothing else. --no-config skips ADK's 7-day exclude-newer, so
+        # new gcsfs dependencies install.
+        "${UV}" pip install --no-config --quiet --python .venv/bin/python -e ".[fsspec]" "${GCSFS_SPEC[@]}" pytest pytest-asyncio pytest-xdist pytest-timeout &&
+        if [[ "${INSTALL_FSSPEC_HEAD:-false}" == "true" ]]; then
+          "${UV}" pip install --no-config --quiet --python .venv/bin/python --reinstall git+https://github.com/fsspec/filesystem_spec.git
+        fi
+    } || { echo "--- adk: environment setup failed ---"; exit 1; }
+    source .venv/bin/activate
+    python -c 'import fsspec, gcsfs; print("fsspec", fsspec.__version__, "gcsfs", gcsfs.__version__)'
+
+    # The emulator override above would point google-cloud-storage (used by
+    # GcsArtifactService) at anonymous credentials. These tests need real ones.
+    unset STORAGE_EMULATOR_HOST
+    export ADK_FSSPEC_GCS_REQUIRED=1
+    export ADK_FSSPEC_GCS_URI="gs://gcsfs-test-adk-standard-${SHORT_BUILD_ID}"
+    export ADK_FSSPEC_GCS_HNS_URI="gs://gcsfs-test-adk-hns-${SHORT_BUILD_ID}"
+    export ADK_FSSPEC_GCS_RAPID_URI="gs://gcsfs-test-adk-zonal-${SHORT_BUILD_ID}"
+    raise_fd_limit
+    # Same per-test limit as gcsfs's own suites (pyproject.toml addopts). The thread
+    # method still fires when a test hangs inside asyncio.to_thread.
+    run_pytest "${ARGS[@]}" --timeout=1800 --timeout-method=thread tests/integration/integrations/fsspec_artifacts/ || STATUS=$?
     ;;
 esac
 

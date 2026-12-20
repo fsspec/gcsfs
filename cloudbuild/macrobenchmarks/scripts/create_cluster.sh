@@ -3,10 +3,18 @@
 # dedicated ${_MACHINE_TYPE} pool (whose name the workload's nodeSelector keys
 # off), then install the JobSet controller.
 set -e
+if [[ -n "${_CLUSTER:-}" ]]; then
+  echo "Shared-cluster mode (_CLUSTER is set); skipping create-cluster."
+  exit 0
+fi
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure create-cluster' ERR
 skip_if_failed
 source "${BUILD_VARS_FILE}"
+if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
+  echo "Shared-cluster mode (SHARED_CLUSTER=true); skipping create-cluster."
+  exit 0
+fi
 
 echo "--- Creating dedicated VPC network: ${NETWORK_NAME} ---"
 gcloud compute networks create "${NETWORK_NAME}" \
