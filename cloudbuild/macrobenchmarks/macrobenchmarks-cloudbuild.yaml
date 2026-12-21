@@ -178,6 +178,19 @@ steps:
     waitFor: ["init-variables"]
 
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "check-cluster"
+    entrypoint: "bash"
+    allowFailure: true
+    env:
+      - "PROJECT_ID=${PROJECT_ID}"
+      - "_ZONE=${_ZONE}"
+      - "_CLUSTER=${_CLUSTER}"
+      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
+      - "_K8S_SERVICE_ACCOUNT=${_K8S_SERVICE_ACCOUNT}"
+    args: ["cloudbuild/macrobenchmarks/scripts/check_cluster.sh"]
+    waitFor: ["init-variables"]
+
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "create-buckets"
     entrypoint: "bash"
     allowFailure: true
@@ -205,19 +218,6 @@ steps:
       - "_JOBSET_VERSION=${_JOBSET_VERSION}"
       - "_ENABLE_TIER1_NETWORKING=${_ENABLE_TIER1_NETWORKING}"
     args: ["cloudbuild/macrobenchmarks/scripts/create_cluster.sh"]
-    waitFor: ["init-variables"]
-
-  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
-    id: "check-cluster"
-    entrypoint: "bash"
-    allowFailure: true
-    env:
-      - "PROJECT_ID=${PROJECT_ID}"
-      - "_ZONE=${_ZONE}"
-      - "_CLUSTER=${_CLUSTER}"
-      - "_KUEUE_QUEUE=${_KUEUE_QUEUE}"
-      - "_K8S_SERVICE_ACCOUNT=${_K8S_SERVICE_ACCOUNT}"
-    args: ["cloudbuild/macrobenchmarks/scripts/check_cluster.sh"]
     waitFor: ["init-variables"]
 
   # *_rcu_* only: stage the dataset in the state the bucket type measures.
