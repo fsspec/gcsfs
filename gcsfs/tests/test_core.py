@@ -2972,6 +2972,28 @@ def test_attrs(gcs):
     assert gcs.getxattr(a, "something") == "not"
 
 
+def test_setxattrs_drops_cached_parent_listing():
+    """getxattr and info read metadata from a cached listing of the parent."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    metadata = {"foo": "old"}
+
+    async def fake_call(method, path, *args, json=None, **kwargs):
+        if method == "PATCH":
+            metadata.update(json["metadata"])
+            return {"metadata": dict(metadata)}
+        item = {"name": "dir/file", "size": "3", "metadata": dict(metadata)}
+        return {"items": [item]} if path == "b/{}/o" else item
+
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        fs.ls("bucket/dir")
+        fs.dircache["bucket"] = [{"name": "bucket/dir", "type": "directory"}]
+        fs.setxattrs("gs://bucket/dir/file", foo="new")
+
+        assert fs.getxattr("bucket/dir/file", "foo") == "new"
+        assert fs.info("bucket/dir/file")["metadata"] == {"foo": "new"}
+    assert "bucket" in fs.dircache
+
+
 @pytest.mark.usefixtures("gcs")
 def test_request_user_project(gcs_factory):
     gcs = gcs_factory(requester_pays=True, project=TEST_PROJECT)
