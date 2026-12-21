@@ -6261,6 +6261,57 @@ def test_url_with_zero_and_invalid_generation():
         fs.url("bucket/obj", generation="")
 
 
+@pytest.mark.parametrize(
+    "path, expected_bucket",
+    [
+        pytest.param("a#b/obj", "a%23b", id="fragment-hash"),
+        pytest.param("a?x=1/obj", "a%3Fx%3D1", id="query-delimiter"),
+        pytest.param("a%2Fb/obj", "a%252Fb", id="percent-encoded-slash"),
+        pytest.param("gs://a#b/obj", "a%23b", id="gs-protocol"),
+        pytest.param("my-bucket_1.0/obj", "my-bucket_1.0", id="valid-bucket-unchanged"),
+    ],
+)
+def test_url_quotes_bucket_name(path, expected_bucket):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    url = fs.url(path)
+    expected_path = f"/download/storage/v1/b/{expected_bucket}/o/obj"
+    assert url == f"{fs._location}{expected_path}?alt=media"
+    parsed = urlparse(url)
+    assert parsed.path == expected_path
+    assert parsed.query == "alt=media"
+    assert parsed.fragment == ""
+
+
+def test_url_quotes_bucket_name_version_aware():
+    fs = CoreGCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
+    url = fs.url("a#b/obj#123")
+    expected_path = "/download/storage/v1/b/a%23b/o/obj"
+    assert url == f"{fs._location}{expected_path}?alt=media&generation=123"
+
+
+def test_download_paths_send_quoted_bucket_url(tmp_path):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    expected_url = f"{fs._location}/download/storage/v1/b/a%23b/o/obj?alt=media"
+    target = tmp_path / "downloaded"
+
+    with mock.patch.object(fs, "_session", mock.MagicMock()) as session:
+        cat_reply = session.request.return_value.__aenter__.return_value
+        cat_reply.status = 200
+        cat_reply.headers = {}
+        cat_reply.request_info = None
+        cat_reply.read = mock.AsyncMock(return_value=b"data")
+        assert fs.cat_file("a#b/obj") == b"data"
+        assert session.request.call_args.kwargs["url"] == expected_url
+
+        get_reply = session.get.return_value.__aenter__.return_value
+        get_reply.status = 200
+        get_reply.headers = {"content-length": "4"}
+        get_reply.content.read = mock.AsyncMock(side_effect=[b"data", b""])
+        fs.get_file("a#b/obj", str(target), concurrency=1)
+        assert target.read_bytes() == b"data"
+        assert session.get.call_args.kwargs["url"] == expected_url
+
+
 @pytest.mark.asyncio
 async def test_info_and_get_object_with_generation_handle_cache_and_fallbacks():
     # Default filesystem (version_aware=False) exercises keyword generation= paths.

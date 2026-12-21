@@ -1481,6 +1481,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         u = "{}/download/storage/v1/b/{}/o/{}?alt=media{}"
         bucket, object, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
+        bucket = quote(bucket)
         object = quote(object)
         return u.format(
             self._location,
