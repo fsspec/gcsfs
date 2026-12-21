@@ -214,6 +214,8 @@ def _fake_object_call(objects, listing_error=None):
         OSError("Forbidden: listing isfile-bucket"),
         HttpError({"code": 403, "message": "listing denied"}),
         HttpError({"code": 401, "message": "no credentials"}),
+        HttpError({"code": "403", "message": "string code denied"}),
+        HttpError({"code": "401", "message": "string code unauthenticated"}),
     ],
 )
 async def test_isfile_missing_object_with_denied_listing(listing_error):
@@ -246,16 +248,41 @@ async def test_isfile_missing_object_propagates_directory_errors(listing_error):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
 @pytest.mark.parametrize(
     "root_or_bucket_path",
-    ["", "/", "gs://", "isfile-root-bucket", "gs://isfile-root-bucket/"],
+    [
+        "",
+        "/",
+        "gs://",
+        "isfile-root-bucket",
+        "gs://isfile-root-bucket/",
+        "/isfile-root-bucket",
+        "/isfile-root-bucket/",
+        "//isfile-root-bucket",
+        # GCS forbids the object names "." and "..", and the HTTP client
+        # would collapse them into the bucket or listing URL.
+        "isfile-root-bucket/.",
+        "isfile-root-bucket/..",
+        "gs://isfile-root-bucket/../",
+    ],
 )
-async def test_isfile_root_and_bucket_paths_return_false(root_or_bucket_path):
-    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+async def test_isfile_root_and_bucket_paths_return_false(fs_cls, root_or_bucket_path):
+    fs = fs_cls(token="anon", skip_instance_cache=True)
     mock_call = mock.AsyncMock(side_effect=OSError("Forbidden: bucket metadata"))
     with mock.patch.object(fs, "_call", new=mock_call):
         assert await fs._isfile(root_or_bucket_path) is False
     mock_call.assert_not_awaited()
+
+
+def test_isfile_dot_keys_emulator(gcs):
+    gcs.pipe(f"{TEST_BUCKET}/dot-key-probe", b"1")
+    try:
+        gcs.invalidate_cache()
+        assert gcs.isfile(f"{TEST_BUCKET}/.") is False
+        assert gcs.isfile(f"{TEST_BUCKET}/..") is False
+    finally:
+        gcs.rm(f"{TEST_BUCKET}/dot-key-probe")
 
 
 @pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])

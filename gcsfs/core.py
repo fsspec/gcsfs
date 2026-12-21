@@ -324,7 +324,7 @@ def _is_permission_error(e):
     if isinstance(e, (api_exceptions.Unauthorized, api_exceptions.Forbidden)):
         return True
     if isinstance(e, HttpError):
-        return e.code in (401, 403)
+        return str(e.code) in ("401", "403")
     return isinstance(e, OSError) and str(e).startswith("Forbidden")
 
 
@@ -2179,8 +2179,10 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         # Other errors (403 on the object, timeouts) propagate instead of
         # looking like a missing file.
         path = self._strip_protocol(path).rstrip("/")
-        if "/" not in path:
-            # Root and bucket paths are never files.
+        _, key, _ = self.split_path(path)
+        if not key or key in (".", ".."):
+            # Root and bucket paths are never files, and GCS forbids the
+            # object names "." and "..".
             return False
         try:
             return (await self._info(path, _missing_dir_ok=True))["type"] == "file"
