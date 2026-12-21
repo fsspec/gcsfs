@@ -25,6 +25,11 @@ Unreleased
   stream ``persisted_size``.
 * ``MRDPool`` now rejects and closes finalized MRDs whose ``persisted_size``
   differs from the finalized metadata size instead of caching or reusing them.
+* A ``project`` passed to ``GCSFileSystem`` is now kept when the google default
+  credentials are used and their default project is a different one, instead of
+  raising ``ValueError`` with ``token="google_default"`` or skipping the default
+  credentials with ``token=None``. The default project is still used when no
+  ``project`` is given (#483).
 
 2026.12.0
 ---------
