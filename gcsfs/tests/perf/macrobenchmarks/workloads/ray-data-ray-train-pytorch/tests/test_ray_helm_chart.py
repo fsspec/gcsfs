@@ -130,6 +130,11 @@ def test_workload_gpu_alias_renders_gpu():
 
     assert env["ACCELERATOR"] == "gpu"
     assert env["USE_GPU"] == "true"
+    # 26.10-py3 needs a newer NCCL than GKE GPU nodes provide.
+    assert container["image"] == (
+        "nvcr.io/nvidia/pytorch:26.08-py3@sha256:"
+        "3becd068f49bd2ad38f90db5f9a4803019a76933a24e63d821376c44e7a9200a"
+    )
     assert container["resources"]["requests"] == {"nvidia.com/gpu": 4}
     assert container["resources"]["limits"] == {"nvidia.com/gpu": 4}
 

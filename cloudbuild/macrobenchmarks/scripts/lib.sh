@@ -317,7 +317,7 @@ shared_workload_helm_args() {
     --set workload.dataloaderPrefetchFactor="${_DATALOADER_PREFETCH_FACTOR}"
     --set workload.dataloaderWorkers="${_DATALOADER_WORKERS}"
     --set workload.torchDistributedTimeoutSeconds="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}}"
-    --set serviceAccount=default
+    --set-string serviceAccount="${_K8S_SERVICE_ACCOUNT:-default}"
   )
   if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
     # Replace values_base.yaml's nodeSelector map via --set-json (Helm leaves

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # check-cluster: in shared-cluster mode, verify connectivity, JobSet CRD
 # availability, the namespace permissions the pipeline uses, and that the Kueue
-# LocalQueue exists, before any bucket is created or workload is queued.
+# LocalQueue and pod Kubernetes service account exist, before any bucket is
+# created or workload is queued.
 # No-ops in ephemeral CPU mode.
 set -eE
 source "$(dirname "$0")/lib.sh"
@@ -69,6 +70,25 @@ if [[ -n "${_KUEUE_QUEUE:-}" ]]; then
     fi
   else
     echo "No permission to read Kueue LocalQueues in namespace ${K8S_NAMESPACE}; skipping the check that '${_KUEUE_QUEUE}' exists."
+  fi
+fi
+
+# Pods that name a service account that does not exist are never created, so
+# the JobSet would sit without pods until the queue deadline. Reading service
+# accounts is not a required permission, so the lookup is skipped without it.
+K8S_SERVICE_ACCOUNT="${_K8S_SERVICE_ACCOUNT:-default}"
+if [[ "${K8S_SERVICE_ACCOUNT}" != "default" ]]; then
+  if [[ "$(kubectl auth can-i get serviceaccounts 2>/dev/null || true)" == "yes" ]]; then
+    if ! SERVICE_ACCOUNT_LOOKUP=$(kubectl get serviceaccounts "${K8S_SERVICE_ACCOUNT}" -o name 2>&1); then
+      if printf '%s\n' "${SERVICE_ACCOUNT_LOOKUP}" | grep -qiE 'notfound|not found'; then
+        echo "ERROR: Kubernetes service account '${K8S_SERVICE_ACCOUNT}' does not exist in namespace ${K8S_NAMESPACE} on cluster ${CLUSTER_NAME}: ${SERVICE_ACCOUNT_LOOKUP}" >&2
+        record_failure check-cluster
+        exit 1
+      fi
+      echo "WARNING: could not look up Kubernetes service account '${K8S_SERVICE_ACCOUNT}' in namespace ${K8S_NAMESPACE}: ${SERVICE_ACCOUNT_LOOKUP}" >&2
+    fi
+  else
+    echo "No permission to read service accounts in namespace ${K8S_NAMESPACE}; skipping the check that '${K8S_SERVICE_ACCOUNT}' exists."
   fi
 fi
 
