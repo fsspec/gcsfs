@@ -2631,36 +2631,51 @@ class TestExtendedGcsFileSystemInternal:
             with pytest.raises(Exception, match="API Error"):
                 await fs._is_bucket_hns_enabled("error-bucket")
 
+    @staticmethod
+    def _hns_fs_with_missing_object(get_folder_result):
+        """An HNS filesystem whose object GETs 404 and whose get_folder is mocked."""
+        fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+        fs._storage_control_client = mock.AsyncMock()
+        if isinstance(get_folder_result, Exception):
+            fs._storage_control_client.get_folder.side_effect = get_folder_result
+        else:
+            fs._storage_control_client.get_folder.return_value = get_folder_result
+        fs._call = mock.AsyncMock(side_effect=FileNotFoundError("hns-bucket/missing"))
+        return fs
+
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("query", ["slash-bucket/d/", "slash-bucket/d"])
+    @pytest.mark.parametrize("query", ["hns-bucket/d/", "hns-bucket/d"])
+    async def test_isfile_slash_object_on_folder_is_not_file(self, query):
+        """On HNS buckets a "d/" object sits on a folder and info() says directory."""
+        folder = mock.Mock(create_time=None, update_time=None, metageneration="3")
+        fs = self._hns_fs_with_missing_object(folder)
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            assert (await fs._info(query))["type"] == "directory"
+            assert await fs._isfile(query) is False
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "bucket_layout, expected",
+        "folder_error",
         [
-            (layouts.STANDARD_HIERARCHICAL, False),
-            (layouts.ZONAL_HIERARCHICAL, False),
-            (layouts.HIERARCHICAL_RCU, False),
-            (layouts.STANDARD, True),
+            api_exceptions.PermissionDenied("no storage.folders.get"),
+            api_exceptions.Forbidden("forbidden folder"),
+            api_exceptions.Unauthenticated("no credentials"),
         ],
     )
-    async def test_isfile_nonempty_object_with_trailing_slash(
-        self, bucket_layout, expected, query
-    ):
-        """On HNS buckets a "d/" object sits on a folder and is not a file."""
-        fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    async def test_isfile_missing_object_with_denied_get_folder(self, folder_error):
+        """A denied get_folder after a 404 means "not a file", while info() raises."""
+        fs = self._hns_fs_with_missing_object(folder_error)
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            assert await fs._isfile("hns-bucket/missing") is False
+            with pytest.raises(type(folder_error)):
+                await fs._info("hns-bucket/missing")
 
-        async def slash_object_only(method, path, bucket, key, **kwargs):
-            if key == "d/":
-                return {"name": "d/", "size": "13"}
-            raise FileNotFoundError(f"{bucket}/{key}")
-
-        mock_call = mock.AsyncMock(side_effect=slash_object_only)
-        with (
-            mock.patch.object(fs, "_lookup_bucket_layout", return_value=bucket_layout),
-            mock.patch.object(fs, "_call", new=mock_call),
-        ):
-            assert await fs._isfile(query) is expected
-        requested_keys = [c.args[3] for c in mock_call.await_args_list]
-        assert requested_keys == (["d", "d/"] if expected else ["d"])
+    @pytest.mark.asyncio
+    async def test_isfile_missing_object_get_folder_deadline_raises(self):
+        fs = self._hns_fs_with_missing_object(api_exceptions.DeadlineExceeded("slow"))
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            with pytest.raises(api_exceptions.DeadlineExceeded):
+                await fs._isfile("hns-bucket/missing")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

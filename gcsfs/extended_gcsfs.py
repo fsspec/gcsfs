@@ -2266,14 +2266,6 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             path, bucket, key, create_parents=True, exist_ok=exist_ok
         )
 
-    async def _slash_object_is_file(self, path):
-        """On HNS buckets an object named "key/" sits on a folder and info()
-        reports a directory, so isfile() returns False without getting it."""
-        bucket, _, _ = self.split_path(path)
-        if await self._is_bucket_hns_enabled(bucket):
-            return False
-        return await super()._slash_object_is_file(path)
-
     async def _get_directory_info(self, path, bucket, key, generation):
         """
         Override to use Storage Control API's get_folder for HNS buckets.

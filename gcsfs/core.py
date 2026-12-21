@@ -30,6 +30,7 @@ from fsspec import asyn
 from fsspec.callbacks import NoOpCallback
 from fsspec.implementations.http import get_client
 from fsspec.utils import other_paths, setup_logging, stringify_path
+from google.api_core import exceptions as api_exceptions
 
 from . import __version__ as version
 from ._dircache import DirCacheUpdater
@@ -316,6 +317,15 @@ def _coalesce_generation(*args):
 
 def _is_directory_marker(entry):
     return entry["size"] == 0 and entry["name"].endswith("/")
+
+
+def _is_permission_error(e):
+    """Whether ``e`` is a 401 or 403 from the JSON or Storage Control API."""
+    if isinstance(e, (api_exceptions.Unauthorized, api_exceptions.Forbidden)):
+        return True
+    if isinstance(e, HttpError):
+        return e.code in (401, 403)
+    return isinstance(e, OSError) and str(e).startswith("Forbidden")
 
 
 def _get_cache_type_header_value(cache_type, cache_source=None):
@@ -822,13 +832,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     make_bucket_requester_pays = asyn.sync_wrapper(_make_bucket_requester_pays)
 
-    async def _get_object(self, path, generation=None, use_listing_cache=True):
+    async def _get_object(self, path, generation=None):
         """Return object information at the given path."""
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
 
         # Check if parent dir is in listing cache
-        if generation is None and use_listing_cache:
+        if generation is None:
             listing = self._ls_from_cache(path)
             if listing:
                 name = "/".join((bucket, key))
@@ -1325,7 +1335,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         timestamp = timestamp + "0" * (6 - len(timestamp.rsplit(".", 1)[-1]))
         return datetime.fromisoformat(timestamp + "+00:00")
 
-    async def _info(self, path, generation=None, **kwargs):
+    async def _info(self, path, generation=None, *, _missing_dir_ok=False, **kwargs):
         """File information about this path."""
         path = self._strip_protocol(path).rstrip("/")
         if "/" not in path:
@@ -1386,7 +1396,16 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 if not _is_directory_marker(get_object_res):
                     return get_object_res
             except FileNotFoundError:
-                pass
+                if _missing_dir_ok:
+                    # For _isfile: the object is missing, so a directory check
+                    # the caller may not run (403/401) only decides between a
+                    # directory and a missing path, and neither is a file.
+                    try:
+                        return await get_directory_info_task
+                    except Exception as e:
+                        if _is_permission_error(e):
+                            raise FileNotFoundError(path) from e
+                        raise
             return await get_directory_info_task
 
     async def _get_directory_info(self, path, bucket, key, generation):
@@ -2156,64 +2175,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             return False
 
     async def _isfile(self, path):
-        # Never list: root and bucket paths are never files, and the listing in
-        # _info can 403 for callers who may get but not list objects.
-        # Only a missing object means "not a file". Other errors (403 on the
-        # object, timeouts) propagate instead of looking like a missing file.
+        # Unlike fsspec's default, only a missing path means "not a file".
+        # Other errors (403 on the object, timeouts) propagate instead of
+        # looking like a missing file.
         path = self._strip_protocol(path).rstrip("/")
-        bucket, key, generation = self.split_path(path)
-        if not key:
+        if "/" not in path:
+            # Root and bucket paths are never files.
             return False
-        # Use the parent listing cache the same way _info does.
-        parent_path = self._parent(path)
         try:
-            parent_cache = self._ls_from_cache(parent_path)
-        except FileNotFoundError:
-            if generation is None:
-                return False
-            parent_cache = None
-        name = "/".join((bucket, key))
-        cached = [
-            o
-            for o in parent_cache or []
-            if o["name"].rstrip("/") == name
-            and (
-                generation is None
-                or (
-                    o.get("generation") is not None
-                    and str(o.get("generation")) == str(generation)
-                )
-            )
-        ]
-        if cached:
-            return any(
-                o["type"] == "file" and not _is_directory_marker(o) for o in cached
-            )
-        if generation is None and parent_path in self.dircache:
-            # The parent was listed and doesn't contain this name.
-            return False
-        # Skip _get_object's cache lookup: a cached listing of a child prefix at
-        # this path (objects "a" and "a/b") would hide the file "a".
-        try:
-            await self._get_object(path, use_listing_cache=False)
-            return True
-        except FileNotFoundError:
-            if generation is not None:
-                return False
-        return await self._slash_object_is_file(path)
-
-    async def _slash_object_is_file(self, path):
-        """Whether an object named ``path + "/"`` is a file for ``_isfile``.
-
-        ``_isfile`` strips the trailing "/", so it checks the "key/" object
-        separately. A non-empty one is a file, a zero-byte one is a directory
-        marker.
-        """
-        try:
-            info = await self._get_object(path + "/", use_listing_cache=False)
+            return (await self._info(path, _missing_dir_ok=True))["type"] == "file"
         except FileNotFoundError:
             return False
-        return not _is_directory_marker(info)
 
     async def _find(
         self,
