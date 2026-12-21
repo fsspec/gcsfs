@@ -16,6 +16,10 @@ modelId: ""
 # "true" or "false" turns gcsfs parallel upload on or off for the run; empty
 # follows the gcsfs default.
 parallelUpload: ""
+# Dataloading datagen write-pool cap (GCSFS_SUBSYSTEM_INGEST_THREADS). The
+# Python default of 64 processes overloads the GKE metadata server on token
+# fetches. Empty follows the Python default.
+ingestThreads: 8
 resultsUri: ""
 resultsBranch: ""
 runId: ""
