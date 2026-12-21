@@ -217,10 +217,59 @@ async def test_isfile_root_and_bucket_paths_return_false(root_or_bucket_path):
 
 @pytest.mark.asyncio
 async def test_isfile_directory_marker_returns_false():
-    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
-    mock_call = mock.AsyncMock(return_value={"name": "marker-dir/", "size": "0"})
+    # A generation selector keeps the trailing "/" in the key, so the GET
+    # targets the "marker-dir/" placeholder object itself.
+    fs = GCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
+    mock_call = mock.AsyncMock(
+        return_value={"name": "marker-dir/", "size": "0", "generation": "4242"}
+    )
     with mock.patch.object(fs, "_call", new=mock_call):
-        assert await fs._isfile("isfile-bucket/marker-dir/") is False
+        assert await fs._isfile("isfile-bucket/marker-dir/#4242") is False
+    mock_call.assert_awaited_once_with(
+        "GET",
+        "b/{}/o/{}",
+        "isfile-bucket",
+        "marker-dir/",
+        json_out=True,
+        generation="4242",
+    )
+
+
+@pytest.mark.asyncio
+async def test_isfile_file_with_child_prefix_after_find():
+    # Objects "a" and "a/b" coexist. find() caches "a" as a file in the bucket
+    # listing and "a/b" in the listing of "a". The core class keeps find() off
+    # the HNS bucket lookup.
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    listing = {"items": [{"name": "a", "size": "5"}, {"name": "a/b", "size": "7"}]}
+    with mock.patch.object(fs, "_call", new=mock.AsyncMock(return_value=listing)):
+        await fs._find("isfile-bucket")
+    assert "isfile-bucket/a" in fs.dircache
+
+    mock_call = mock.AsyncMock(side_effect=OSError("Forbidden: should not call"))
+    with mock.patch.object(fs, "_call", new=mock_call):
+        assert await fs._isfile("isfile-bucket/a") is True
+        assert await fs._isfile("isfile-bucket/a/b") is True
+    mock_call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_isfile_file_with_only_child_prefix_cached():
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    fs.dircache["isfile-bucket/parent-file"] = [
+        {"name": "isfile-bucket/parent-file/child", "type": "file", "size": 9}
+    ]
+    mock_call = mock.AsyncMock(return_value={"name": "parent-file", "size": "11"})
+    with mock.patch.object(fs, "_call", new=mock_call):
+        assert await fs._isfile("isfile-bucket/parent-file") is True
+    mock_call.assert_awaited_once_with(
+        "GET",
+        "b/{}/o/{}",
+        "isfile-bucket",
+        "parent-file",
+        json_out=True,
+        generation=None,
+    )
 
 
 @pytest.mark.asyncio

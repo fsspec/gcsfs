@@ -822,13 +822,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     make_bucket_requester_pays = asyn.sync_wrapper(_make_bucket_requester_pays)
 
-    async def _get_object(self, path, generation=None):
+    async def _get_object(self, path, generation=None, use_listing_cache=True):
         """Return object information at the given path."""
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
 
         # Check if parent dir is in listing cache
-        if generation is None:
+        if generation is None and use_listing_cache:
             listing = self._ls_from_cache(path)
             if listing:
                 name = "/".join((bucket, key))
@@ -2156,16 +2156,46 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             return False
 
     async def _isfile(self, path):
-        # Check only the object: root and bucket paths are never files, and the
-        # listing in _info can 403 for callers who may get but not list objects.
+        # Never list: root and bucket paths are never files, and the listing in
+        # _info can 403 for callers who may get but not list objects.
         # Only a missing object means "not a file". Other errors (403 on the
         # object, timeouts) propagate instead of looking like a missing file.
         path = self._strip_protocol(path).rstrip("/")
-        _, key, _ = self.split_path(path)
+        bucket, key, generation = self.split_path(path)
         if not key:
             return False
+        # Use the parent listing cache the same way _info does.
+        parent_path = self._parent(path)
         try:
-            info = await self._get_object(path)
+            parent_cache = self._ls_from_cache(parent_path)
+        except FileNotFoundError:
+            if generation is None:
+                return False
+            parent_cache = None
+        name = "/".join((bucket, key))
+        cached = [
+            o
+            for o in parent_cache or []
+            if o["name"].rstrip("/") == name
+            and (
+                generation is None
+                or (
+                    o.get("generation") is not None
+                    and str(o.get("generation")) == str(generation)
+                )
+            )
+        ]
+        if cached:
+            return any(
+                o["type"] == "file" and not _is_directory_marker(o) for o in cached
+            )
+        if generation is None and parent_path in self.dircache:
+            # The parent was listed and doesn't contain this name.
+            return False
+        try:
+            # Skip _get_object's cache lookup: a cached listing of a child prefix
+            # at this path (objects "a" and "a/b") would hide the file "a".
+            info = await self._get_object(path, use_listing_cache=False)
         except FileNotFoundError:
             return False
         return not _is_directory_marker(info)
