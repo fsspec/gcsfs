@@ -2192,10 +2192,19 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         if generation is None and parent_path in self.dircache:
             # The parent was listed and doesn't contain this name.
             return False
+        # Skip _get_object's cache lookup: a cached listing of a child prefix at
+        # this path (objects "a" and "a/b") would hide the file "a".
         try:
-            # Skip _get_object's cache lookup: a cached listing of a child prefix
-            # at this path (objects "a" and "a/b") would hide the file "a".
-            info = await self._get_object(path, use_listing_cache=False)
+            await self._get_object(path, use_listing_cache=False)
+            return True
+        except FileNotFoundError:
+            if generation is not None:
+                return False
+        # The trailing "/" was stripped above, so also try an object named
+        # "key/". A non-empty one is a file, a zero-byte one is a directory
+        # marker.
+        try:
+            info = await self._get_object(path + "/", use_listing_cache=False)
         except FileNotFoundError:
             return False
         return not _is_directory_marker(info)

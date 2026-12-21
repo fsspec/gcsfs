@@ -199,7 +199,11 @@ async def test_isfile_missing_object_skips_forbidden_listing():
     mock_call = mock.AsyncMock(side_effect=object_missing_listing_forbidden)
     with mock.patch.object(fs, "_call", new=mock_call):
         assert await fs._isfile("isfile-bucket/missing-object") is False
-    assert [c.args[1] for c in mock_call.await_args_list] == ["b/{}/o/{}"]
+    # Two object GETs ("missing-object" and "missing-object/"), no listing.
+    assert [c.args[1:] for c in mock_call.await_args_list] == [
+        ("b/{}/o/{}", "isfile-bucket", "missing-object"),
+        ("b/{}/o/{}", "isfile-bucket", "missing-object/"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -215,16 +219,76 @@ async def test_isfile_root_and_bucket_paths_return_false(root_or_bucket_path):
     mock_call.assert_not_awaited()
 
 
+def _fake_object_call(objects):
+    """Fake _call serving object GETs and listings from {key: bytes}."""
+
+    async def call(method, path, *args, json_out=False, **kwargs):
+        if path == "b/{}/o/{}":
+            _, key = args
+            if key in objects:
+                return {"name": key, "size": str(len(objects[key])), "generation": "1"}
+            raise FileNotFoundError(key)
+        if path == "b/{}/o":
+            prefix = kwargs.get("prefix") or ""
+            names = sorted(n for n in objects if n.startswith(prefix))
+            if kwargs.get("maxResults"):
+                names = names[: int(kwargs["maxResults"])]
+            items = [
+                {"name": n, "size": str(len(objects[n])), "generation": "1"}
+                for n in names
+            ]
+            return {"items": items}
+        raise AssertionError((method, path, args, kwargs))
+
+    return call
+
+
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize(
+    "query", ["slash-bucket/d/", "slash-bucket/d", "gs://slash-bucket/d/"]
+)
+def test_isfile_nonempty_object_with_trailing_slash(fs_cls, query):
+    # A non-empty object named "d/" is a file, as info() reports.
+    fs = fs_cls(token="anon", skip_instance_cache=True)
+    fs._is_bucket_hns_enabled = mock.AsyncMock(return_value=False)
+    with mock.patch.object(fs, "_call", new=_fake_object_call({"d/": b"hello"})):
+        assert fs.info(query)["type"] == "file"
+        assert fs.isfile(query) is True
+
+
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize("query", ["marker-bucket/dir", "marker-bucket/dir/"])
+def test_isfile_zero_byte_directory_marker_is_not_file(fs_cls, query):
+    fs = fs_cls(token="anon", skip_instance_cache=True)
+    fs._is_bucket_hns_enabled = mock.AsyncMock(return_value=False)
+    with mock.patch.object(fs, "_call", new=_fake_object_call({"dir/": b""})):
+        assert fs.isfile(query) is False
+
+
+def test_isfile_nonempty_object_with_trailing_slash_emulator(gcs):
+    path = f"{TEST_BUCKET}/isfile-slash-object/"
+    gcs.pipe(path, b"slash-content")
+    try:
+        gcs.invalidate_cache()
+        assert gcs.info(path)["type"] == "file"
+        assert gcs.isfile(path) is True
+        assert gcs.isfile(path.rstrip("/")) is True
+        assert gcs.cat(path) == b"slash-content"
+    finally:
+        gcs.rm(path)
+
+
 @pytest.mark.asyncio
-async def test_isfile_directory_marker_returns_false():
+async def test_isfile_directory_marker_with_generation_is_file():
     # A generation selector keeps the trailing "/" in the key, so the GET
-    # targets the "marker-dir/" placeholder object itself.
+    # targets the "marker-dir/" object itself. As on main and in info(), that
+    # object is reported as a file.
     fs = GCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
     mock_call = mock.AsyncMock(
         return_value={"name": "marker-dir/", "size": "0", "generation": "4242"}
     )
     with mock.patch.object(fs, "_call", new=mock_call):
-        assert await fs._isfile("isfile-bucket/marker-dir/#4242") is False
+        assert await fs._isfile("isfile-bucket/marker-dir/#4242") is True
     mock_call.assert_awaited_once_with(
         "GET",
         "b/{}/o/{}",
@@ -251,6 +315,41 @@ async def test_isfile_file_with_child_prefix_after_find():
         assert await fs._isfile("isfile-bucket/a") is True
         assert await fs._isfile("isfile-bucket/a/b") is True
     mock_call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_isfile_file_with_child_prefix_after_ls():
+    # ls() of the bucket caches both a file entry and a directory entry named
+    # "a". The file entry wins.
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    listing = {"items": [{"name": "a", "size": "5"}], "prefixes": ["a/"]}
+    with mock.patch.object(fs, "_call", new=mock.AsyncMock(return_value=listing)):
+        await fs._ls("ls-bucket")
+    assert sorted(e["type"] for e in fs.dircache["ls-bucket"]) == [
+        "directory",
+        "file",
+    ]
+
+    mock_call = mock.AsyncMock(side_effect=OSError("Forbidden: should not call"))
+    with mock.patch.object(fs, "_call", new=mock_call):
+        assert await fs._isfile("ls-bucket/a") is True
+    mock_call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_isfile_parent_missing_from_cached_grandparent():
+    # The cached bucket listing proves "nodir" doesn't exist.
+    fs = GCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
+    fs.dircache["gp-bucket"] = [{"name": "gp-bucket/other", "type": "file", "size": 1}]
+    mock_call = mock.AsyncMock(return_value={"name": "nodir/f", "size": "6"})
+    with mock.patch.object(fs, "_call", new=mock_call):
+        assert await fs._isfile("gp-bucket/nodir/f") is False
+        mock_call.assert_not_awaited()
+        # With a generation, the cache doesn't decide and the GET runs.
+        assert await fs._isfile("gp-bucket/nodir/f#55") is True
+    mock_call.assert_awaited_once_with(
+        "GET", "b/{}/o/{}", "gp-bucket", "nodir/f", json_out=True, generation="55"
+    )
 
 
 @pytest.mark.asyncio

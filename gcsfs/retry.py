@@ -206,7 +206,7 @@ async def retry_request(func, retries=6, *args, **kwargs):
         except FileNotFoundError:
             raise
         except Exception as e:
-            logger.debug(f"{func.__name__} raised {e!r}, not retrying.")
+            logger.debug("%s raised %r, not retrying.", func.__name__, e)
             raise
 
 
