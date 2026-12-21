@@ -2632,6 +2632,37 @@ class TestExtendedGcsFileSystemInternal:
                 await fs._is_bucket_hns_enabled("error-bucket")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("query", ["slash-bucket/d/", "slash-bucket/d"])
+    @pytest.mark.parametrize(
+        "bucket_layout, expected",
+        [
+            (layouts.STANDARD_HIERARCHICAL, False),
+            (layouts.ZONAL_HIERARCHICAL, False),
+            (layouts.HIERARCHICAL_RCU, False),
+            (layouts.STANDARD, True),
+        ],
+    )
+    async def test_isfile_nonempty_object_with_trailing_slash(
+        self, bucket_layout, expected, query
+    ):
+        """On HNS buckets a "d/" object sits on a folder and is not a file."""
+        fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+
+        async def slash_object_only(method, path, bucket, key, **kwargs):
+            if key == "d/":
+                return {"name": "d/", "size": "13"}
+            raise FileNotFoundError(f"{bucket}/{key}")
+
+        mock_call = mock.AsyncMock(side_effect=slash_object_only)
+        with (
+            mock.patch.object(fs, "_lookup_bucket_layout", return_value=bucket_layout),
+            mock.patch.object(fs, "_call", new=mock_call),
+        ):
+            assert await fs._isfile(query) is expected
+        requested_keys = [c.args[3] for c in mock_call.await_args_list]
+        assert requested_keys == (["d", "d/"] if expected else ["d"])
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "bucket_layout, expected_zonal, expected_rcu, expected_grpc, expected_hns",
         [

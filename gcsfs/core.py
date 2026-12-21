@@ -2200,9 +2200,15 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         except FileNotFoundError:
             if generation is not None:
                 return False
-        # The trailing "/" was stripped above, so also try an object named
-        # "key/". A non-empty one is a file, a zero-byte one is a directory
-        # marker.
+        return await self._slash_object_is_file(path)
+
+    async def _slash_object_is_file(self, path):
+        """Whether an object named ``path + "/"`` is a file for ``_isfile``.
+
+        ``_isfile`` strips the trailing "/", so it checks the "key/" object
+        separately. A non-empty one is a file, a zero-byte one is a directory
+        marker.
+        """
         try:
             info = await self._get_object(path + "/", use_listing_cache=False)
         except FileNotFoundError:

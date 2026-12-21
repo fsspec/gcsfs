@@ -190,6 +190,7 @@ async def test_isfile_missing_object_skips_forbidden_listing():
     # A caller with storage.objects.get but not storage.objects.list must get
     # False for a missing object, not the 403 from the directory listing.
     fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    fs._is_bucket_hns_enabled = mock.AsyncMock(return_value=False)
 
     async def object_missing_listing_forbidden(method, path, *args, **kwargs):
         if path == "b/{}/o/{}":
@@ -266,14 +267,21 @@ def test_isfile_zero_byte_directory_marker_is_not_file(fs_cls, query):
 
 
 def test_isfile_nonempty_object_with_trailing_slash_emulator(gcs):
+    # On HNS and zonal buckets the "d/" object sits on a folder and info()
+    # reports a directory. isfile() agrees with info() on every bucket type.
+    is_hns = (
+        hasattr(gcs, "_sync_lookup_bucket_layout")
+        and gcs._sync_lookup_bucket_layout(TEST_BUCKET).is_hierarchical
+    )
     path = f"{TEST_BUCKET}/isfile-slash-object/"
     gcs.pipe(path, b"slash-content")
     try:
         gcs.invalidate_cache()
-        assert gcs.info(path)["type"] == "file"
-        assert gcs.isfile(path) is True
-        assert gcs.isfile(path.rstrip("/")) is True
-        assert gcs.cat(path) == b"slash-content"
+        assert gcs.info(path)["type"] == ("directory" if is_hns else "file")
+        assert gcs.isfile(path) is not is_hns
+        assert gcs.isfile(path.rstrip("/")) is not is_hns
+        if not is_hns:
+            assert gcs.cat(path) == b"slash-content"
     finally:
         gcs.rm(path)
 
