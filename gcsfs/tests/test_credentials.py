@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import requests
+from google.auth.exceptions import DefaultCredentialsError
 
 from gcsfs import GCSFileSystem
 from gcsfs.credentials import GoogleCredentials
@@ -16,9 +17,19 @@ MOCK_EXP_TIMESTAMP = 1764620492  # 2025-12-01 20:21:32 UTC
 
 
 def test_googlecredentials_none():
-    credentials = GoogleCredentials(project="myproject", token=None, access="read_only")
+    """With token=None and no credentials to be found, requests are anonymous."""
+    with patch.dict(os.environ, {"NO_GCE_CHECK": "true"}):
+        with patch(
+            "gcsfs.credentials.gauth.default",
+            side_effect=DefaultCredentialsError("no default credentials"),
+        ):
+            credentials = GoogleCredentials(
+                project="myproject", token=None, access="read_only"
+            )
+    assert credentials.credentials is None
     headers = {}
     credentials.apply(headers)
+    assert headers == {}
 
 
 def test_no_gce_check_skips_cloud():
@@ -46,6 +57,48 @@ def test_connect_google_default_uses_request():
         from google.auth.transport.requests import Request
 
         assert isinstance(kwargs["request"], Request)
+
+
+@pytest.mark.parametrize(
+    "project, default_project, expected",
+    [
+        ("my-project", "default-project", "my-project"),
+        ("my-project", "my-project", "my-project"),
+        ("my-project", None, "my-project"),
+        (None, "default-project", "default-project"),
+        ("", "default-project", "default-project"),
+        (None, None, None),
+    ],
+)
+def test_connect_google_default_project(project, default_project, expected):
+    """A project given by the user is kept; the default one only fills a gap."""
+    with patch("gcsfs.credentials.gauth.default") as mock_default:
+        mock_creds = Mock()
+        mock_default.return_value = (mock_creds, default_project)
+        cred = GoogleCredentials(
+            project=project, token="google_default", access="read_only"
+        )
+
+    assert cred.project == expected
+    assert cred.credentials is mock_creds
+    assert cred.method == "google_default"
+
+
+def test_default_credentials_used_when_project_differs():
+    """With token=None, a project other than the default one must not make
+    the default credentials be skipped in favour of the next method."""
+    with patch("gcsfs.credentials.gauth.default") as mock_default:
+        mock_creds = Mock()
+        mock_default.return_value = (mock_creds, "default-project")
+        with patch.object(GoogleCredentials, "_connect_cloud") as mock_cloud:
+            cred = GoogleCredentials(
+                project="my-project", token=None, access="read_only"
+            )
+
+    assert cred.method == "google_default"
+    assert cred.credentials is mock_creds
+    assert cred.project == "my-project"
+    mock_cloud.assert_not_called()
 
 
 def test_connect_cloud_success():
@@ -365,3 +418,110 @@ def test_raw_token_live_tokeninfo_and_bucket_access(gcs):
             skip_instance_cache=True,
         )
     assert bad_token not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "cache_key", [("other-project", "read_only"), ("my-project", "read_write")]
+)
+def test_cache_credentials_require_matching_project_and_access(monkeypatch, cache_key):
+    from google.oauth2.credentials import Credentials
+
+    cached = Credentials("cached-fixture-token")
+    monkeypatch.setattr(GoogleCredentials, "tokens", {cache_key: cached})
+    with pytest.raises(
+        ValueError, match="^No cached tokens for this project and access level$"
+    ):
+        GoogleCredentials(
+            project="my-project", access="read_only", token="cache", on_google=False
+        )
+
+
+@pytest.mark.parametrize(
+    "cache_key", [("other-project", "read_only"), ("my-project", "read_write")]
+)
+def test_unmatched_cache_continues_to_anonymous(monkeypatch, tmp_path, cache_key):
+    from google.oauth2.credentials import Credentials
+
+    cached = Credentials("cached-fixture-token")
+    monkeypatch.setattr(GoogleCredentials, "tokens", {cache_key: cached})
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
+    credentials = GoogleCredentials(
+        project="my-project", access="read_only", token=None, on_google=False
+    )
+    assert credentials.method == "anon"
+    assert credentials.credentials is None
+    assert GoogleCredentials.tokens == {cache_key: cached}
+
+
+def test_cache_credentials_preserve_matching_entry(monkeypatch):
+    from google.oauth2.credentials import Credentials
+
+    cached = Credentials("cached-fixture-token")
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {("my-project", "read_only"): cached}
+    )
+    credentials = GoogleCredentials(
+        project="my-project", access="read_only", token="cache", on_google=False
+    )
+    headers = {}
+    credentials.apply(headers)
+    assert credentials.method == "cache"
+    assert credentials.credentials is cached
+    assert headers["authorization"] == "Bearer cached-fixture-token"
+
+
+@pytest.mark.parametrize(
+    "cache_key", [("other-project", "read_only"), ("my-project", "read_write")]
+)
+def test_unmatched_cache_filesystem_reads_anonymously(
+    monkeypatch, tmp_path, gcs, cache_key
+):
+    from google.oauth2.credentials import Credentials
+
+    if gcs.on_google:
+        pytest.skip("Anonymous fallback read uses the local emulator")
+    path = TEST_BUCKET + "/cache_fallback"
+    gcs.pipe(path, b"public emulator content")
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {cache_key: Credentials("cached-fixture-token")}
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
+    fs = GCSFileSystem(
+        project="my-project",
+        access="read_only",
+        token=None,
+        endpoint_url=gcs._endpoint,
+        skip_instance_cache=True,
+    )
+    assert fs.credentials.method == "anon"
+    assert fs.cat_file(path) == b"public emulator content"
+
+
+def test_connect_auto_cache_miss_falls_through_to_cloud(monkeypatch):
+    monkeypatch.delenv("NO_GCE_CHECK", raising=False)
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {("other-project", "read_only"): Mock()}
+    )
+    cloud_cred = Mock()
+
+    def _fake_cloud(self):
+        self.credentials = cloud_cred
+
+    with (
+        patch.object(
+            GoogleCredentials,
+            "_connect_google_default",
+            side_effect=ValueError("no default"),
+        ),
+        patch.object(
+            GoogleCredentials,
+            "_connect_cloud",
+            autospec=True,
+            side_effect=_fake_cloud,
+        ) as mock_cloud,
+    ):
+        creds = GoogleCredentials(project="p1", access="read_only", token=None)
+
+    mock_cloud.assert_called_once()
+    assert creds.method == "cloud"
+    assert creds.credentials is cloud_cred

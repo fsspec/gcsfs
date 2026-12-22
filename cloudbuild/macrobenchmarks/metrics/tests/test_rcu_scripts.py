@@ -18,14 +18,10 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[4]
-STEPS = {
-    step["id"]: step
-    for step in yaml.safe_load(
-        (
-            REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"
-        ).read_text()
-    )["steps"]
-}
+STEP_LIST = yaml.safe_load(
+    (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text()
+)["steps"]
+STEPS = {step["id"]: step for step in STEP_LIST}
 PLUMBING = (
     "PATH",
     "STUB_LOG",
@@ -45,7 +41,7 @@ RCU_TYPES = [
     "hns_rcu_warm",
     "hns_rcu_cold",
 ]
-SEED = "gs://ckpt-bucket/seed/buildid-test-seed/model.ckpt"
+SEED = "gs://ckpt-bucket/seed/buildid-test-s/model.ckpt"
 GiB = 1 << 30
 
 # STUB_FAIL is a regex matched against the arguments (its error message is
@@ -65,6 +61,8 @@ case "$*" in
     # BUCKET in STUB_CACHES stands for the listed bucket.
     b="${6#gs://}"; [ -n "$STUB_CACHES" ] && printf '%s\n' "${STUB_CACHES//BUCKET/$b}" ;;
   "storage buckets list"*) [ -n "$STUB_BUCKETS" ] && printf '%s\n' "$STUB_BUCKETS" ;;
+  "container clusters list"*) [ -n "$STUB_CLUSTERS" ] && printf '%s\n' "$STUB_CLUSTERS" ;;
+  "builds list"*) [ -n "$STUB_ONGOING_BUILDS" ] && printf '%s\n' "$STUB_ONGOING_BUILDS" ;;
   "storage du"*) [ -n "$STUB_DU" ] && printf '%s\n' "$STUB_DU" ;;
   "storage ls"*) [ -n "$STUB_LS" ] && printf '%s\n' "$STUB_LS" ;;
 esac
@@ -205,10 +203,27 @@ def _job(env):
 
 
 def test_rcu_steps_run_after_provisioning_and_seeding_and_before_the_clock():
+    assert STEPS["check-cluster"]["waitFor"] == ["init-variables"]
+    assert STEPS["create-buckets"]["waitFor"] == ["check-cluster"]
     assert sorted(STEPS["rcu-stage"]["waitFor"]) == ["create-buckets", "create-cluster"]
-    assert STEPS["seed-checkpoint"]["waitFor"] == ["rcu-stage"]
+    assert sorted(STEPS["seed-checkpoint"]["waitFor"]) == ["check-cluster", "rcu-stage"]
     assert STEPS["rcu-prepare-reads"]["waitFor"] == ["seed-checkpoint"]
     assert STEPS["run-workload"]["waitFor"] == ["rcu-prepare-reads"]
+
+
+def test_wait_for_references_only_earlier_steps():
+    # Cloud Build rejects forward waitFor references with INVALID_ARGUMENT.
+    seen_step_ids = set()
+    for step in STEP_LIST:
+        step_id = step["id"]
+        assert step_id not in seen_step_ids, f"duplicate step id: {step_id}"
+        for dependency in step.get("waitFor", []):
+            if dependency != "-":
+                assert dependency in seen_step_ids, (
+                    f"step {step_id!r} waits for {dependency!r}, "
+                    "which is not defined earlier in steps"
+                )
+        seen_step_ids.add(step_id)
 
 
 # --- init-variables -------------------------------------------------------
@@ -329,6 +344,7 @@ def test_create_buckets_adds_a_rapid_cache_in_the_run_zone(env, bucket_type, hns
         (create,) = _calls(calls, f"gcloud storage buckets create gs://{bucket} ")
         assert "--location=us-central1" in create
         assert "--uniform-bucket-level-access" in create
+        assert "--soft-delete-duration=0" in create
         assert ("--enable-hierarchical-namespace" in create) == hns
         assert "--placement" not in create and "RAPID" not in create
         (cache,) = _calls(
@@ -474,6 +490,7 @@ def test_create_buckets_adds_no_cache_for_non_rcu_types(env, bucket_type):
 
     assert proc.returncode == 0, proc.stderr
     assert _calls(calls, "gcloud alpha") == []
+    assert not any("--soft-delete-duration" in c for c in calls)
 
 
 # --- delete-buckets / cleanup-leaked-resources ------------------------------
@@ -896,13 +913,55 @@ def test_workload_releases_enable_rcu_rapid_write_only_for_rcu_z(
 
 
 @pytest.mark.parametrize(
-    ("listing", "failures"),
-    [("model.ckpt\tRAPID", []), ("model.ckpt\tSTANDARD", ["run-workload"])],
+    ("listing", "failures", "expected_stdout"),
+    [
+        pytest.param(
+            "model.ckpt\tRAPID\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000",
+            [],
+            "1 RAPID, 0 transitioned to STANDARD",
+            id="rapid-object-passes",
+        ),
+        pytest.param(
+            (
+                "model.ckpt\tRAPID\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000\n"
+                ".validate_storage_marker\tSTANDARD\t2026-12-08T03:32:58+0000\t2026-12-08T04:33:12+0000"
+            ),
+            [],
+            "1 RAPID, 1 transitioned to STANDARD",
+            id="rapid-and-transitioned-standard-pass",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000",
+            ["run-workload"],
+            None,
+            id="direct-standard-equal-timestamps-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD",
+            ["run-workload"],
+            None,
+            id="standard-missing-timestamps-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD\t\t2026-12-08T04:33:12+0000",
+            ["run-workload"],
+            None,
+            id="standard-missing-creation-time-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tNEARLINE\t2026-12-08T03:32:58+0000\t2026-12-08T04:33:12+0000",
+            ["run-workload"],
+            None,
+            id="non-standard-class-later-update-fails",
+        ),
+    ],
 )
-def test_run_workload_checks_z_checkpoint_saves_are_rapid(env, listing, failures):
+def test_run_workload_checks_z_checkpoint_saves_were_written_as_rapid(
+    env, listing, failures, expected_stdout
+):
     _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
 
-    _, calls = _run_step(
+    proc, calls = _run_step(
         "run-workload",
         env,
         _BUCKET_TYPE="standard_rcu_z",
@@ -911,12 +970,74 @@ def test_run_workload_checks_z_checkpoint_saves_are_rapid(env, listing, failures
     )
 
     assert _failures(env) == failures
-    listings = _calls(calls, "gcloud storage objects list")
-    assert listings
-    assert all(
-        c.startswith("gcloud storage objects list gs://ckpt-bucket/checkpoints/** ")
-        for c in listings
+    if expected_stdout is not None:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert expected_stdout in proc.stdout
+    else:
+        assert proc.returncode != 0
+    (listing_call,) = _calls(calls, "gcloud storage objects list")
+    assert listing_call == (
+        "gcloud storage objects list gs://ckpt-bucket/checkpoints/** "
+        "--format=value(name,storage_class,creation_time,storage_class_update_time)"
     )
+
+
+def test_run_workload_skips_z_checkpoint_check_when_no_objects_exist(env):
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
+
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _BUCKET_TYPE="standard_rcu_z",
+        _SEED_CHECKPOINT="false",
+        STUB_LIST="",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+    assert "skipping RAPID save check" in proc.stdout
+    (listing_call,) = _calls(calls, "gcloud storage objects list")
+    assert listing_call == (
+        "gcloud storage objects list gs://ckpt-bucket/checkpoints/** "
+        "--format=value(name,storage_class,creation_time,storage_class_update_time)"
+    )
+
+
+def test_run_workload_fails_when_z_checkpoint_listing_errors(env):
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
+
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _BUCKET_TYPE="standard_rcu_z",
+        _SEED_CHECKPOINT="false",
+        STUB_FAIL="storage objects list",
+    )
+
+    assert proc.returncode != 0
+    assert _failures(env) == ["run-workload"]
+    assert len(_calls(calls, "gcloud storage objects list")) == 1
+
+
+def test_verify_written_as_rapid_fails_on_gcloud_error_without_errexit(env):
+    helper_env = {**env, "STUB_FAIL": "storage objects list"}
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                "source cloudbuild/macrobenchmarks/scripts/lib.sh "
+                '&& verify_written_as_rapid "gs://ckpt-bucket/checkpoints/"'
+            ),
+        ],
+        cwd=REPO,
+        env=helper_env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode != 0
+    assert "skipping RAPID save check" not in proc.stdout
 
 
 @pytest.mark.parametrize("step", ["seed-checkpoint", "run-workload"])

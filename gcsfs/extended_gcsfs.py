@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import heapq
 import logging
@@ -48,7 +49,11 @@ from gcsfs.core import (
     _validate_rm_concurrency,
 )
 from gcsfs.poller import poll_lro, unwrap_operation_result
-from gcsfs.retry import DEFAULT_RETRY_CONFIG, get_storage_control_retry_config
+from gcsfs.retry import (
+    DEFAULT_RETRY_CONFIG,
+    ChecksumError,
+    get_storage_control_retry_config,
+)
 from gcsfs.telemetry.grpc import ControlPlaneTelemetryInterceptor
 from gcsfs.telemetry.wrapper import (
     _gcs_sync_wrapper,
@@ -298,6 +303,16 @@ async def _get_mrd_size(mrd_or_pool):
     return getattr(mrd_or_pool, "persisted_size", None)
 
 
+def _extract_mrd_crc32c(mrd):
+    """Return base64 CRC32C from ``mrd.object_metadata.checksums.crc32c``, or None."""
+    metadata = getattr(mrd, "object_metadata", None)
+    if metadata is None or "crc32c" not in metadata.checksums:
+        return None
+    return base64.b64encode(metadata.checksums.crc32c.to_bytes(4, "big")).decode(
+        "ascii"
+    )
+
+
 async def _close_pool(pool):
     """Close ``pool`` to completion even if the calling task is cancelled."""
     close_task = asyncio.ensure_future(pool.close())
@@ -430,9 +445,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             default, writes to RCU buckets use the HTTP upload path and create
             ``STANDARD`` objects, as on a bucket without the cache. Reads use
             gRPC either way. A ``RAPID`` object stays in one zone until GCS
-            copies it to regional storage; these writes ignore
-            ``content_type``, ``metadata`` and ``fixed_key_metadata``, and
-            reject ``kms_key_name`` with ``NotImplementedError``. Can also be set with
+            copies it to regional storage; these writes reject
+            ``kms_key_name`` with ``NotImplementedError``. Can also be set with
             ``FSSPEC_GCS_RCU_RAPID_WRITE=true`` or
             ``fsspec.config.conf.setdefault("gcs", {})["rcu_rapid_write"] = True``.
             Has no effect on Zonal buckets, which always use the appendable
@@ -1110,6 +1124,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         flush_interval_bytes=None,
         if_generation_match=None,
         kms_key_name=None,
+        content_type=None,
+        metadata=None,
+        fixed_key_metadata=None,
     ):
         """Open an AsyncAppendableObjectWriter for ``bucket/key``.
 
@@ -1153,6 +1170,12 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         }
         if kms_key_name:
             init_kwargs["kms_key_name"] = kms_key_name
+        if content_type is not None:
+            init_kwargs["content_type"] = content_type
+        if metadata:
+            init_kwargs["metadata"] = metadata
+        if fixed_key_metadata:
+            init_kwargs["fixed_key_metadata"] = fixed_key_metadata
         try:
             return await zb_hns_utils.init_aaow(
                 self.grpc_client,
@@ -2938,17 +2961,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         rpath: str
             Path on GCS to upload the file to.
         metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's metadata.
         consistency: str, optional
             Ignored by appendable and parallel uploads.
         content_type: str, optional
-            Ignored by appendable uploads, except for the default.
+            Sets the new object's content type. Guessed from ``lpath`` when unset.
         chunksize: int, optional
             The size of chunks to upload data in.
         callback: fsspec.callbacks.Callback, optional
             Callback to monitor the upload progress.
         fixed_key_metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's fixed-key metadata.
         mode: str, optional
             The write mode, either 'overwrite' or 'create'.
         if_generation_match: int, optional
@@ -2960,6 +2983,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             ``NotImplementedError`` on older SDK releases and on RCU
             ``rcu_rapid_write`` uploads.
         """
+        chunksize = self._validate_upload_chunksize(chunksize)
         bucket, key, generation = self.split_path(rpath)
         layout = await self._lookup_bucket_layout(bucket)
         if self.parallel_upload:
@@ -3025,6 +3049,10 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             finalize_on_close = self._resolve_finalize_on_close(
                 layout, kwargs.get("finalize_on_close")
             )
+            if content_type is None:
+                content_type = (
+                    mimetypes.guess_type(lpath)[0] or "application/octet-stream"
+                )
             with open(lpath, "rb") as f:
                 try:
                     writer = await self._init_aaow(
@@ -3034,20 +3062,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                             mode, if_generation_match
                         ),
                         kms_key_name=kms_key_name,
+                        content_type=content_type,
+                        metadata=metadata,
+                        fixed_key_metadata=fixed_key_metadata,
                     )
                 except RapidCacheUltraDisabledError as e:
                     logger.warning("%s Retrying the write over HTTP.", e)
                 else:
-                    if (
-                        metadata
-                        or fixed_key_metadata
-                        or consistency
-                        or (content_type and content_type != "application/octet-stream")
-                    ):
+                    if consistency:
                         logger.warning(
-                            "Zonal and RCU buckets do not support content_type, metadata, "
-                            "fixed_key_metadata or consistency during upload. "
-                            "These parameters will be ignored."
+                            "Zonal and RCU buckets do not support consistency during upload. "
+                            "This parameter will be ignored."
                         )
                     # The open writer has already replaced the object, so update
                     # the cache even if the write fails.
@@ -3122,13 +3147,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         data: bytes-like
             The content to write to the file.
         metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's metadata.
         consistency: str, optional
             Ignored by appendable and parallel uploads.
         content_type: str, optional
-            Ignored by appendable uploads, except for the default.
+            Sets the new object's content type.
         fixed_key_metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's fixed-key metadata.
         chunksize: int, optional
             The size of chunks to upload data in.
         mode: str, optional
@@ -3144,6 +3169,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         """
         # Before the writer opens and replaces the object, so that data that is
         # not bytes-like fails first; chunksize then counts bytes.
+        chunksize = self._validate_upload_chunksize(chunksize)
         data = as_byte_buffer(data)
         bucket, key, generation = self.split_path(path)
         if generation is not None:
@@ -3196,19 +3222,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         mode, if_generation_match
                     ),
                     kms_key_name=kms_key_name,
+                    content_type=content_type or "application/octet-stream",
+                    metadata=metadata,
+                    fixed_key_metadata=fixed_key_metadata,
                 )
             except RapidCacheUltraDisabledError as e:
                 logger.warning("%s Retrying the write over HTTP.", e)
             else:
-                if (
-                    metadata
-                    or fixed_key_metadata
-                    or (content_type and content_type != "application/octet-stream")
-                ):
-                    logger.warning(
-                        "Zonal and RCU buckets do not support content_type, metadata or "
-                        "fixed_key_metadata during upload. These parameters will be ignored."
-                    )
                 # The open writer has already replaced the object, so update the
                 # cache even if the write fails.
                 try:
@@ -3246,19 +3266,27 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
     _CONSISTENCY_HASH_KEYS = {"md5": "md5Hash", "crc32c": "crc32c"}
 
-    def _reconcile_grpc_consistency(self, rpath, details, size, consistency):
+    def _reconcile_grpc_consistency(
+        self, rpath, details, size, consistency, *, persisted_crc32c=None
+    ):
         """Reconcile a requested gRPC download consistency against metadata.
 
         Raises ``NotImplementedError`` when a requested hash (``"md5"`` or
-        ``"crc32c"``) is absent from ``details``. When ``size is None``
+        ``"crc32c"``) is absent from ``details`` (unless ``persisted_crc32c``
+        supplies a stream hash for ``"crc32c"``). When ``size is None``
         (unfinalized stream with unknown size), logs a warning for any
-        non-``"none"`` check and returns ``"none"``. When ``details["size"]``
-        disagrees with ``size``, removes stale hashes from ``details``, warns,
-        and downgrades hash checks to ``"size"``. Updates ``details["size"]``
-        when ``size is not None`` and returns the effective consistency mode.
+        non-``"none"`` check and returns ``"none"``. When ``timeFinalized`` is
+        set in ``details`` and ``details["size"]`` disagrees with ``size``
+        while checks are enabled, raises ``ChecksumError`` before downloading.
+        Otherwise, when ``details["size"]`` disagrees with ``size``, removes
+        stale hashes from ``details``, adopts ``persisted_crc32c`` under
+        ``"crc32c"`` when available, or warns and downgrades hash checks to
+        ``"size"``. Updates ``details["size"]`` when ``size is not None`` and
+        returns the effective consistency mode.
         """
         hash_key = self._CONSISTENCY_HASH_KEYS.get(consistency)
-        if hash_key and not details.get(hash_key):
+        stream_crc32c = persisted_crc32c if consistency == "crc32c" else None
+        if hash_key and not details.get(hash_key) and not stream_crc32c:
             # Fail before writing lpath rather than skip the check.
             raise NotImplementedError(
                 f"No {consistency} checksum available to do consistency "
@@ -3274,16 +3302,27 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             return "none"
         details_size = details.get("size")
         if details_size is None or int(details_size) != int(size):
+            if (
+                details_size is not None
+                and details.get("timeFinalized") is not None
+                and consistency not in ("none", None)
+            ):
+                raise ChecksumError(
+                    f"Finalized object {rpath} metadata size {int(details_size)} "
+                    f"does not match stream size {int(size)}."
+                )
             # Metadata hashes don't describe the bytes the MRD will serve.
             details.pop("crc32c", None)
             details.pop("md5Hash", None)
-            if hash_key:
+            if hash_key and not stream_crc32c:
                 logger.warning(
                     f"Object metadata for {rpath} does not match the size "
                     f"being downloaded; checking 'size' instead of "
                     f"{consistency!r}."
                 )
                 consistency = "size"
+        if stream_crc32c and not details.get("crc32c"):
+            details["crc32c"] = stream_crc32c
         details["size"] = size
         return consistency
 
@@ -3363,6 +3402,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         callback.relative_update(bytes_written)
                 else:
                     details = dict(getattr(mrd_pool, "details", None) or {})
+                    persisted_crc32c = (
+                        _extract_mrd_crc32c(mrd)
+                        if consistency == "crc32c" and mrd.persisted_size is not None
+                        else None
+                    )
                     if size is None:
                         logger.warning(
                             f"AsyncMultiRangeDownloader (MRD) for {rpath} has no 'persisted_size'. "
@@ -3386,7 +3430,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         details = dict(info or {})
 
                     consistency = self._reconcile_grpc_consistency(
-                        rpath, details, size, consistency
+                        rpath,
+                        details,
+                        size,
+                        consistency,
+                        persisted_crc32c=persisted_crc32c,
                     )
                     checker = get_consistency_checker(consistency)
 
@@ -3480,7 +3528,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
         try:
             details = dict(getattr(mrd_pool, "details", None) or {})
-            size = await _get_mrd_size(mrd_pool)
+            async with mrd_pool.get_mrd() as mrd:
+                size = (
+                    mrd.persisted_size
+                    if mrd.persisted_size is not None
+                    else getattr(mrd_pool, "persisted_size", None)
+                )
+                persisted_crc32c = (
+                    _extract_mrd_crc32c(mrd)
+                    if consistency == "crc32c" and mrd.persisted_size is not None
+                    else None
+                )
             if size is None:
                 if getattr(mrd_pool, "finalized", None) is False:
                     return await self._get_file_request(
@@ -3498,7 +3556,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 )
                 size = details.get("size", 0)
             consistency = self._reconcile_grpc_consistency(
-                rpath, details, size, consistency
+                rpath,
+                details,
+                size,
+                consistency,
+                persisted_crc32c=persisted_crc32c,
             )
 
             return await super()._get_file_concurrent(
@@ -3669,11 +3731,11 @@ async def initiate_upload(
     key: str
         The target object key.
     content_type: str, optional
-        Ignored by gRPC uploads, except for the default.
+        Sets the new object's content type.
     metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's metadata.
     fixed_key_metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's fixed-key metadata.
     mode: str, optional
         The write mode, either 'overwrite' or 'create'.
     kms_key_name: str, optional
@@ -3696,19 +3758,13 @@ async def initiate_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
+                content_type=content_type or "application/octet-stream",
+                metadata=metadata,
+                fixed_key_metadata=fixed_key_metadata,
             )
         except RapidCacheUltraDisabledError as e:
             logger.warning("%s Retrying the write over HTTP.", e)
         else:
-            if (
-                metadata
-                or fixed_key_metadata
-                or (content_type and content_type != "application/octet-stream")
-            ):
-                logger.warning(
-                    "Zonal and RCU buckets do not support content_type, metadata, "
-                    "or fixed_key_metadata during upload. These parameters will be ignored."
-                )
             return writer
 
     from gcsfs.core import initiate_upload as core_initiate_upload
@@ -3762,13 +3818,13 @@ async def simple_upload(
     datain: bytes
         The data to be uploaded.
     metadatain: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's metadata.
     consistency: str, optional
         Ignored by gRPC uploads.
     content_type: str, optional
-        Ignored by gRPC uploads, except for the default.
+        Sets the new object's content type.
     fixed_key_metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's fixed-key metadata.
     mode: str, optional
         The write mode, either 'overwrite' or 'create'.
     kms_key_name: str, optional
@@ -3794,20 +3850,17 @@ async def simple_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
+                content_type=content_type or "application/octet-stream",
+                metadata=metadatain,
+                fixed_key_metadata=fixed_key_metadata,
             )
         except RapidCacheUltraDisabledError as e:
             logger.warning("%s Retrying the write over HTTP.", e)
         else:
-            if (
-                metadatain
-                or fixed_key_metadata
-                or consistency
-                or (content_type and content_type != "application/octet-stream")
-            ):
+            if consistency:
                 logger.warning(
-                    "Zonal and RCU buckets do not support content_type, metadatain, "
-                    "fixed_key_metadata, or consistency during upload. "
-                    "These parameters will be ignored."
+                    "Zonal and RCU buckets do not support consistency during upload. "
+                    "This parameter will be ignored."
                 )
             try:
                 await writer.append(datain)

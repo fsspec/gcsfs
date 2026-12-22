@@ -544,3 +544,75 @@ def test_assemble_rows_uses_bucket_window_for_node_capacity():
         == (0, 420)
         for r in bucket_reqs
     )
+
+
+def test_main_cross_project_and_node_name_scoping(monkeypatch, tmp_path):
+    storage_projects = []
+
+    class _FakeStorageClient:
+        def __init__(self, project):
+            storage_projects.append(project)
+
+        def list_blobs(self, *args, **kwargs):
+            return iter(())
+
+    monkeypatch.setattr("google.cloud.storage.Client", _FakeStorageClient)
+
+    def _run_main(*extra_args):
+        fake_client = _FakeClient({})
+        monkeypatch.setattr(
+            "google.cloud.monitoring_v3.MetricServiceClient",
+            lambda: fake_client,
+        )
+        monitoring.main(
+            [
+                "--project",
+                "p",
+                "--metrics-project",
+                "mp",
+                "--run-id",
+                "run",
+                "--start-time",
+                "2026-01-01T00:00:00Z",
+                "--end-time",
+                "2026-01-01T01:00:00Z",
+                "--out-dir",
+                str(tmp_path),
+                "--cluster",
+                "c1",
+                "--checkpoint-bucket",
+                "ckpt",
+                *extra_args,
+            ]
+        )
+        return fake_client.requests
+
+    # Explicit node names scope k8s_node queries; pod/node use metrics_project,
+    # while buckets and storage sizes stay on --project.
+    reqs = _run_main("--namespace", "ns1", "--node-names", "n1,n2")
+    assert storage_projects == ["p"]
+    pod_reqs = [
+        r
+        for r in reqs
+        if 'resource.type = "k8s_container"' in r["filter"]
+        or 'resource.type = "k8s_pod"' in r["filter"]
+    ]
+    node_reqs = [r for r in reqs if 'resource.type = "k8s_node"' in r["filter"]]
+    bucket_reqs = [r for r in reqs if 'resource.type = "gcs_bucket"' in r["filter"]]
+    assert pod_reqs and all(
+        r["name"] == "projects/mp"
+        and 'resource.labels.cluster_name = "c1"' in r["filter"]
+        and 'resource.labels.namespace_name = "ns1"' in r["filter"]
+        for r in pod_reqs
+    )
+    assert node_reqs and all(
+        r["name"] == "projects/mp"
+        and 'resource.labels.cluster_name = "c1"' in r["filter"]
+        and 'resource.labels.node_name = one_of("n1","n2")' in r["filter"]
+        for r in node_reqs
+    )
+    assert bucket_reqs and all(r["name"] == "projects/p" for r in bucket_reqs)
+
+    # Explicit empty --node-names fails closed (skips k8s_node queries).
+    empty_reqs = _run_main("--node-names", "")
+    assert [r for r in empty_reqs if 'resource.type = "k8s_node"' in r["filter"]] == []

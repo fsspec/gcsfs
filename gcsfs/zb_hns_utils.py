@@ -3,6 +3,7 @@ import collections
 import concurrent.futures
 import contextlib
 import ctypes
+import datetime
 import functools
 import inspect
 import logging
@@ -42,6 +43,14 @@ except ValueError:
     DEFAULT_CONCURRENCY = 4
 MAX_PREFETCH_SIZE = 256 * 1024 * 1024
 logger = logging.getLogger("gcsfs")
+
+SUPPORTED_FIXED_KEY_METADATA = {
+    "content_encoding": "contentEncoding",
+    "cache_control": "cacheControl",
+    "content_disposition": "contentDisposition",
+    "content_language": "contentLanguage",
+    "custom_time": "customTime",
+}
 
 
 try:
@@ -271,6 +280,54 @@ def _normalize_kms_generation(generation):
     return gen_int
 
 
+def build_blob(
+    bucket,
+    key,
+    content_type,
+    metadata,
+    fixed_key_metadata,
+    storage_class,
+    kms_key_name,
+    generation=None,
+):
+    """Returns the ``Blob`` describing the object to create.
+
+    A value of ``None`` (or an empty ``metadata`` or ``kms_key_name``) leaves
+    its field unset. ``metadata`` keys and values are sent as strings.
+    ``fixed_key_metadata`` keys other than the ones in
+    ``SUPPORTED_FIXED_KEY_METADATA`` are ignored.
+    """
+    blob = Blob(key, Bucket(None, bucket), generation=generation)
+    if content_type is not None:
+        blob.content_type = content_type
+    if metadata:
+        blob.metadata = {
+            str(k): "" if v is None else str(v) for k, v in metadata.items()
+        }
+    if storage_class is not None:
+        blob.storage_class = storage_class
+    if kms_key_name:
+        if "/cryptoKeyVersions/" in kms_key_name:
+            raise ValueError(
+                "kms_key_name must not include /cryptoKeyVersions/: GCS encrypts "
+                "new objects with the key's primary version."
+            )
+        blob.kms_key_name = kms_key_name
+    fixed_key_metadata = fixed_key_metadata or {}
+    for name in SUPPORTED_FIXED_KEY_METADATA:
+        value = fixed_key_metadata.get(name)
+        if value is None:
+            continue
+        if name == "custom_time":
+            if isinstance(value, str):
+                value = datetime.datetime.fromisoformat(value)
+            # Blob.custom_time expects UTC.
+            if value.tzinfo is not None:
+                value = value.astimezone(datetime.timezone.utc)
+        setattr(blob, name, value)
+    return blob
+
+
 async def init_aaow(
     grpc_client,
     bucket_name,
@@ -280,6 +337,9 @@ async def init_aaow(
     if_generation_match=None,
     storage_class=None,
     kms_key_name=None,
+    content_type=None,
+    metadata=None,
+    fixed_key_metadata=None,
 ):
     """
     Creates and opens the AsyncAppendableObjectWriter.
@@ -302,6 +362,10 @@ async def init_aaow(
     ``Preconditions``). Combining ``kms_key_name`` with a positive
     ``generation`` raises ``ValueError`` because ``AppendObjectSpec`` resumes an
     existing object without reading ``Blob`` metadata.
+
+    ``content_type``, ``metadata`` and ``fixed_key_metadata`` are set on the
+    ``Blob`` of a newly created or overwritten object. Appends to an existing
+    generation ignore them with a warning.
     """
     writer_options = {}
     # Only pass flush_interval_bytes if the user explicitly provided a
@@ -333,20 +397,42 @@ async def init_aaow(
                 "release whose AsyncAppendableObjectWriter accepts Preconditions"
             )
         kwargs["preconditions"] = Preconditions(if_generation_match=if_generation_match)
-    if kms_key_name:
-        if Preconditions is None:
+    has_metadata = bool(content_type or metadata or fixed_key_metadata)
+    if has_metadata and generation not in (None, 0, "0"):
+        # AppendObjectSpec resumes the existing object and ignores the resource.
+        ignored = {
+            "content_type": content_type,
+            "metadata": metadata,
+            "fixed_key_metadata": fixed_key_metadata,
+        }
+        logger.warning(
+            "%s ignored when appending to an existing object.",
+            ", ".join(name for name, value in ignored.items() if value),
+        )
+        has_metadata = False
+    if kms_key_name or has_metadata:
+        if kms_key_name and Preconditions is None:
             raise NotImplementedError(
                 "kms_key_name on Zonal buckets requires a google-cloud-storage "
                 "release whose AsyncAppendableObjectWriter.from_blob accepts Preconditions."
             )
-        bucket = Bucket(client=None, name=bucket_name)
-        blob = Blob(name=object_name, bucket=bucket, kms_key_name=kms_key_name)
-        if storage_class is not None:
-            blob.storage_class = storage_class
+        # Released from_blob takes no generation argument and passes
+        # blob.generation to the writer, so create-only puts 0 on the Blob.
+        blob = build_blob(
+            bucket_name,
+            object_name,
+            content_type,
+            metadata,
+            fixed_key_metadata,
+            storage_class,
+            kms_key_name,
+            generation,
+        )
+        if kms_key_name:
+            kwargs["generation"] = generation
         writer = AsyncAppendableObjectWriter.from_blob(
             client=grpc_client,
             blob=blob,
-            generation=generation,
             writer_options=writer_options,
             **kwargs,
         )
@@ -910,9 +996,9 @@ class MRDPool:
         # MRD still being driven by a round-robin sharer is never closed/requeued
         # out from under it.
         self._inflight = {}
-        # Idle cached MRDs skipped by scale-up because they were opened before
-        # an append (see _is_stale). close() closes them; closing them in
-        # get_mrd() would need an await, and a cancellation there leaks them.
+        # Idle cached MRDs skipped because their persisted_size is stale (see
+        # _is_stale). close() closes them; closing them in get_mrd() would need
+        # an await, and a cancellation there leaks them.
         self._stale_mrds = []
 
     def _mark_inflight(self, mrd):
@@ -955,19 +1041,28 @@ class MRDPool:
         )
         return mrd
 
+    def _finalized_size(self):
+        """Return the integer finalized object size from ``details``, or ``None``."""
+        if not self.finalized:
+            return None
+        size = (self.details or {}).get("size")
+        return size if isinstance(size, int) else None
+
     def _is_stale(self, mrd):
-        """True if an idle cached MRD was opened before the object grew.
+        """True if an idle cached MRD has an out-of-date persisted size.
 
         Appends keep an unfinalized object's generation, and so does finalizing
         it afterwards, so the cache can hold idle MRDs under this pool's key
-        whose persisted_size is older than the one this pool was initialized
-        with.
+        whose persisted_size differs from the pool's. Reject any size mismatch
+        once finalized, or smaller sizes while unfinalized.
         """
-        return (
-            isinstance(self.persisted_size, int)
-            and isinstance(mrd.persisted_size, int)
-            and mrd.persisted_size < self.persisted_size
-        )
+        if not (
+            isinstance(self.persisted_size, int) and isinstance(mrd.persisted_size, int)
+        ):
+            return False
+        if self.finalized:
+            return mrd.persisted_size != self.persisted_size
+        return mrd.persisted_size < self.persisted_size
 
     def _take_idle_mrd(self):
         """Pops the first idle cached MRD that is not stale, or returns None.
@@ -990,11 +1085,11 @@ class MRDPool:
 
             if not self._initialized and self._active_count == 0:
                 if self.finalized:
-                    # Reuse an idle cached MRD unless it was opened before the
-                    # object reached its finalized size.
-                    size = (self.details or {}).get("size")
-                    if isinstance(size, int):
-                        self.persisted_size = size
+                    # Reuse an idle cached MRD only when its persisted_size
+                    # matches the finalized size.
+                    finalized_size = self._finalized_size()
+                    if finalized_size is not None:
+                        self.persisted_size = finalized_size
                     mrd = self._take_idle_mrd() or await self._create_mrd()
                 else:
                     # Always create a new MRD for unfinalized objects to get the up-to-date persisted_size
@@ -1014,9 +1109,10 @@ class MRDPool:
 
         If a downloader is available in the pool, it is yielded immediately. If the
         pool is empty but hasn't reached `pool_size`, a new downloader is spawned
-        on demand or fetched from the cache. Cached downloaders opened before
-        the object grew are skipped. Automatically
-        returns the downloader to the free queue upon exit.
+        on demand or fetched from the cache. Cached downloaders with a stale
+        `persisted_size` (smaller when unfinalized, or different when finalized)
+        are skipped. Automatically returns the downloader to the free queue upon
+        exit.
 
         Yields:
             AsyncMultiRangeDownloader: An active downloader ready for requests.
@@ -1127,7 +1223,9 @@ class MRDPool:
         Cleanly shut down all MRDs.
 
         Iterates through all instantiated downloaders and releases them back to
-        the cache if available, otherwise closes them.
+        the cache if available, otherwise closes them. Finalized MRDs whose
+        ``persisted_size`` disagrees with the finalized metadata size are
+        closed instead of returned to the cache.
 
         In-flight MRDs are not touched here; the last get_mrd() holder closes them on return once _closed is set.
         """
@@ -1145,7 +1243,18 @@ class MRDPool:
 
             try:
                 if self._cache is not None:
-                    await self._cache.release(self._key, free_mrds)
+                    finalized_size = self._finalized_size()
+                    if finalized_size is not None:
+                        cacheable_mrds = []
+                        for mrd in free_mrds:
+                            mrd_size = mrd.persisted_size
+                            if isinstance(mrd_size, int) and mrd_size != finalized_size:
+                                stale_mrds.append(mrd)
+                            else:
+                                cacheable_mrds.append(mrd)
+                    else:
+                        cacheable_mrds = free_mrds
+                    await self._cache.release(self._key, cacheable_mrds)
                 else:
                     await _close_mrds(free_mrds, raise_exception=True)
             finally:
@@ -1172,7 +1281,8 @@ class MRDPoolCache:
     Lifecycle:
     1. `get()` returns an `MRDPool`.
     2. When the pool is closed, it returns its MRDs to this cache via `release()`.
-    3. When a key's refcount hits zero, it becomes eligible for LRU eviction.
+    3. When a key's refcount hits zero, it is dropped if it has no idle MRDs;
+       otherwise it becomes eligible for LRU eviction.
     """
 
     def __init__(self, gcsfs, max_idle_pools: int = 16, max_queue_size: int = 8):
@@ -1213,8 +1323,10 @@ class MRDPoolCache:
 
     def _decref(self, key):
         """Release one reference on `key`. When the last reference goes,
-        mark the key evictable and run LRU eviction. Returns MRDs whose
-        keys were evicted and must be closed by the caller.
+        drop keys with empty queues immediately so an empty key never evicts a
+        healthy idle pool; otherwise mark the key evictable and run LRU
+        eviction. Returns MRDs whose keys were evicted and must be closed by
+        the caller.
         """
         refcount = self._refcounts.get(key, 0) - 1
         if refcount > 0:
@@ -1223,6 +1335,11 @@ class MRDPoolCache:
 
         self._refcounts.pop(key, None)
         if self._closed:
+            return []
+
+        if not self._mrd_queues.get(key):
+            self._mrd_queues.pop(key, None)
+            self._evictable_keys.pop(key, None)
             return []
 
         self._evictable_keys[key] = None

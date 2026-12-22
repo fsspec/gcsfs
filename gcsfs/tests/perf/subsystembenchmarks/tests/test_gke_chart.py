@@ -370,6 +370,20 @@ def test_chart_passes_parallel_upload_switch_to_pods(args, expected):
     assert _env(docs)["SSB_PARALLEL_UPLOAD"] == expected
 
 
+@needs_helm
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ((), "8"),
+        (("--set", "ingestThreads=16"), "16"),
+        (("--set", "ingestThreads="), None),
+    ],
+)
+def test_chart_caps_ingest_threads_on_pods(args, expected):
+    docs = _render_ok("ssb-it-1n-abcd", *args)
+    assert _env(docs).get("GCSFS_SUBSYSTEM_INGEST_THREADS") == expected
+
+
 def test_chart_defaults_to_upstream_gcsfs_repo():
     values = yaml.safe_load(open(os.path.join(_CHART_DIR, "values.yaml")))
     assert values["gcsfsRepo"] == "https://github.com/fsspec/gcsfs.git"

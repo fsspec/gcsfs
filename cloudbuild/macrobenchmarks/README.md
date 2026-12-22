@@ -3,20 +3,25 @@
 ## Introduction
 
 This directory contains the Cloud Build automation that runs the GCSFS
-macrobenchmark end to end: it provisions an **ephemeral** GKE cluster, runs the
-selected CPU workload as a Kubernetes JobSet, scrapes the resulting metrics from
+macrobenchmark end to end: it provisions an **ephemeral** CPU GKE cluster (or
+connects to an existing shared GKE cluster when `_CLUSTER` is set), runs the
+selected workload as a Kubernetes JobSet, scrapes the resulting metrics from
 Cloud Logging and Cloud Monitoring into a single summary CSV, uploads it to a
 results bucket, and (via a second pipeline) ingests it into BigQuery for
-historical analysis. `_WORKLOAD` selects either the existing
-`hf-datasets-pytorch-lightning` simulation or the `ray-data-ray-train-pytorch` Ray
-Data/Ray Train workload.
+historical analysis. `_WORKLOAD` selects `hf-datasets-pytorch-lightning`,
+`ray-data-ray-train-pytorch`, or `adk-agent`.
 
-The retained Cloud Build flow is CPU-default: it creates the existing CPU node
-pool and the Ray chart leaves `workload.gpu=false`. GPU provisioning is outside
-this pipeline. To run the Ray workload on GPUs, deploy its chart directly to an
-already provisioned GPU-capable node pool with `--set workload.gpu=true`; this
-does not introduce a `_USE_GPU`, `_GPU_TYPE`, or `_GPU_COUNT_PER_NODE`
-substitution.
+By default (`_CLUSTER` empty), the pipeline runs in ephemeral CPU mode: it
+creates a per-run CPU node pool and runs CPU workloads. Setting
+`_CLUSTER=<project>/<location>/<cluster>` and `_ACCELERATOR=gpu` runs
+`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch` with real GPU
+training, and setting `_ACCELERATOR=tpu` runs `ray-data-ray-train-pytorch` with
+real TorchTPU training, on an already-provisioned shared GKE cluster without
+creating or deleting any cluster, network, or subnet (see
+[Shared GPU/TPU clusters](#shared-gputpu-clusters)). Deploying the Ray chart
+directly via Helm with `--set accelerator=gpu` (or the legacy alias
+`--set workload.gpu=true`) or `--set accelerator=tpu` remains available as a
+manual alternative outside this pipeline.
 
 The workload being run -- what it simulates and what each metric means -- is
 documented separately in
@@ -36,7 +41,9 @@ There are two pipelines:
 > **A run bills real compute and storage in your own project.** With the
 > defaults it provisions **2 × `c4-standard-192`** (192 vCPU each) plus a GKE
 > control plane and a small system node pool, copies your entire dataset into a
-> fresh per-run bucket, and can run for **up to 6 hours** (the pipeline timeout).
+> fresh per-run bucket, and self-limits ephemeral CPU runs to **6 hours**
+> (within the **24-hour** Cloud Build pipeline timeout used to accommodate queue
+> wait in shared-cluster mode).
 >
 > The infrastructure is ephemeral and torn down at the end of every run (and a
 > best-effort `cleanup-leaked-resources` step reaps orphans from prior failed
@@ -73,6 +80,9 @@ Before creating the triggers, set up the following in your GCP project.
    * `roles/compute.networkAdmin` -- create the dedicated VPC and subnet.
    * `roles/storage.admin` -- create/describe/delete the run buckets and upload results.
    * `roles/logging.viewer` and `roles/monitoring.viewer` -- scrape metrics.
+   * `roles/cloudbuild.builds.viewer` (optional) -- lets
+     `cleanup-leaked-resources` see which builds are still running. Without it,
+     leaked CPU-run infra is reaped after 24 hours instead of 6.
    * `roles/iam.serviceAccountUser` on the GKE node service account -- so the
      build can attach it to the cluster.
    * `roles/bigquery.admin` (ingestion pipeline) -- create the dataset/tables and
@@ -114,16 +124,17 @@ Before creating the triggers, set up the following in your GCP project.
 | Step | What it does |
 | :--- | :----------- |
 | `init-variables` | Validates all substitutions and the operator-supplied buckets, derives the region and run identifiers. **Fails fast before anything is provisioned or billed.** |
-| `cleanup-leaked-resources` | Best-effort reap of orphaned infra from prior failed builds with the same `_INFRA_PREFIX`. |
+| `cleanup-leaked-resources` | Best-effort reap of orphaned infra from prior failed builds with the same `_INFRA_PREFIX`: resources older than 6 h whose build (the ID suffix in their name) is no longer running. In shared-cluster mode, never touches clusters, networks, or subnets; only reaps this pipeline's shared per-run buckets and labeled Helm releases older than 24 h. |
 | `create-buckets` | Creates the per-run checkpoint bucket and per-run dataset bucket (copying `_DATASET_PATH` in), and ensures the shared results bucket exists. |
-| `create-cluster` | Creates the dedicated VPC/subnet, the GKE cluster + a `_MACHINE_TYPE` node pool in `_ZONE` (with TIER_1 networking when enabled), and installs the JobSet controller. If the control plane can't be created in `_ZONE`, it retries in the region's other zones. |
+| `create-cluster` | Ephemeral mode only (skipped when `_CLUSTER` is set): creates the dedicated VPC/subnet, the GKE cluster + a `_MACHINE_TYPE` node pool in `_ZONE` (with TIER_1 networking when enabled), and installs the JobSet controller. If the control plane can't be created in `_ZONE`, it retries in the region's other zones. |
+| `check-cluster` | Shared-cluster mode only (no-op in ephemeral mode): authenticates to `_CLUSTER`, verifies the `jobsets.jobset.x-k8s.io` CRD exists, checks the JobSet, ConfigMap, Service, and Pod permissions the pipeline uses in `_NAMESPACE`, and, when it may read LocalQueues, that `_KUEUE_QUEUE` exists, and, when it may read service accounts, that a non-default `_K8S_SERVICE_ACCOUNT` exists. Runs before any bucket is created. |
 | `rcu-stage` | RCU bucket types only: stages the dataset in the state the type measures and checks its storage class (see [Rapid Cache Ultra bucket types](#rapid-cache-ultra-bucket-types)). |
-| `seed-checkpoint` | When `_SEED_CHECKPOINT=true` and no external checkpoint is given, generates a per-run checkpoint so the measured run exercises the **restore** path. |
+| `seed-checkpoint` | When `_SEED_CHECKPOINT=true` and no external checkpoint is given, generates a per-run checkpoint so the measured run exercises the **restore** path. In shared-cluster mode, runs on a CPU node pool (`_SEED_*`). |
 | `rcu-prepare-reads` | RCU bucket types only: checks the seed checkpoint's storage class, then warms the cache (warm) or replaces the objects the seed run read (cold). |
 | `run-workload` | `helm install`s the chart and polls the JobSet to completion, recording start/end timestamps for the scrape. |
 | `scrape-metrics` | Parses Cloud Logging into raw CSVs, aggregates them into one summary row (retrying for ingestion lag), and folds in system metrics. Runs on `python:3.12-slim` (the gcloud image ships no system `python3`). |
 | `upload-summary` | Uploads the summary CSV from `scrape-metrics` to the results bucket. |
-| `cleanup-helm` / `cleanup-cluster` / `delete-buckets` | Tear down the workload, cluster/network, and per-run buckets (skipped when `_SKIP_CLEANUP=true`). |
+| `cleanup-helm` / `cleanup-cluster` / `delete-buckets` | Tear down the workload, ephemeral cluster/network (`cleanup-cluster` is skipped when `_CLUSTER` is set), and per-run buckets (skipped when `_SKIP_CLEANUP=true`). |
 | `check-failure` | Fails the build if any earlier step recorded a failure (steps run with `allowFailure` so cleanup always happens). |
 
 ## Substitutions reference
@@ -133,8 +144,8 @@ Before creating the triggers, set up the following in your GCP project.
 | Substitution | Description |
 | :----------- | :---------- |
 | `_INFRA_PREFIX` | Prefix for all created resources (cluster, network, buckets, BigQuery dataset). Also selects the shared results bucket `gs://<_INFRA_PREFIX>-macrobench-results`. |
-| `_ZONE` | GCP zone for the workload node pool and zonal buckets (e.g. `us-central1-a`), and the preferred zone for the cluster's control plane (which may fall back to another zone in the region). The region is derived from it. |
-| `_GKE_SERVICE_ACCOUNT` | Email of the node service account (see prerequisites). |
+| `_ZONE` | GCP zone for the workload node pool and zonal buckets (e.g. `us-central1-a`), and the preferred zone for the ephemeral cluster's control plane (which may fall back to another zone in the region). In shared-cluster mode, set this to the accelerator nodes' zone. The region is derived from it. |
+| `_GKE_SERVICE_ACCOUNT` | Email of the node service account (see prerequisites). Required in ephemeral mode only; ignored when `_CLUSTER` is set. |
 | `_DATASET_PATH` | `gs://` directory of `*.parquet` shards (with a `text` column) to train on. Must match the run's region and bucket type. Not used by `adk-agent`. |
 | `_REQUIREMENTS` | Whitespace-separated immutable pip specs/URLs installed last. Every workload requires the gcsfs build under test; the Ray workload needs nothing else. |
 | `_HF_TOKEN` | HuggingFace token. Required only when `_MODEL_ID` is a gated HF repo (not a `gs://` path). |
@@ -143,7 +154,7 @@ Before creating the triggers, set up the following in your GCP project.
 
 | Substitution | Default | Description |
 | :----------- | :------ | :---------- |
-| `_WORKLOAD` | `hf-datasets-pytorch-lightning` | Workload directory under `gcsfs/tests/perf/macrobenchmarks/workloads/`: `hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `adk-agent`. The retained Cloud Build path is CPU-default for all of them. |
+| `_WORKLOAD` | `hf-datasets-pytorch-lightning` | Workload directory under `gcsfs/tests/perf/macrobenchmarks/workloads/`: `hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `adk-agent`. `hf-datasets-pytorch-lightning` supports ephemeral CPU and shared-cluster GPU runs (no TPU mode); `ray-data-ray-train-pytorch` supports ephemeral CPU, shared-cluster GPU, and shared-cluster TPU runs; `adk-agent` is ephemeral CPU only in this pipeline. |
 | `_BUCKET_TYPE` | `regional` | `regional`, `zonal`, `hns`, or a Rapid Cache Ultra type `{standard,hns}_rcu_{z,warm,cold}` (see below). `_DATASET_PATH` is copied into a fresh per-run bucket of this type, so its own type need not match. |
 | `_MACHINE_TYPE` | `c4-standard-192` | Node machine type for the workload pool. |
 | `_ENABLE_TIER1_NETWORKING` | `true` | Enable TIER_1 high-bandwidth egress (requires gVNIC / C-series). |
@@ -170,6 +181,21 @@ Before creating the triggers, set up the following in your GCP project.
 | `_RUN_SOURCE` | `manual` | `manual` or `scheduled`. Only `scheduled` runs upload under `branch=<branch>/` for BigQuery ingestion; manual runs upload under `manual/branch=<branch>/` so ad-hoc runs on `main` stay off the dashboard. |
 | `_RCU_WARMUP_SETTLE_SECONDS` | `""` | `*_rcu_warm` only: seconds to wait after the warm-up reads. Empty means 120 + 1.5 per GiB of the warmed objects. |
 | `_SCENARIO` | `iterative-workspace` | `adk-agent` only: `iterative-workspace`, `genmedia-pipeline` or `hitl-handoff`. Each scenario is its own `workload_name` (`adk-<scenario>`). |
+| `_ACCELERATOR` | `cpu` | Accelerator type (`cpu`, `gpu`, or `tpu`). Non-`cpu` requires `_CLUSTER`. Shared-cluster mode accepts `gpu` (`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch`) or `tpu` (`ray-data-ray-train-pytorch` only). |
+| `_CLUSTER` | `""` | Existing shared GKE cluster in `<project>/<location>/<cluster>` form. Empty runs in ephemeral CPU mode. |
+| `_NAMESPACE` | `default` | Kubernetes namespace on the shared cluster (DNS label). |
+| `_K8S_SERVICE_ACCOUNT` | `default` | Shared-cluster mode only: Kubernetes service account in `_NAMESPACE` (RFC 1123 subdomain, up to 253 characters) that the seed and measured pods run as. A dedicated service account keeps pods that do not name one from using the run's GCS identity. It does not isolate that identity from other tenants of `_NAMESPACE` (see [Prerequisites (shared-cluster mode)](#prerequisites-shared-cluster-mode)). Must be `default` in ephemeral CPU mode. |
+| `_KUEUE_QUEUE` | `""` | Kueue `LocalQueue` name for shared-cluster scheduling (empty disables Kueue). |
+| `_GPU_RDMA_CLAIM_TEMPLATE` | `""` | DRA `ResourceClaimTemplate` name for GPU RDMA NICs (empty disables DRA; must be empty when `_ACCELERATOR=tpu`). |
+| `_GPUS_PER_NODE` | `8` | Physical GPUs per node on the shared GPU pool (enforces `_RANKS_PER_NODE <= _GPUS_PER_NODE` and full-node multi-node Kueue runs). |
+| `_TPU_ACCELERATOR` | `""` | Shared-cluster TPU only: GKE TPU accelerator selector (`cloud.google.com/gke-tpu-accelerator`, must be `tpu7x`). Required when `_ACCELERATOR=tpu`; must be empty in CPU/GPU modes. |
+| `_TPU_TOPOLOGY` | `""` | Shared-cluster TPU only: 3D GKE TPU chip topology (`cloud.google.com/gke-tpu-topology`, `WxHxD` such as `2x2x2`). Required when `_ACCELERATOR=tpu` (product must equal `_NODES × _TPU_CHIPS_PER_NODE`); must be empty in CPU/GPU modes. |
+| `_TPU_PRIORITY` | `""` | Shared-cluster TPU only: optional Kueue priority class (`""`, `medium`, `low`, or `very-low`). When set, sets both `kueue.x-k8s.io/priority-class` on the JobSet and `priorityClassName` on pods; must be empty in CPU/GPU modes. |
+| `_TPU_CHIPS_PER_NODE` | `4` | Shared-cluster TPU only: TPU chips (`google.com/tpu`) requested per pod. |
+| `_SEED_MACHINE_TYPE` | `""` | Shared-cluster mode with seeding enabled: GCE instance type of the CPU node pool in `_ZONE` that runs `seed-checkpoint` (e.g. `n2d-standard-64`). |
+| `_SEED_NODES` | `""` | Shared-cluster mode with seeding enabled: node count for `seed-checkpoint`. |
+| `_SEED_RANKS_PER_NODE` | `""` | Shared-cluster mode with seeding enabled: ranks per node for `seed-checkpoint`. `_SEED_NODES × _SEED_RANKS_PER_NODE` must equal `_NODES × _RANKS_PER_NODE`. |
+| `_SEED_TOLERATIONS` | `""` | Shared-cluster mode only: optional comma-separated `key=value` taints of the seed CPU node pool (e.g. `example.com/pool=cpu-pool`). Each pair adds an `Equal` / `NoSchedule` toleration to the seed pods only (never the measured run). |
 
 ### Interaction notes
 
@@ -223,6 +249,315 @@ measured run reads:
   amplification columns of RCU rows.
 * `delete-buckets` disables the caches asynchronously, so deleting the buckets
   can fail; `cleanup-leaked-resources` deletes them in a later build.
+
+## Shared GPU/TPU clusters
+
+Setting `_CLUSTER=<project>/<location>/<cluster>` switches the run pipeline from
+ephemeral CPU mode to **shared-cluster mode**, targeting an existing GKE cluster
+(possibly in another GCP project, and optionally managed by Kueue).
+
+### What changes in shared-cluster mode
+
+* **No cluster or network lifecycle**: `create-cluster` and `cleanup-cluster`
+  are skipped, and `cleanup-leaked-resources` never touches clusters, networks,
+  or subnets.
+* **Scoped Helm releases and graceful uninstall**: the pipeline installs only
+  its own Helm releases into `_NAMESPACE` (with `HELM_DRIVER=configmap`, so no
+  Secrets access is needed), disables `workload.hostCachePath`, and labels every
+  JobSet with `gcsfs-macrobench/infra-prefix=<infra-prefix>`. In shared-cluster
+  mode, every release uninstall (`cleanup-helm`, `seed-checkpoint`,
+  `wait_for_jobset` on failure/timeout/eviction-limit, and
+  `cleanup-leaked-resources`)
+  uses `helm uninstall --cascade=foreground --wait --timeout 10m` so accelerator
+  pods terminate cleanly instead of being orphaned or force-deleted (TPU pods
+  must never be force-deleted). `cleanup-leaked-resources` only reaps this
+  pipeline's per-run shared buckets
+  (`<infra-prefix>-macrobench-shared-{checkpoint,dataset}-*`) in the build
+  project and JobSets carrying that label in `_NAMESPACE` once older than 24
+  hours.
+* **Node selection**: pods select nodes with
+  `node.kubernetes.io/instance-type=<_MACHINE_TYPE>` and
+  `topology.kubernetes.io/zone=<_ZONE>` instead of
+  `cloud.google.com/gke-nodepool`. On TPU runs, the chart also adds
+  `cloud.google.com/gke-tpu-accelerator=<_TPU_ACCELERATOR>` and
+  `cloud.google.com/gke-tpu-topology=<_TPU_TOPOLOGY>`. The pipeline also sets
+  `workload.exclusiveNode=true` so macrobenchmark pods of different runs never
+  share a node on a shared cluster; a second concurrent run's seed waits for
+  free nodes, so the seed CPU node pool must have at least `_SEED_NODES` free
+  nodes.
+* **Cross-project metric scraping**: `scrape-metrics` queries Cloud Logging
+  (scoped to the cluster name and `_NAMESPACE`) and pod/node Cloud Monitoring
+  series (pods scoped to the cluster name and `_NAMESPACE`; node capacity
+  scoped to the measured pods' node names) in the cluster's project, while
+  per-run GCS bucket metrics and sizes remain in the build project.
+
+### Substitutions for a shared-cluster GPU run
+
+In addition to the shared-cluster substitutions (`_CLUSTER`, `_ACCELERATOR=gpu`,
+`_NAMESPACE`, and optionally `_KUEUE_QUEUE` and `_GPU_RDMA_CLAIM_TEMPLATE`), set
+these existing substitutions explicitly for a GPU run:
+
+| Substitution | Requirement in shared-cluster GPU mode |
+| :----------- | :------------------------------------- |
+| `_MACHINE_TYPE` | Accelerator node instance type (e.g. `a3-ultragpu-8g`), matched via `node.kubernetes.io/instance-type`. |
+| `_RANKS_PER_NODE` | Processes/GPUs per node (e.g. `8` on `a3-ultragpu-8g`). Multi-node runs with `_KUEUE_QUEUE` set must use full nodes (at least `_GPUS_PER_NODE`, default `8`). |
+| `_GPUS_PER_NODE` | Optional (default `8`). Physical GPUs per node on the accelerator pool; set to e.g. `4` on 4-GPU node pools so multi-node `_KUEUE_QUEUE` validation matches the hardware. |
+| `_SIMULATED_STEP_COMPUTE_SECONDS` | Must be `0` (`init-variables` rejects non-zero values in shared-cluster mode). |
+| `_WORKLOAD_TIMEOUT_SECONDS` | At most `10800` (3 hours; `init-variables` rejects higher values). Also sets the pod label `declared-duration-minutes` (rounded up to whole minutes). |
+| `_ZONE` | Zone of the accelerator nodes (used for `topology.kubernetes.io/zone` and zonal bucket placement). |
+
+`_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set. `_HF_TOKEN` is
+disallowed in shared-cluster mode (`init-variables` rejects non-empty values),
+because Helm release values (stored in ConfigMaps) and JobSet pod specs are
+readable by any user with read access in `_NAMESPACE`; stage weights in GCS and
+set `_MODEL_ID=gs://...` instead.
+
+**Image and NCCL compatibility**: the workload image's `torch` must be
+compatible with the NCCL the cluster provides to GPU pods (a cluster-provided
+NCCL can take precedence over the image's); pick `_IMAGE` accordingly. A
+mismatch fails at `import torch` with an undefined NCCL symbol.
+
+### Substitutions for a shared-cluster TPU run
+
+Only `ray-data-ray-train-pytorch` supports `_ACCELERATOR=tpu`
+(`hf-datasets-pytorch-lightning` has no TPU mode). Set the shared-cluster
+substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pytorch`,
+`_NAMESPACE`, and optionally `_KUEUE_QUEUE`) together with the TPU knobs below:
+
+| Substitution | Requirement in shared-cluster TPU mode |
+| :----------- | :------------------------------------- |
+| `_WORKLOAD` | Must be `ray-data-ray-train-pytorch`. |
+| `_MACHINE_TYPE` | TPU host instance type (e.g. `tpu7x-standard-4t`), matched via `node.kubernetes.io/instance-type`. |
+| `_TPU_ACCELERATOR` | Required. GKE TPU accelerator label (`cloud.google.com/gke-tpu-accelerator`, must be `tpu7x`). |
+| `_TPU_TOPOLOGY` | Required. 3D chip topology (`cloud.google.com/gke-tpu-topology`, `WxHxD` positive integers such as `2x2x2`). Its product must equal `_NODES × _TPU_CHIPS_PER_NODE`. |
+| `_TPU_CHIPS_PER_NODE` | Positive integer (default `4`). Sets `google.com/tpu` requests/limits per pod. |
+| `_RANKS_PER_NODE` | Must equal `2 × _TPU_CHIPS_PER_NODE` (one rank per TensorCore, e.g. `8` on 4-chip hosts). |
+| `_TRAINING_STRATEGY` | Must be `fsdp_sharded`. |
+| `_TPU_PRIORITY` | Optional (`""`, `medium`, `low`, or `very-low`). When set, adds `kueue.x-k8s.io/priority-class` on the JobSet and `priorityClassName` on pods; the cluster must define a matching `PriorityClass`. |
+| `_GPU_RDMA_CLAIM_TEMPLATE` | Must be empty. |
+| `_IMAGE` | TorchTPU container image bundling `torch`, `torch-tpu`, and `libtpu` (the launcher pins those packages so `pip` does not replace them). |
+| `_SIMULATED_STEP_COMPUTE_SECONDS` | Must be `0`. |
+| `_WORKLOAD_TIMEOUT_SECONDS` | At most `10800` (3 hours). Sets the pod label `declared-duration-minutes` (rounded up to whole minutes). |
+| `_ZONE` | Zone of the TPU slice and seed CPU node pool (`topology.kubernetes.io/zone` and zonal bucket placement). |
+
+`_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set.
+
+* **Fail-fast validation (`init-variables`)**: before creating buckets or
+  touching the cluster, `init-variables` verifies `_WORKLOAD=ray-data-ray-train-pytorch`,
+  `_TPU_ACCELERATOR=tpu7x`, 3D `_TPU_TOPOLOGY` format (`WxHxD`) and
+  chip-count match (`product(_TPU_TOPOLOGY) == _NODES × _TPU_CHIPS_PER_NODE`),
+  positive `_TPU_CHIPS_PER_NODE`, `_RANKS_PER_NODE == 2 × _TPU_CHIPS_PER_NODE`,
+  `_TRAINING_STRATEGY=fsdp_sharded`, empty `_GPU_RDMA_CLAIM_TEMPLATE`,
+  `_TPU_PRIORITY` in `{"", medium, low, very-low}`, plus the standard
+  shared-cluster checks (`_BUCKET_TYPE` in `{regional, zonal, hns}`,
+  `_WORKLOAD_TIMEOUT_SECONDS <= 10800`, `_SIMULATED_STEP_COMPUTE_SECONDS == 0`,
+  and matching seed world size when seeding is enabled). In CPU and GPU modes,
+  setting `_TPU_ACCELERATOR`, `_TPU_TOPOLOGY`, or `_TPU_PRIORITY` is rejected.
+* **Cluster requirements**: the target cluster must have the JobSet CRD
+  (`jobsets.jobset.x-k8s.io`), TPU nodes matching
+  `node.kubernetes.io/instance-type`, `topology.kubernetes.io/zone`,
+  `cloud.google.com/gke-tpu-accelerator`, and `cloud.google.com/gke-tpu-topology`
+  exposing `google.com/tpu` (the chart tolerates `google.com/tpu:NoSchedule`),
+  a CPU node pool in `_ZONE` matching `_SEED_MACHINE_TYPE` when seeding is
+  enabled, and (if set) the `_KUEUE_QUEUE` `LocalQueue` and `_TPU_PRIORITY`
+  `PriorityClass`. Multi-host slices (`_NODES > 1`) are kept in one node pool:
+  with `_KUEUE_QUEUE` set, the queue's TPU `ResourceFlavor` needs a Kueue
+  `Topology` with a `cloud.google.com/gke-nodepool` level (the chart requests
+  `kueue.x-k8s.io/podset-required-topology`); without it, the chart uses
+  JobSet's `alpha.jobset.sigs.k8s.io/exclusive-topology`.
+* **20-character release name limit**: TPU JobSet release names must be at most
+  20 characters (enforced by the Ray chart). Cloud Build's `RUN_ID`
+  (`buildid-<8-char build id>`, 16 characters) and `SEED_RELEASE`
+  (`<RUN_ID>-s`, 18 characters) satisfy this automatically.
+
+Example ad-hoc `gcloud builds triggers run` invocation using the run trigger
+created in [Setting up the triggers](#setting-up-the-triggers) (replace
+placeholders with your own values; use `gcloud builds triggers run --branch=...`
+rather than `gcloud builds submit` so Cloud Build populates `BRANCH_NAME`):
+
+```bash
+gcloud builds triggers run gcsfs-macrobench-run \
+  --project=my-project \
+  --region=us-west1 \
+  --branch=main \
+  --substitutions=\
+_INFRA_PREFIX=my-prefix,\
+_CLUSTER=my-tpu-project/us-west1/my-tpu-cluster,\
+_ZONE=us-west1-a,\
+_NAMESPACE=default,\
+_KUEUE_QUEUE=my-local-queue,\
+_ACCELERATOR=tpu,\
+_WORKLOAD=ray-data-ray-train-pytorch,\
+_MACHINE_TYPE=tpu7x-standard-4t,\
+_TPU_ACCELERATOR=tpu7x,\
+_TPU_TOPOLOGY=2x2x2,\
+_TPU_CHIPS_PER_NODE=4,\
+_TPU_PRIORITY=low,\
+_NODES=2,\
+_RANKS_PER_NODE=8,\
+_TRAINING_STRATEGY=fsdp_sharded,\
+_SIMULATED_STEP_COMPUTE_SECONDS=0,\
+_WORKLOAD_TIMEOUT_SECONDS=3600,\
+_SEED_MACHINE_TYPE=c4-standard-96,\
+_SEED_NODES=4,\
+_SEED_RANKS_PER_NODE=4,\
+_IMAGE=<tpu-image>,\
+_DATASET_PATH=gs://my-dataset-bucket/parquet,\
+_MODEL_ID=gs://my-model-bucket/Llama-3.1-8B,\
+_REQUIREMENTS=https://example.invalid/gcsfs.whl#sha256=<sha256>,\
+_STEPS=20,\
+_CHECKPOINT_INTERVAL=10,\
+_RUN_SOURCE=manual
+```
+
+### Queueing, timeouts, and eviction
+
+* **Pipeline timeout**: `macrobenchmarks-cloudbuild.yaml` has a 24-hour
+  (`86400s`) timeout for all runs. Ephemeral CPU runs still aim for 6 hours:
+  CPU JobSet waits stop 5 h 30 min after `init-variables`
+  (`BUILD_DEADLINE_EPOCH`), which normally leaves enough time for scrape and
+  cleanup. The other steps are not capped, so a CPU build can run past 6 hours
+  (for example when the metrics scrape retries);
+  `cleanup-leaked-resources` therefore also keeps the resources of builds that
+  are still running.
+* **Two-phase wait**: in shared-cluster mode, a JobSet may wait in the Kueue
+  queue for many hours before admission. The run timeout
+  (`_WORKLOAD_TIMEOUT_SECONDS`) starts only after the JobSet is admitted
+  (`.spec.suspend != true`).
+* **Queue timeout and eviction**: if a JobSet is never admitted in time to
+  finish before the build deadline (leaving margin for scrape/cleanup, and for
+  the measured run when waiting on the seed), or if it fails or restarts
+  (`.status.restarts > 0`), the step fails and immediately uninstalls the Helm
+  release. If Kueue evicts an admitted JobSet (`.spec.suspend == true`), the
+  step leaves the suspended JobSet, per-run buckets, and generated seed
+  checkpoint in place and returns to the queue to wait for re-admission with a
+  fresh run timeout (still capped by the build deadline), up to 5 evictions;
+  the next eviction fails the step and uninstalls the release. The seed
+  checkpoint is reused on re-admission. After completion the step reads the
+  JobSet's pods, which belong to the final attempt only (an eviction deletes
+  the running pods): their node names become `MEASURED_NODE_NAMES` and their
+  earliest start time becomes the start of the measurement window, so the
+  metrics scrape covers only the final, completed attempt, even when an
+  eviction and re-admission fell between two 30-second polls.
+* **Job deadline**: Cloud Build skips the cleanup steps of a build that is
+  cancelled or times out, so each Job also carries `activeDeadlineSeconds` of
+  `_WORKLOAD_TIMEOUT_SECONDS` plus 10 minutes. A run that hangs after such a
+  build still stops by itself. Kubernetes restarts this clock when a
+  suspended Job resumes, so queue time and evicted attempts do not count. A
+  JobSet that is still queued when its build ends is not removed until a later
+  shared-cluster build with the same `_INFRA_PREFIX` reaps it (after 24 hours),
+  and may be admitted and run before then.
+
+### Seeding on a CPU node pool
+
+When `_SEED_CHECKPOINT=true` and `_CHECKPOINT_LOAD_PATH` is empty,
+`seed-checkpoint` runs on a CPU node pool of the shared cluster instead of
+consuming accelerator capacity, because it only needs to write a 1-step
+checkpoint that the GPU or TPU run can restore.
+
+* Set `_SEED_MACHINE_TYPE` (e.g. `n2d-standard-64`), `_SEED_NODES`, and
+  `_SEED_RANKS_PER_NODE`. The seed CPU node pool (`_SEED_MACHINE_TYPE`) must
+  have nodes in `_ZONE` (the chart keeps the `topology.kubernetes.io/zone`
+  selector). When `_KUEUE_QUEUE` is set, the backing ClusterQueue must also
+  admit CPU pods on `_SEED_MACHINE_TYPE` (for GPU-only queues, pass
+  `_CHECKPOINT_LOAD_PATH` or set `_SEED_CHECKPOINT=false`).
+* If the seed CPU node pool carries `NoSchedule` taints (for example, a
+  dedicated CPU pool), set `_SEED_TOLERATIONS` to a comma-separated list of
+  `key=value` pairs (e.g. `example.com/pool=cpu-pool`). Each pair becomes an
+  `Equal` / `NoSchedule` toleration passed via `extraTolerations` to the seed
+  pods only — it is never applied to the measured run.
+* The seed runs with the same `_IMAGE` and the same world size
+  (`_SEED_NODES × _SEED_RANKS_PER_NODE` must equal
+  `_NODES × _RANKS_PER_NODE`). For `model_parallel_*` strategies,
+  `_SEED_RANKS_PER_NODE` must also be a multiple of `_TENSOR_PARALLEL_SIZE`.
+* The pipeline passes `accelerator=cpu`, clears `gpu.rdmaClaimTemplate`, omits
+  `tpu.*` overrides (so seed pods request no GPUs or TPUs and carry no TPU node
+  selectors), and sets `workload.seedTargetAccelerator=<_ACCELERATOR>` (`gpu`
+  or `tpu`) so the launcher preserves the image's CUDA or TorchTPU `torch`
+  stack (and disables TPU backend autoload on CPU seed pods when targeting
+  `tpu`) and writes a checkpoint format the measured run can restore.
+* **Seed sizing**: the seed CPU nodes need enough ephemeral storage for the
+  workload image. With the host cache disabled in shared-cluster mode, the
+  model is staged in the pod's memory-backed `/dev/shm` (for both Lightning
+  and Ray), so count the model size in the pod's memory. Under `ddp`, each
+  rank holds the full model and optimizer state (about 48 GB for Llama 3.1
+  8B).
+* **Ray CPU seed memory sizing**: in addition to the staged model in
+  `/dev/shm` (when the host cache is off) and the per-rank model and optimizer
+  state under `ddp`, each Ray pod also holds the Ray object store
+  (`workload.rayObjectStoreMemoryBytes`, default 50 GB). Choose
+  `_SEED_RANKS_PER_NODE` (and `_SEED_NODES` to keep the world size equal) so
+  each seed pod fits in the `_SEED_MACHINE_TYPE` nodes' memory.
+
+### Prerequisites (shared-cluster mode)
+
+Grant these generic IAM roles and Kubernetes RBAC permissions in addition to the
+build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
+
+* **Cloud Build service account on the cluster's project**:
+  * `roles/container.clusterViewer` -- fetch cluster credentials.
+  * `roles/logging.viewer` and `roles/monitoring.viewer` -- scrape pod logs and
+    pod/node metrics from the cluster's project.
+* **Cloud Build service account in-cluster RBAC**:
+  * In `_NAMESPACE`: `create`, `get`, `list`, and `delete` on
+    `jobsets.jobset.x-k8s.io` and `services`; `create`, `get`, `list`,
+    `update`, and `delete` on `configmaps` (Helm stores and updates release
+    state in ConfigMaps via `HELM_DRIVER=configmap`, so no Secrets access is
+    needed); plus `get`/`list` on `pods` and `get` on `pods/log`.
+    `check-cluster` fails the build up front when one of these is missing
+    (`pods/log` is only used for diagnostics and is not checked).
+  * Optional: `get` on `localqueues.kueue.x-k8s.io`, so `check-cluster` can
+    reject a `_KUEUE_QUEUE` that does not exist instead of leaving the JobSet
+    suspended until the queue timeout.
+  * Optional: `get` on `serviceaccounts`, so `check-cluster` can reject a
+    non-default `_K8S_SERVICE_ACCOUNT` that does not exist instead of leaving
+    the JobSet without pods until the queue timeout.
+  * No cluster-scoped CRD RBAC is required (`check-cluster` verifies
+    `jobset.x-k8s.io/v1alpha2` via standard Kubernetes API discovery).
+* **Pod identity** (the `_K8S_SERVICE_ACCOUNT` Kubernetes service account in
+  `_NAMESPACE`, `default` unless set, via Workload Identity or node SA):
+  * `roles/storage.objectAdmin` on the per-run dataset and checkpoint buckets.
+    Their names change every run, so scope the grant with an IAM condition on
+    the bucket name prefix, for example
+    `resource.name.startsWith("projects/_/buckets/<_INFRA_PREFIX>-macrobench-shared-")`.
+    IAM conditions only apply to buckets with uniform bucket-level access.
+    A grant on the whole build project also works, but it reaches every
+    bucket in the project, so avoid it when other tenants share `_NAMESPACE`.
+  * Read access (`roles/storage.objectViewer`) to `_MODEL_ID` when staged in
+    GCS.
+
+  Any pod in `_NAMESPACE` that runs as `_K8S_SERVICE_ACCOUNT` gets these
+  grants. A dedicated service account only keeps pods that omit
+  `serviceAccountName` (and so run as `default`) from picking them up. Anyone
+  who can create pods or JobSets in `_NAMESPACE` can still set
+  `serviceAccountName` to it. To isolate the grants from other tenants, run in
+  a dedicated namespace or enforce an admission policy that restricts which
+  workloads may use the service account.
+
+Shared-cluster TPU runs need the same IAM roles and in-cluster RBAC as GPU
+runs (no extra Kubernetes permissions are required). When `_TPU_PRIORITY` is
+set, the cluster must also have a matching `PriorityClass`.
+
+### Summary `workload_name`
+
+* Lightning GPU runs (`_WORKLOAD=hf-datasets-pytorch-lightning`,
+  `_ACCELERATOR=gpu`) record `workload_name` as `hf-pytorch-lightning-gpu`.
+* Ray GPU runs (`_WORKLOAD=ray-data-ray-train-pytorch`, `_ACCELERATOR=gpu`)
+  record `workload_name` as `ray-data-ray-train-pytorch-gpu`.
+* Ray TPU runs (`_WORKLOAD=ray-data-ray-train-pytorch`, `_ACCELERATOR=tpu`)
+  record `workload_name` as `ray-data-ray-train-pytorch-tpu`.
+* CPU `workload_name` values are unchanged (`hf-pytorch-lightning-cpu`,
+  `ray-data-ray-train-pytorch`, `adk-<scenario>`).
+
+### Not supported in shared-cluster mode
+
+`init-variables` rejects the following in shared-cluster mode:
+
+* Rapid Cache Ultra bucket types (`*_rcu_*`) -- only `regional`, `zonal`, and
+  `hns` are supported.
+* `adk-agent`.
+* Lightning on TPU (`_WORKLOAD=hf-datasets-pytorch-lightning` with
+  `_ACCELERATOR=tpu`) -- only `ray-data-ray-train-pytorch` has a TPU mode.
 
 ## Setting up the triggers
 

@@ -2,7 +2,6 @@ import json
 import logging
 import os
 import pickle
-import textwrap
 import threading
 import warnings
 from datetime import datetime, timezone
@@ -136,16 +135,9 @@ class GoogleCredentials:
             req = Request(session)
             credentials, project = gauth.default(scopes=[self.scope], request=req)
 
-        msg = textwrap.dedent("""\
-        User-provided project '{}' does not match the google default project '{}'. Either
-
-          1. Accept the google-default project by not passing a `project` to GCSFileSystem
-          2. Configure the default project to match the user-provided project (gcloud config set project)
-          3. Use an authorization method other than 'google_default' by providing 'token=...'
-        """)
-        if self.project and self.project != project:
-            raise ValueError(msg.format(self.project, project))
-        self.project = project
+        # The default credentials are not tied to the default project, so a
+        # project given by the user takes precedence over it.
+        self.project = self.project or project
         self.credentials = credentials
 
     def _connect_cloud(self):
@@ -164,9 +156,9 @@ class GoogleCredentials:
             raise ValueError("No cached tokens")
 
         project, access = self.project, self.access
-        if (project, access) in self.tokens:
-            credentials = self.tokens[(project, access)]
-            self.credentials = credentials
+        if (project, access) not in self.tokens:
+            raise ValueError("No cached tokens for this project and access level")
+        self.credentials = self.tokens[(project, access)]
 
     def _dict_to_credentials(self, token):
         """

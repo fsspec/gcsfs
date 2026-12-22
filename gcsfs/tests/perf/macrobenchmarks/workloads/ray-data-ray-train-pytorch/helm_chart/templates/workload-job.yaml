@@ -1,15 +1,47 @@
 # yamllint disable
+{{- include "ray.validate" . -}}
 {{- $root := . -}}
+{{- $acc := include "ray.accelerator" . -}}
+{{- $useGpu := eq $acc "gpu" -}}
+{{- $useTpu := eq $acc "tpu" -}}
+{{- $useDra := and $useGpu (not (empty .Values.gpu.rdmaClaimTemplate)) -}}
+{{- $tpuPriority := and $useTpu (not (empty .Values.tpu.priority)) -}}
+{{- $jobsetLabels := deepCopy (.Values.jobsetLabels | default dict) -}}
+{{- $deadline := int (.Values.activeDeadlineSeconds | default 0) -}}
+{{- if .Values.kueueQueue -}}
+{{- $_ := set $jobsetLabels "kueue.x-k8s.io/queue-name" (toString .Values.kueueQueue) -}}
+{{- end -}}
+{{- if $tpuPriority -}}
+{{- $_ := set $jobsetLabels "kueue.x-k8s.io/priority-class" (toString .Values.tpu.priority) -}}
+{{- end -}}
+{{- $nodeSelector := deepCopy (.Values.nodeSelector | default dict) -}}
+{{- if $useTpu -}}
+{{- $_ := set $nodeSelector "cloud.google.com/gke-tpu-accelerator" (toString .Values.tpu.accelerator) -}}
+{{- $_ := set $nodeSelector "cloud.google.com/gke-tpu-topology" (toString .Values.tpu.topology) -}}
+{{- end -}}
 {{ $timestamp := now | date "2006-01-02-15-04-05" }}
 {{ $jobuuid := uuidv4 }}
 {{ $nodes := .Values.workload.nodes }}
 {{ $ranksPerNode := .Values.workload.ranksPerNode }}
+{{- /* A multi-host TPU slice is one GKE node pool; its hosts share the ICI mesh. */ -}}
+{{- $tpuSlice := and $useTpu (gt (int $nodes) 1) -}}
 
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
 metadata:
   name: "{{ .Release.Name }}"
-  namespace: "{{ .Values.namespace }}"
+  namespace: "{{ .Release.Namespace }}"
+  {{- if $jobsetLabels }}
+  labels:
+    {{- range $k, $v := $jobsetLabels }}
+    {{ $k | toString | quote }}: {{ $v | toString | quote }}
+    {{- end }}
+  {{- end }}
+  {{- if and $tpuSlice (not .Values.kueueQueue) }}
+  annotations:
+    # Without Kueue, JobSet keeps every pod of the slice in one node pool.
+    alpha.jobset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
+  {{- end }}
 spec:
   failurePolicy:
     maxRestarts: 0
@@ -22,34 +54,88 @@ spec:
         completions: {{ $nodes }}
         backoffLimit: 0
         completionMode: Indexed
+        {{- if gt $deadline 0 }}
+        activeDeadlineSeconds: {{ $deadline }}
+        {{- end }}
         ttlSecondsAfterFinished: 43200
         template:
           metadata:
             name: {{ .Release.Name }}
+            {{- $declaredDuration := $root.Values.declaredDurationMinutes | default "" | toString }}
+            {{- $exclusiveNode := $root.Values.workload.exclusiveNode }}
+            {{- if or $declaredDuration $exclusiveNode }}
+            labels:
+              {{- if $declaredDuration }}
+              declared-duration-minutes: {{ $declaredDuration | quote }}
+              {{- end }}
+              {{- if $exclusiveNode }}
+              gcsfs-macrobench/exclusive-node: "true"
+              {{- end }}
+            {{- end }}
             annotations:
               kubectl.kubernetes.io/default-container: workload
+              {{- if and $useGpu $root.Values.kueueQueue }}
+              kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname
+              {{- end }}
+              {{- if and $tpuSlice $root.Values.kueueQueue }}
+              # Kueue assigns the nodes, so it must keep the slice in one node pool.
+              kueue.x-k8s.io/podset-required-topology: cloud.google.com/gke-nodepool
+              {{- end }}
           spec:
             serviceAccountName: {{ $root.Values.serviceAccount }}
             subdomain: "{{ .Release.Name }}"
-            restartPolicy: Never
-            {{- if $root.Values.nodeSelector }}
-            nodeSelector:
-              {{- toYaml $root.Values.nodeSelector | nindent 14 }}
+            {{- if $tpuPriority }}
+            # Match the Kueue priority label; otherwise the cluster default applies.
+            priorityClassName: {{ $root.Values.tpu.priority | quote }}
             {{- end }}
-            {{- if $root.Values.workload.singlePodPerNode }}
+            {{- if $useDra }}
+            # Pod networking keeps Workload Identity. RDMA NICs come from DRA;
+            # NCCL and its gIB net plugin come from the node and image.
+            resourceClaims:
+            - name: rdma
+              resourceClaimTemplateName: {{ $root.Values.gpu.rdmaClaimTemplate | quote }}
+            {{- end }}
+            restartPolicy: Never
+            {{- if $nodeSelector }}
+            nodeSelector:
+              {{- toYaml $nodeSelector | nindent 14 }}
+            {{- end }}
+            {{- if or $root.Values.workload.singlePodPerNode $root.Values.workload.exclusiveNode }}
             affinity:
               podAntiAffinity:
                 requiredDuringSchedulingIgnoredDuringExecution:
+                {{- if $root.Values.workload.singlePodPerNode }}
                 - topologyKey: kubernetes.io/hostname
                   labelSelector:
                     matchLabels:
                       jobset.sigs.k8s.io/jobset-name: "{{ .Release.Name }}"
+                {{- end }}
+                {{- if $root.Values.workload.exclusiveNode }}
+                - topologyKey: kubernetes.io/hostname
+                  namespaceSelector: {}
+                  labelSelector:
+                    matchLabels:
+                      gcsfs-macrobench/exclusive-node: "true"
+                {{- end }}
             {{- end }}
-            {{- if $root.Values.workload.gpu }}
+            {{- $extraTolerations := $root.Values.extraTolerations | default list }}
+            {{- if or $useGpu $useTpu $extraTolerations }}
             tolerations:
-            - key: nvidia.com/gpu
-              operator: Exists
-              effect: NoSchedule
+            {{- if $useGpu }}
+            - key: "nvidia.com/gpu"
+              operator: "Exists"
+            - key: "cloud.google.com/impending-node-termination"
+              operator: "Exists"
+            - key: "components.gke.io/gke-managed-components"
+              operator: "Exists"
+            {{- else if $useTpu }}
+            - key: "google.com/tpu"
+              operator: "Exists"
+              effect: "NoSchedule"
+            {{- end }}
+            {{- if $extraTolerations }}
+            {{- toYaml $extraTolerations | nindent 12 }}
+            {{- end }}
             {{- end }}
             volumes:
             - name: workload-configuration
@@ -84,12 +170,31 @@ spec:
             - name: workload
               image: "{{ $root.Values.workload.image }}"
               imagePullPolicy: Always
-              {{- if $root.Values.workload.gpu }}
+              {{- if $useGpu }}
               resources:
+                requests:
+                  nvidia.com/gpu: {{ $ranksPerNode }}
                 limits:
                   nvidia.com/gpu: {{ $ranksPerNode }}
+                {{- if $useDra }}
+                claims:
+                - name: rdma
+                {{- end }}
+              {{- else if $useTpu }}
+              resources:
+                requests:
+                  google.com/tpu: {{ $root.Values.tpu.chipsPerNode }}
+                limits:
+                  google.com/tpu: {{ $root.Values.tpu.chipsPerNode }}
               {{- end }}
               env:
+              - name: ACCELERATOR
+                value: {{ $acc | quote }}
+              {{- $seedTarget := $root.Values.workload.seedTargetAccelerator | default "" | toString }}
+              {{- if $seedTarget }}
+              - name: SEED_TARGET_ACCELERATOR
+                value: {{ $seedTarget | quote }}
+              {{- end }}
               - name: JOB_TIMESTAMP
                 value: "{{ $timestamp }}"
               - name: JOB_UUID
@@ -107,7 +212,7 @@ spec:
               - name: RAY_PORT
                 value: "6379"
               - name: RAY_HEAD_ADDRESS
-                value: "{{ .Release.Name }}-workload-0-0.{{ .Release.Name }}.{{ $root.Values.namespace }}.svc.cluster.local:6379"
+                value: "{{ .Release.Name }}-workload-0-0.{{ .Release.Name }}.{{ .Release.Namespace }}.svc.cluster.local:6379"
               - name: RAY_OBJECT_STORE_MEMORY_BYTES
                 value: {{ $root.Values.workload.rayObjectStoreMemoryBytes | quote }}
               - name: TORCH_DISTRIBUTED_TIMEOUT_SECONDS
@@ -143,6 +248,9 @@ spec:
               {{- if $root.Values.workload.hostCachePath }}
               - name: HOST_CACHE_PATH
                 value: "/workload/cache"
+              {{- else }}
+              - name: MODEL_STAGING_ROOT
+                value: "/dev/shm"
               {{- end }}
               - name: TRAINING_STRATEGY
                 value: "{{ $root.Values.workload.trainingStrategy }}"
@@ -163,14 +271,27 @@ spec:
               - name: READ_CONCURRENCY
                 value: "{{ $root.Values.workload.readConcurrency }}"
               - name: USE_GPU
-                value: "{{ $root.Values.workload.gpu }}"
-              {{- if $root.Values.workload.gpu }}
+                value: "{{ $useGpu }}"
+              {{- if $useGpu }}
               - name: TORCH_NCCL_TRACE_BUFFER_SIZE
                 value: "2000"
               - name: TORCH_NCCL_DUMP_ON_TIMEOUT
                 value: "1"
               - name: TORCH_NCCL_DEBUG_INFO_TEMP_FILE
                 value: "/tmp/ray/flight-recorder-"
+              {{- else if $useTpu }}
+              - name: TPU_NAME
+                value: {{ .Release.Name | quote }}
+              - name: TPU_TOPOLOGY
+                value: {{ $root.Values.tpu.topology | toString | quote }}
+              - name: TPU_ACCELERATOR_TYPE
+                value: {{ printf "%s-%d" (toString $root.Values.tpu.accelerator) (mul (mul (int $nodes) (int $root.Values.tpu.chipsPerNode)) 2) | quote }}
+              - name: TPU_TOPOLOGY_HINT
+                value: {{ include "ray.tpuTopologyHint" . | quote }}
+              - name: RAY_TPU_RESOURCE_PER_CHIP
+                value: {{ div (int $ranksPerNode) (int $root.Values.tpu.chipsPerNode) | toString | quote }}
+              - name: RAY_TPU_ACCELERATOR_TYPE
+                value: {{ $root.Values.tpu.rayAcceleratorType | toString | quote }}
               {{- end }}
               - name: TOKENIZE_BATCH_SIZE
                 value: "{{ $root.Values.workload.tokenizeBatchSize }}"

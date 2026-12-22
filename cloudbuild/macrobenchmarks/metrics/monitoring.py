@@ -129,7 +129,18 @@ def reduce_points(values: list) -> tuple:
     return max(values), statistics.mean(values)
 
 
-def _build_request(project, series, target, start_epoch, end_epoch, period):
+def _build_request(
+    project,
+    series,
+    target,
+    start_epoch,
+    end_epoch,
+    period,
+    *,
+    node_names=None,
+    cluster=None,
+    namespace=None,
+):
     """Build a list_time_series request.
 
     ``target`` is the run id (pod), bucket name (bucket), or cluster name (node).
@@ -152,12 +163,19 @@ def _build_request(project, series, target, start_epoch, end_epoch, period):
             f'AND resource.type = "{series.resource_type}" '
             f'AND resource.labels.cluster_name = "{target}"'
         )
+        if node_names:
+            quoted = ",".join(f'"{n}"' for n in node_names)
+            filter_ += f" AND resource.labels.node_name = one_of({quoted})"
     else:
         filter_ = (
             f'metric.type = "{series.metric_type}" '
             f'AND resource.type = "{series.resource_type}" '
             f'AND resource.labels.pod_name = starts_with("{target}-workload-0-")'
         )
+        if cluster:
+            filter_ += f' AND resource.labels.cluster_name = "{cluster}"'
+        if namespace:
+            filter_ += f' AND resource.labels.namespace_name = "{namespace}"'
     return {
         "name": f"projects/{project}",
         "filter": filter_,
@@ -172,13 +190,30 @@ def _build_request(project, series, target, start_epoch, end_epoch, period):
     }
 
 
-def collect(client, *, project, run_id, start_epoch, end_epoch, period=60) -> list:
+def collect(
+    client,
+    *,
+    project,
+    run_id,
+    start_epoch,
+    end_epoch,
+    period=60,
+    cluster=None,
+    namespace=None,
+) -> list:
     """Collect SystemMetric rows for all per-pod SERIES; a failed series is skipped."""
     rows = []
     for series in SERIES:
         try:
             request = _build_request(
-                project, series, run_id, start_epoch, end_epoch, period
+                project,
+                series,
+                run_id,
+                start_epoch,
+                end_epoch,
+                period,
+                cluster=cluster,
+                namespace=namespace,
             )
             for ts in client.list_time_series(request):
                 pod_name = ts.resource.labels.get("pod_name", "")
@@ -232,18 +267,32 @@ def collect_bucket_totals(
 
 
 def collect_node_capacity(
-    client, *, project, cluster, start_epoch, end_epoch, period=60
+    client, *, project, cluster, start_epoch, end_epoch, period=60, node_names=None
 ) -> list:
     """Peak node allocatable CPU/memory for the cluster, one SystemMetric each.
 
     Max over the cluster's nodes, so the (larger) benchmark pool wins over
     any small system node pool.
     """
+    if node_names is not None:
+        node_names = list(node_names)
+        if not node_names:
+            print(
+                "Warning: --node-names was provided but empty; skipping node "
+                "capacity query so utilization columns stay N/A."
+            )
+            return []
     rows = []
     for series in NODE_SERIES:
         try:
             request = _build_request(
-                project, series, cluster, start_epoch, end_epoch, period
+                project,
+                series,
+                cluster,
+                start_epoch,
+                end_epoch,
+                period,
+                node_names=node_names,
             )
             peak = None
             for ts in client.list_time_series(request):
@@ -320,6 +369,9 @@ def assemble_rows(
     bucket_start_epoch=None,
     bucket_end_epoch=None,
     cluster=None,
+    metrics_project=None,
+    node_names=None,
+    namespace=None,
     period=60,
 ) -> list:
     """Pod gauges + node capacity + per-bucket totals + du sizes, as one row list."""
@@ -327,22 +379,26 @@ def assemble_rows(
         bucket_start_epoch = start_epoch
     if bucket_end_epoch is None:
         bucket_end_epoch = end_epoch
+    k8s_project = metrics_project or project
     rows = collect(
         client,
-        project=project,
+        project=k8s_project,
         run_id=run_id,
         start_epoch=start_epoch,
         end_epoch=end_epoch,
         period=period,
+        cluster=cluster,
+        namespace=namespace,
     )
     if cluster:
         rows += collect_node_capacity(
             client,
-            project=project,
+            project=k8s_project,
             cluster=cluster,
             start_epoch=bucket_start_epoch,
             end_epoch=bucket_end_epoch,
             period=period,
+            node_names=node_names,
         )
     if checkpoint_bucket:
         rows += collect_bucket_totals(
@@ -394,6 +450,19 @@ def main(argv=None) -> None:
         help="GKE cluster name; scopes node allocatable-capacity queries. "
         "Omit to skip capacity (utilization columns stay N/A).",
     )
+    parser.add_argument(
+        "--metrics-project",
+        help="GCP project for pod and node Cloud Monitoring series "
+        "(defaults to --project; bucket series and GCS sizes always use --project).",
+    )
+    parser.add_argument(
+        "--node-names",
+        help="Comma-separated GKE node names; scopes node allocatable-capacity queries.",
+    )
+    parser.add_argument(
+        "--namespace",
+        help="Kubernetes namespace; scopes pod Cloud Monitoring series.",
+    )
     parser.add_argument("--period", type=int, default=60)
     args = parser.parse_args(argv)
 
@@ -429,6 +498,11 @@ def main(argv=None) -> None:
                 artifact_workload_rows,
             )
         )
+        node_names = (
+            [n.strip() for n in args.node_names.split(",") if n.strip()]
+            if args.node_names is not None
+            else None
+        )
         rows = assemble_rows(
             client,
             storage_client,
@@ -442,6 +516,9 @@ def main(argv=None) -> None:
             bucket_start_epoch=bucket_start_epoch,
             bucket_end_epoch=bucket_end_epoch,
             cluster=args.cluster,
+            metrics_project=args.metrics_project,
+            node_names=node_names,
+            namespace=args.namespace,
             period=args.period,
         )
         raw_store.write_system_metrics(rows, args.out_dir)

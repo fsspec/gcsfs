@@ -284,15 +284,36 @@ if checkpoint_write_path:
 world_size = int(os.environ.get("WORLD_SIZE", "1"))
 local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
 num_nodes = max(1, world_size // local_world_size)
-global_batch_size = (
-    per_device_train_batch_size * gradient_accumulation_steps * world_size
-)
-logging.info("global_batch_size: %d", global_batch_size)
+
+
+def require_declared_accelerator(declared: str | None, cuda_available: bool) -> None:
+    """Fail fast when an explicit ACCELERATOR disagrees with torch.cuda.is_available()."""
+    if not declared:
+        return
+    normalized = declared.lower()
+    if normalized not in ("cpu", "gpu"):
+        raise SystemExit(
+            f"Unsupported ACCELERATOR={declared!r} (expected 'cpu' or 'gpu')."
+        )
+    if cuda_available != (normalized == "gpu"):
+        raise SystemExit(
+            f"ACCELERATOR={declared} but torch.cuda.is_available()={cuda_available}"
+        )
+
+
+def seed_compatible_state_dict(state_dict: dict, seed_target: str) -> dict:
+    """Drop CPU stand-in Linear keys when writing a seed checkpoint for another accelerator."""
+    if not seed_target:
+        return state_dict
+    return {k: v for k, v in state_dict.items() if not k.startswith("trainable.")}
+
 
 # ---- Device: real GPU training vs CPU IO simulation ------------------------
 # See module docstring. Read as a bare module-level global everywhere below,
 # same as model_id, checkpoints_to_keep, etc.
 use_gpu = torch.cuda.is_available()
+require_declared_accelerator(os.getenv("ACCELERATOR"), use_gpu)
+seed_target_accelerator = os.getenv("SEED_TARGET_ACCELERATOR", "")
 logging.info("use_gpu: %s", use_gpu)
 process_group_backend = "nccl" if use_gpu else "gloo"
 
@@ -326,6 +347,93 @@ def collate_fn(examples):
     # loss by each batch's padding ratio. The CPU sim ignores labels entirely.
     tokens["labels"][tokens["attention_mask"] == 0] = -100
     return tokens
+
+
+def dataset_shard_coords(
+    *,
+    use_gpu: bool,
+    training_strategy: str,
+    rank: int,
+    world_size: int,
+    tensor_parallel_size: int,
+    data_parallel_size: int,
+    seed_target_accelerator: str = "",
+) -> tuple[int, int]:
+    """Return ``(shard_rank, shard_world_size)`` for dataset sharding.
+
+    On GPU under ``model_parallel_*`` with ``tensor_parallel_size > 1``, every
+    rank in a tensor-parallel group holds a slice of the same model replica and
+    must consume identical batches (otherwise variable sequence lengths deadlock
+    TP collectives). Lightning's ``ModelParallelStrategy`` builds a row-major
+    ``(data_parallel, tensor_parallel)`` mesh, so TP partners share DP shard
+    ``rank // tensor_parallel_size`` out of ``data_parallel_size``.
+
+    CPU seed runs targeting GPU (``SEED_TARGET_ACCELERATOR=gpu``) use the same
+    DP coordinates so the saved ``StatefulDataLoader`` state in ``meta.pt`` has
+    the same iterable structure and per-worker shard count as the resuming GPU
+    run (avoiding ``KeyError`` / ``IndexError`` in ``_inner_load_state_dict``).
+
+    On CPU benchmark runs (``use_gpu=False`` with no GPU seed target), the
+    batch is discarded in ``training_step`` so different shards per TP partner
+    are harmless; keep per-global-rank sharding so scheduled CPU benchmarks
+    preserve their dataset read pattern and metrics series.
+    """
+    for_gpu = use_gpu or seed_target_accelerator.lower() == "gpu"
+    if (
+        for_gpu
+        and training_strategy in MODEL_PARALLEL_STRATEGIES
+        and tensor_parallel_size > 1
+    ):
+        if tensor_parallel_size * data_parallel_size != world_size:
+            raise ValueError(
+                f"TP({tensor_parallel_size}) * DP({data_parallel_size}) must equal "
+                f"world_size({world_size})"
+            )
+        return rank // tensor_parallel_size, data_parallel_size
+    return rank, world_size
+
+
+def effective_global_batch_size(
+    *,
+    per_device_batch_size: int,
+    gradient_accumulation_steps: int,
+    use_gpu: bool,
+    training_strategy: str,
+    world_size: int,
+    tensor_parallel_size: int,
+    data_parallel_size: int,
+    seed_target_accelerator: str = "",
+) -> int:
+    """Return the effective global batch size for throughput reporting.
+
+    Uses the same data-parallel replica count as ``dataset_shard_coords`` so
+    GPU ``model_parallel_*`` runs (where TP partners share identical batches)
+    scale by ``data_parallel_size`` instead of ``world_size``, matching
+    ``calculate.py`` while leaving CPU benchmark runs unchanged.
+    """
+    _, data_replicas = dataset_shard_coords(
+        use_gpu=use_gpu,
+        training_strategy=training_strategy,
+        rank=0,
+        world_size=world_size,
+        tensor_parallel_size=tensor_parallel_size,
+        data_parallel_size=data_parallel_size,
+        seed_target_accelerator=seed_target_accelerator,
+    )
+    return per_device_batch_size * gradient_accumulation_steps * data_replicas
+
+
+global_batch_size = effective_global_batch_size(
+    per_device_batch_size=per_device_train_batch_size,
+    gradient_accumulation_steps=gradient_accumulation_steps,
+    use_gpu=use_gpu,
+    training_strategy=training_strategy,
+    world_size=world_size,
+    tensor_parallel_size=tensor_parallel_size,
+    data_parallel_size=data_parallel_size,
+    seed_target_accelerator=seed_target_accelerator,
+)
+logging.info("global_batch_size: %d", global_batch_size)
 
 
 def build_train_dataset(
@@ -363,14 +471,15 @@ def build_train_dataset(
     logging.info("dataset_num_shards: %d", ds.num_shards)
     if world_size > 1:
         if ds.num_shards % world_size != 0:
-            # Not a multiple of world_size: split_dataset_by_node falls back
+            # Not a multiple of shard_count: split_dataset_by_node falls back
             # to per-sample round-robin, so every rank reads the full dataset.
             logging.warning(
-                "dataset_num_shards=%d is not a multiple of world_size=%d; "
+                "dataset_num_shards=%d is not a multiple of shard_count=%d; "
                 "every rank will read the entire dataset (%dx read "
-                "amplification). Make the dataset's Parquet file count a "
-                "multiple of world_size.",
+                "amplification per data-parallel group). Make the dataset's "
+                "Parquet file count a multiple of %d.",
                 ds.num_shards,
+                world_size,
                 world_size,
                 world_size,
             )
@@ -558,12 +667,17 @@ class LlamaLitModel(pl.LightningModule):
                         p, memory_format=torch.preserve_format
                     )
 
+    def on_save_checkpoint(self, checkpoint):
+        if "state_dict" in checkpoint:
+            checkpoint["state_dict"] = seed_compatible_state_dict(
+                checkpoint["state_dict"], seed_target_accelerator
+            )
+
     def configure_optimizers(self):
-        params = (
-            self.parameters()
-            if (self._fsdp or self._model_parallel)
-            else self.model.parameters()
-        )
+        use_all_params = (
+            self._fsdp or self._model_parallel
+        ) and not seed_target_accelerator
+        params = self.parameters() if use_all_params else self.model.parameters()
         optimizer = torch.optim.AdamW(
             params,
             lr=float(os.getenv("LEARNING_RATE", "2e-5")),
@@ -937,13 +1051,23 @@ if __name__ == "__main__":
     logging.info("[INFO] Loading %s dataset", dataset_path)
     logging.info("[INFO] Using HF dataloader")
     load_start = time.perf_counter()
+    global_rank = int(os.environ.get("RANK", "0"))
+    ds_rank, ds_world_size = dataset_shard_coords(
+        use_gpu=use_gpu,
+        training_strategy=training_strategy,
+        rank=global_rank,
+        world_size=world_size,
+        tensor_parallel_size=tensor_parallel_size,
+        data_parallel_size=data_parallel_size,
+        seed_target_accelerator=seed_target_accelerator,
+    )
     ds = build_train_dataset(
         dataset_path,
         shuffle_buffer_size=shuffle_buffer_size,
         shuffle_seed=SHUFFLE_SEED,
         max_buffer_input_shards=shuffle_max_buffer_input_shards,
-        rank=int(os.environ.get("RANK", "0")),
-        world_size=world_size,
+        rank=ds_rank,
+        world_size=ds_world_size,
     )
     logging.info(
         "Dataset Build : Rank : %s : Duration : %.6f seconds : Path: %s",
