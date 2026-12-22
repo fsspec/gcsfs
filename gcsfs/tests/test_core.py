@@ -255,30 +255,25 @@ def test_isfile_matches_info(fs_cls, objects, query, dircache, expected):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "listing_error, denied",
+    "listing_error",
     [
-        (OSError("Forbidden: listing isfile-bucket"), True),
-        (HttpError({"code": 403, "message": "listing denied"}), True),
-        (HttpError({"code": 401, "message": "no credentials"}), True),
-        (HttpError({"code": "403", "message": "string code denied"}), True),
-        (HttpError({"code": "401", "message": "string code unauthenticated"}), True),
-        (TimeoutError("listing timed out"), False),
-        (HttpError({"code": 503, "message": "listing unavailable"}), False),
-        (RuntimeError("listing failed"), False),
-        (ValueError("Bad Request: invalid listing"), False),
+        OSError("Forbidden: listing isfile-bucket"),
+        HttpError({"code": 401, "message": "no credentials"}),
+        HttpError({"code": 400, "message": "prefix too long"}),
+        ValueError("Bad Request: invalid listing"),
+        TimeoutError("listing timed out"),
+        HttpError({"code": 503, "message": "listing unavailable"}),
+        RuntimeError("listing failed"),
     ],
 )
-async def test_isfile_directory_check_after_404(listing_error, denied):
-    # A caller who may get but not list objects gets False for a missing
-    # object. info() without the private flag still raises the listing error.
+async def test_isfile_missing_object_with_failing_directory_check(listing_error):
+    # The object is missing, so whatever the directory check raises (no list
+    # permission, a prefix past the listing limits), the path isn't a file.
+    # info() is unchanged and still raises the listing error.
     fs = _isfile_fs()
     path = "isfile-bucket/missing-object"
     with mock.patch.object(fs, "_call", new=_fake_call({}, listing_error)):
-        if denied:
-            assert await fs._isfile(path) is False
-        else:
-            with pytest.raises(type(listing_error), match=str(listing_error)):
-                await fs._isfile(path)
+        assert await fs._isfile(path) is False
         with pytest.raises(type(listing_error), match=str(listing_error)):
             await fs._info(path)
 
@@ -343,6 +338,33 @@ async def test_isfile_propagates_object_get_errors(object_get_error):
             await fs._isfile(path)
         with pytest.raises(type(object_get_error)):
             fs.isfile(path)
+
+
+@pytest.mark.asyncio
+async def test_isfile_reraises_the_original_object_error():
+    fs = _isfile_fs()
+    object_errors = iter([TimeoutError("first object read"), RuntimeError("re-check")])
+
+    async def call(method, path, *args, **kwargs):
+        if path == "b/{}/o/{}":
+            raise next(object_errors)
+        return {"items": []}
+
+    with mock.patch.object(fs, "_call", new=call):
+        with pytest.raises(TimeoutError, match="first object read"):
+            await fs._isfile("isfile-bucket/object")
+
+
+class _InfoWithoutKwargs(CoreGCSFileSystem):
+    async def _info(self, path, generation=None):
+        return await super()._info(path, generation=generation)
+
+
+def test_isfile_with_info_override_without_kwargs():
+    fs = _isfile_fs(_InfoWithoutKwargs)
+    with mock.patch.object(fs, "_call", new=_fake_call({"f": b"data"})):
+        assert fs.isfile("sub-bucket/f") is True
+        assert fs.isfile("sub-bucket/missing") is False
 
 
 def test_dircache_filled(gcs):

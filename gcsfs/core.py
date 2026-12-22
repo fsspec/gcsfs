@@ -30,7 +30,6 @@ from fsspec import asyn
 from fsspec.callbacks import NoOpCallback
 from fsspec.implementations.http import get_client
 from fsspec.utils import other_paths, setup_logging, stringify_path
-from google.api_core import exceptions as api_exceptions
 
 from . import __version__ as version
 from ._dircache import DirCacheUpdater
@@ -317,15 +316,6 @@ def _coalesce_generation(*args):
 
 def _is_directory_marker(entry):
     return entry["size"] == 0 and entry["name"].endswith("/")
-
-
-def _is_permission_error(e):
-    """Whether ``e`` is a 401 or 403 from the JSON or Storage Control API."""
-    if isinstance(e, (api_exceptions.Unauthorized, api_exceptions.Forbidden)):
-        return True
-    if isinstance(e, HttpError):
-        return str(e.code) in ("401", "403")
-    return isinstance(e, OSError) and str(e).startswith("Forbidden")
 
 
 def _get_cache_type_header_value(cache_type, cache_source=None):
@@ -1335,7 +1325,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         timestamp = timestamp + "0" * (6 - len(timestamp.rsplit(".", 1)[-1]))
         return datetime.fromisoformat(timestamp + "+00:00")
 
-    async def _info(self, path, generation=None, *, _missing_dir_ok=False, **kwargs):
+    async def _info(self, path, generation=None, **kwargs):
         """File information about this path."""
         path = self._strip_protocol(path).rstrip("/")
         if "/" not in path:
@@ -1396,16 +1386,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 if not _is_directory_marker(get_object_res):
                     return get_object_res
             except FileNotFoundError:
-                if _missing_dir_ok:
-                    # For _isfile: the object is missing, so a directory check
-                    # the caller may not run (403/401) only decides between a
-                    # directory and a missing path, and neither is a file.
-                    try:
-                        return await get_directory_info_task
-                    except Exception as e:
-                        if _is_permission_error(e):
-                            raise FileNotFoundError(path) from e
-                        raise
+                pass
             return await get_directory_info_task
 
     async def _get_directory_info(self, path, bucket, key, generation):
@@ -2185,9 +2166,21 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             # object names "." and "..".
             return False
         try:
-            return (await self._info(path, _missing_dir_ok=True))["type"] == "file"
+            return (await self._info(path))["type"] == "file"
         except FileNotFoundError:
             return False
+        except Exception:
+            # After a 404 on the object, _info also checks for a directory,
+            # and that check can fail where the object read doesn't (no list
+            # permission, HNS folder limits). If the object alone is missing,
+            # the path isn't a file. Otherwise raise the original error.
+            try:
+                await self._get_object(path)
+            except FileNotFoundError:
+                return False
+            except Exception:
+                pass
+            raise
 
     async def _find(
         self,
