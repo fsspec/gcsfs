@@ -5950,6 +5950,25 @@ def test_open_object_named_with_trailing_slash(gcs, skip_if_grpc_read):
         gcs.open(path, "rb")
 
 
+@pytest.mark.skipif(
+    is_hns_bucket, reason="objects named with a trailing slash are folders on HNS"
+)
+def test_open_trailing_slash_object_next_to_same_name(gcs, skip_if_grpc_read):
+    # "d" and "d/" can both be objects on a flat bucket; each path opens its own.
+    base = f"{TEST_BUCKET}/both_{uuid.uuid4().hex}"
+    gcs.pipe(base, b"plain object")
+    gcs.pipe(base + "/", b"slash")
+    for warm in (False, True):
+        gcs.invalidate_cache()
+        if warm:
+            gcs.ls(TEST_BUCKET)
+        assert gcs.info(base + "/", refresh=True)["name"] == base + "/"
+        with gcs.open(base + "/", "rb") as f:
+            assert f.read() == b"slash"
+        with gcs.open(base, "rb") as f:
+            assert f.read() == b"plain object"
+
+
 def test_open_overwritten_while_open(gcs, skip_if_grpc_read):
     path = f"{TEST_BUCKET}/pinned_{uuid.uuid4().hex}"
     gcs.pipe(path, b"v1" * 10)

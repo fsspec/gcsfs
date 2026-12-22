@@ -1356,7 +1356,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         With ``refresh=True``, an object is looked up with objects.get rather
         than in the listings cache, which can be stale.
         """
-        path = self._strip_protocol(path).rstrip("/")
+        given_path = self._strip_protocol(path)
+        path = given_path.rstrip("/")
         if "/" not in path:
             try:
                 out = await self._call("GET", "b/{}", path, json_out=True)
@@ -1372,12 +1373,16 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
         if refresh and generation is None:
-            try:
-                out = await self._get_object(path, refresh=True)
-                if not _is_directory_marker(out):
-                    return out
-            except FileNotFoundError:
-                pass
+            # A path given with a trailing slash names that object first: on a
+            # flat bucket "d/" and "d" can both be objects.
+            names = [given_path, path] if given_path != path else [path]
+            for name in names:
+                try:
+                    out = await self._get_object(name, refresh=True)
+                    if not _is_directory_marker(out):
+                        return out
+                except FileNotFoundError:
+                    pass
             out = await self._info(path)
             if out["type"] == "file":
                 if out["name"].endswith("/"):
