@@ -1380,6 +1380,11 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 pass
             out = await self._info(path)
             if out["type"] == "file":
+                if out["name"].endswith("/"):
+                    # An object named like "d/" is not found by the
+                    # objects.get above, which looks up "d"; get it by its
+                    # own name.
+                    return await self._get_object(out["name"], refresh=True)
                 # only a stale listing still has this object
                 raise FileNotFoundError(path)
             return out

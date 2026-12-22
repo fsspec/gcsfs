@@ -43,6 +43,7 @@ from gcsfs.tests.conftest import (
     b,
     csv_files,
     files,
+    is_hns_bucket,
     requires_real_gcs,
     text_files,
 )
@@ -5039,6 +5040,39 @@ def test_gcsfile_failed_read_init_drops_non_adaptive_cache(
     if check_tmp_fds:
         assert open_tmp_fds() - fds_before == set()
     assert open_exc_info.value is not None
+    del open_exc_info
+
+    # On Zonal/RCU buckets, ExtendedGcsFileSystem._open routes reads to ZonalFile,
+    # which does not build its cache through AbstractBufferedFile.__init__.
+    if hasattr(gcs, "_sync_lookup_bucket_layout") and (
+        gcs._sync_lookup_bucket_layout(TEST_BUCKET).uses_grpc_data_path
+    ):
+        return
+
+    # A failure after AbstractBufferedFile.__init__ has built the cache releases
+    # it through gcs.open() too, also while the exception is still referenced.
+    def failing_checker(consistency):
+        raise RuntimeError("checker boom")
+
+    monkeypatch.setattr("gcsfs.core.get_consistency_checker", failing_checker)
+    existing = f"{TEST_BUCKET}/nested/file1"
+
+    refs.clear()
+    gc.collect()
+    fds_before = open_tmp_fds() if check_tmp_fds else set()
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(RuntimeError, match="checker boom") as open_exc_info:
+            gcs.open(existing, "rb", cache_type=cache_type)
+        assert len(refs) == 1
+        assert refs[0]() is None
+        if check_tmp_fds:
+            assert open_tmp_fds() - fds_before == set()
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+    assert open_exc_info.value is not None
 
 
 def test_gcsfile_failed_read_init_preserves_exception_when_cache_close_fails(
@@ -5892,6 +5926,26 @@ def test_open_ignores_stale_listing(gcs, skip_if_grpc_read):
 
     gcs.rm(path)
     gcs.dircache[parent] = stale
+    with pytest.raises(FileNotFoundError):
+        gcs.open(path, "rb")
+
+
+@pytest.mark.skipif(
+    is_hns_bucket, reason="objects named with a trailing slash are folders on HNS"
+)
+def test_open_object_named_with_trailing_slash(gcs, skip_if_grpc_read):
+    # On a flat bucket "d/" can be an ordinary object with data. The fresh
+    # objects.get for "d" misses it, so it must be looked up by its own name.
+    path = f"{TEST_BUCKET}/slash_{uuid.uuid4().hex}/"
+    gcs.pipe(path, b"data")
+    gcs.invalidate_cache()
+    assert gcs.info(path, refresh=True)["size"] == 4
+    gcs.invalidate_cache()
+    with gcs.open(path, "rb") as f:
+        assert f.read() == b"data"
+
+    gcs.rm(path)
+    gcs.invalidate_cache()
     with pytest.raises(FileNotFoundError):
         gcs.open(path, "rb")
 
