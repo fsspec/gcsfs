@@ -1663,6 +1663,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             fields="metadata",
             json=i_json,
             json_out=True,
+            generation=generation,
         )
         # Cached listings hold the object's metadata. A metadata update cannot
         # create a directory, so listings above the parent are still valid.

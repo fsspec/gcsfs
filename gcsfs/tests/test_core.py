@@ -2994,6 +2994,13 @@ def test_setxattrs_drops_cached_parent_listing():
     assert "bucket" in fs.dircache
 
 
+def test_setxattrs_generation():
+    fs = CoreGCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
+    with mock.patch.object(fs, "_call", return_value={"metadata": {}}) as call:
+        fs.setxattrs("bucket/dir/file#1234", foo="new")
+    assert call.call_args.kwargs["generation"] == "1234"
+
+
 @pytest.mark.usefixtures("gcs")
 def test_request_user_project(gcs_factory):
     gcs = gcs_factory(requester_pays=True, project=TEST_PROJECT)
