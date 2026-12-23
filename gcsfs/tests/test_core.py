@@ -175,6 +175,232 @@ def test_isfile(gcs):
             gcs.version_aware = original_version_aware
 
 
+def _isfile_fs(fs_cls=GCSFileSystem, **kwargs):
+    """A filesystem for isfile unit tests, with the HNS layout lookup stubbed."""
+    fs = fs_cls(token="anon", skip_instance_cache=True, **kwargs)
+    fs._is_bucket_hns_enabled = mock.AsyncMock(return_value=False)
+    return fs
+
+
+def _fake_call(objects, listing_error=None):
+    """Fake _call serving object GETs and listings from {key: bytes}."""
+
+    async def call(method, path, *args, json_out=False, **kwargs):
+        if path == "b/{}/o/{}":
+            _, key = args
+            if key in objects:
+                return {"name": key, "size": str(len(objects[key])), "generation": "1"}
+            raise FileNotFoundError(key)
+        if path == "b/{}/o":
+            if listing_error is not None:
+                raise listing_error
+            prefix = kwargs.get("prefix") or ""
+            names = sorted(n for n in objects if n.startswith(prefix))
+            if kwargs.get("maxResults"):
+                names = names[: int(kwargs["maxResults"])]
+            items = [{"name": n, "size": str(len(objects[n]))} for n in names]
+            return {"items": items}
+        raise AssertionError((method, path, args, kwargs))
+
+    return call
+
+
+_CACHED_A = {"name": "cb/a", "type": "file", "size": 5}
+_CACHED_A_DIR = {"name": "cb/a", "type": "directory", "size": 0}
+_CACHED_A_B = {"name": "cb/a/b", "type": "file", "size": 7}
+_FIND_CACHE = {"cb": [_CACHED_A], "cb/a": [_CACHED_A_B]}
+_LS_CACHE = {"cb": [_CACHED_A_DIR, _CACHED_A]}
+_CHILD_ONLY_CACHE = {"cb/a": [_CACHED_A_B]}
+_A_OBJECTS = {"a": b"aaaaa", "a/b": b"bbbbbbb"}
+
+
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize(
+    "objects, query, dircache, expected",
+    [
+        ({"f": b"data"}, "pb/f", {}, True),
+        ({"d/": b"hi"}, "pb/d/", {}, True),
+        ({"d/": b"hi"}, "pb/d", {}, True),
+        ({"d/": b"hi"}, "gs://pb/d/", {}, True),
+        ({"dir/": b""}, "pb/dir", {}, False),
+        ({"dir/": b""}, "pb/dir/", {}, False),
+        ({"dir/x": b"x"}, "pb/dir", {}, False),
+        ({"m/": b""}, "pb/m/#4242", {}, True),
+        (_A_OBJECTS, "cb/a", _FIND_CACHE, True),
+        (_A_OBJECTS, "cb/a/b", _FIND_CACHE, True),
+        (_A_OBJECTS, "cb/a", _LS_CACHE, False),
+        (_A_OBJECTS, "cb/a", _CHILD_ONLY_CACHE, False),
+        (_A_OBJECTS, "cb/nodir/f", {"cb": [_CACHED_A]}, False),
+    ],
+)
+def test_isfile_matches_info(fs_cls, objects, query, dircache, expected):
+    has_generation = "#" in query
+    fs = _isfile_fs(fs_cls, version_aware=has_generation)
+    fake = mock.AsyncMock(side_effect=_fake_call(objects))
+    with mock.patch.object(fs, "_call", new=fake):
+        fs.dircache.update({k: list(v) for k, v in dircache.items()})
+        try:
+            info_is_file = fs.info(query)["type"] == "file"
+        except FileNotFoundError:
+            info_is_file = False
+        fs.dircache.clear()
+        fs.dircache.update({k: list(v) for k, v in dircache.items()})
+        fake.reset_mock()
+        assert info_is_file is expected
+        assert fs.isfile(query) is expected
+    if has_generation:
+        # One GET for the "m/" object itself, at the requested generation.
+        assert fake.await_count == 1
+        assert fake.await_args.kwargs["generation"] == "4242"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listing_error",
+    [
+        OSError("Forbidden: listing isfile-bucket"),
+        HttpError({"code": 401, "message": "no credentials"}),
+        HttpError({"code": 400, "message": "prefix too long"}),
+        ValueError("Bad Request: invalid listing"),
+        TimeoutError("listing timed out"),
+        HttpError({"code": 503, "message": "listing unavailable"}),
+        RuntimeError("listing failed"),
+    ],
+)
+async def test_isfile_missing_object_with_failing_directory_check(listing_error):
+    # The object is missing, so whatever the directory check raises (no list
+    # permission, a prefix past the listing limits), the path isn't a file.
+    # info() is unchanged and still raises the listing error.
+    fs = _isfile_fs()
+    path = "isfile-bucket/missing-object"
+    with mock.patch.object(fs, "_call", new=_fake_call({}, listing_error)):
+        assert await fs._isfile(path) is False
+        with pytest.raises(type(listing_error), match=str(listing_error)):
+            await fs._info(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize(
+    # GCS forbids the object names "." and "..", which the HTTP client collapses.
+    "path",
+    ["", "/", "gs://", "b", "gs://b/", "/b", "/b/", "//b", "b/.", "b/..", "gs://b/../"],
+)
+async def test_isfile_no_request_paths(fs_cls, path):
+    fs = fs_cls(token="anon", skip_instance_cache=True)
+    mock_call = mock.AsyncMock(side_effect=OSError("Forbidden: bucket metadata"))
+    with mock.patch.object(fs, "_call", new=mock_call):
+        assert await fs._isfile(path) is False
+    mock_call.assert_not_awaited()
+
+
+def test_isfile_emulator(gcs):
+    # On HNS and zonal buckets the "d/" object sits on a folder and info()
+    # reports a directory. isfile() agrees with info() on every bucket type.
+    is_hns = (
+        hasattr(gcs, "_sync_lookup_bucket_layout")
+        and gcs._sync_lookup_bucket_layout(TEST_BUCKET).is_hierarchical
+    )
+    path = f"{TEST_BUCKET}/isfile-slash-object/"
+    gcs.pipe(path, b"slash-content")
+    try:
+        gcs.invalidate_cache()
+        assert gcs.info(path)["type"] == ("directory" if is_hns else "file")
+        assert gcs.isfile(path) is not is_hns
+        assert gcs.isfile(path.rstrip("/")) is not is_hns
+        if not is_hns:
+            assert gcs.cat(path) == b"slash-content"
+        assert gcs.isfile(f"{TEST_BUCKET}/.") is False
+        assert gcs.isfile(f"{TEST_BUCKET}/..") is False
+    finally:
+        gcs.rm(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "object_get_error",
+    [
+        OSError("Forbidden: isfile-bucket/forbidden-object"),
+        TimeoutError("isfile-bucket/slow-object timed out"),
+        RuntimeError("isfile-bucket/broken-object failed"),
+        HttpError({"code": 500, "message": "isfile-bucket/object backend error"}),
+    ],
+)
+async def test_isfile_propagates_object_get_errors(object_get_error):
+    # A 403 on the object GET makes _get_object retry with a filtered listing,
+    # which fails the same way here. PyArrow calls the sync isfile and maps
+    # False to FileNotFoundError, so these must raise there too.
+    fs = _isfile_fs()
+    path = "isfile-bucket/object"
+    with mock.patch.object(
+        fs, "_call", new=mock.AsyncMock(side_effect=object_get_error)
+    ):
+        with pytest.raises(type(object_get_error), match=str(object_get_error)):
+            await fs._isfile(path)
+        with pytest.raises(type(object_get_error)):
+            fs.isfile(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "recheck_result, expected",
+    [
+        ({"name": "object", "size": "4"}, True),
+        (FileNotFoundError("isfile-bucket/object"), False),
+        (RuntimeError("re-check failed"), RuntimeError),
+    ],
+)
+async def test_isfile_rechecks_the_object_after_an_error(recheck_result, expected):
+    # The first object read times out, and the second read decides.
+    fs = _isfile_fs()
+    object_reads = iter([TimeoutError("first object read"), recheck_result])
+
+    async def call(method, path, *args, **kwargs):
+        if path == "b/{}/o/{}":
+            result = next(object_reads)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        # A non-empty listing, so the directory check doesn't read the object.
+        return {"items": [{"name": "object/child", "size": "1"}]}
+
+    with mock.patch.object(fs, "_call", new=call):
+        if expected is RuntimeError:
+            with pytest.raises(RuntimeError, match="re-check failed") as excinfo:
+                await fs._isfile("isfile-bucket/object")
+            assert isinstance(excinfo.value.__cause__, TimeoutError)
+        else:
+            assert await fs._isfile("isfile-bucket/object") is expected
+
+
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize(
+    "path",
+    ["bad-name-bucket/" + "t" * 1025, "bad-name-bucket/a\nb", "Invalid_Bucket!/f"],
+)
+def test_isfile_bad_request_names_return_false(fs_cls, path):
+    # HNS and zonal buckets answer 400, not 404, to the object GET and the
+    # listing for names that can't exist, as GCS does for invalid buckets.
+    fs = _isfile_fs(fs_cls)
+    bad_request = mock.AsyncMock(
+        side_effect=HttpError({"code": 400, "message": "Invalid argument."})
+    )
+    with mock.patch.object(fs, "_call", new=bad_request):
+        assert fs.isfile(path) is False
+
+
+class _InfoWithoutKwargs(CoreGCSFileSystem):
+    async def _info(self, path, generation=None):
+        return await super()._info(path, generation=generation)
+
+
+def test_isfile_with_info_override_without_kwargs():
+    fs = _isfile_fs(_InfoWithoutKwargs)
+    with mock.patch.object(fs, "_call", new=_fake_call({"f": b"data"})):
+        assert fs.isfile("sub-bucket/f") is True
+        assert fs.isfile("sub-bucket/missing") is False
+
+
 def test_dircache_filled(gcs):
     assert not dict(gcs.dircache)
     gcs.ls(TEST_BUCKET)

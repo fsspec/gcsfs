@@ -2212,6 +2212,34 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         except OSError:
             return False
 
+    async def _isfile(self, path):
+        # Unlike fsspec's default, only a missing path means "not a file".
+        # Other errors (403 on the object, timeouts) propagate instead of
+        # looking like a missing file.
+        path = self._strip_protocol(path).rstrip("/")
+        _, key, _ = self.split_path(path)
+        if not key or key in (".", ".."):
+            # Root and bucket paths are never files, and GCS forbids the
+            # object names "." and "..".
+            return False
+        try:
+            return (await self._info(path))["type"] == "file"
+        except FileNotFoundError:
+            return False
+        except Exception as first_err:
+            # _info failed, possibly only in its directory check. Answer from
+            # the object alone. HNS and zonal buckets answer 400, not 404, for
+            # names that can't be objects.
+            try:
+                await self._get_object(path)
+            except FileNotFoundError:
+                return False
+            except Exception as e:
+                if isinstance(e, HttpError) and e.code == 400:
+                    return False
+                raise e from first_err
+            return True
+
     async def _find(
         self,
         path,

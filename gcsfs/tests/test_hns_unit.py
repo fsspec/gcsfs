@@ -2631,6 +2631,88 @@ class TestExtendedGcsFileSystemInternal:
             with pytest.raises(Exception, match="API Error"):
                 await fs._is_bucket_hns_enabled("error-bucket")
 
+    @staticmethod
+    def _hns_fs(get_folder_result, object_reads=None):
+        """An HNS filesystem serving only the object "d/", with get_folder mocked.
+
+        ``object_reads``, when given, lists the results of successive object
+        GETs instead.
+        """
+        fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+        fs._storage_control_client = mock.AsyncMock()
+        if isinstance(get_folder_result, Exception):
+            fs._storage_control_client.get_folder.side_effect = get_folder_result
+        else:
+            fs._storage_control_client.get_folder.return_value = get_folder_result
+        reads = iter(object_reads or [])
+
+        async def slash_object_only(method, path, bucket, key, **kwargs):
+            if object_reads is not None:
+                result = next(reads)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            if key == "d/":
+                return {"name": "d/", "size": "13"}
+            raise FileNotFoundError(f"{bucket}/{key}")
+
+        fs._call = mock.AsyncMock(side_effect=slash_object_only)
+        return fs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("query", ["hns-bucket/d/", "hns-bucket/d"])
+    async def test_isfile_slash_object_on_folder_is_not_file(self, query):
+        """On HNS buckets a "d/" object sits on a folder and info() says directory."""
+        folder = mock.Mock(create_time=None, update_time=None, metageneration="3")
+        fs = self._hns_fs(folder)
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            assert (await fs._info(query))["type"] == "directory"
+            assert await fs._isfile(query) is False
+        # The trailing "/" is stripped, so the "d/" object is never read.
+        assert [c.args[3] for c in fs._call.await_args_list] == ["d", "d"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "folder_error",
+        [
+            api_exceptions.PermissionDenied("no storage.folders.get"),
+            api_exceptions.Forbidden("forbidden folder"),
+            api_exceptions.Unauthenticated("no credentials"),
+            api_exceptions.InvalidArgument("folder path too deep"),
+            api_exceptions.DeadlineExceeded("slow"),
+        ],
+    )
+    async def test_isfile_missing_object_with_failing_get_folder(self, folder_error):
+        """A failing get_folder after a 404 means "not a file", while info() raises."""
+        fs = self._hns_fs(folder_error)
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            assert await fs._isfile("hns-bucket/missing") is False
+            with pytest.raises(type(folder_error)):
+                await fs._info("hns-bucket/missing")
+
+    @pytest.mark.asyncio
+    async def test_isfile_invalid_name_answered_with_400(self):
+        """HNS buckets answer 400, not 404, to the object GET for impossible names."""
+        bad_request = HttpError({"code": 400, "message": "Invalid argument."})
+        fs = self._hns_fs(
+            api_exceptions.InvalidArgument("name too long"),
+            object_reads=[bad_request, bad_request],
+        )
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            assert await fs._isfile("hns-bucket/" + "t" * 1025) is False
+
+    @pytest.mark.asyncio
+    async def test_isfile_recheck_error_is_chained(self):
+        unavailable = HttpError({"code": 503, "message": "backend unavailable"})
+        fs = self._hns_fs(
+            api_exceptions.InvalidArgument("folder path too deep"),
+            object_reads=[FileNotFoundError("hns-bucket/missing"), unavailable],
+        )
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            with pytest.raises(HttpError, match="backend unavailable") as excinfo:
+                await fs._isfile("hns-bucket/missing")
+        assert isinstance(excinfo.value.__cause__, api_exceptions.InvalidArgument)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "bucket_layout, expected_zonal, expected_rcu, expected_grpc, expected_hns",
