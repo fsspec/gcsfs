@@ -2632,16 +2632,26 @@ class TestExtendedGcsFileSystemInternal:
                 await fs._is_bucket_hns_enabled("error-bucket")
 
     @staticmethod
-    def _hns_fs(get_folder_result):
-        """An HNS filesystem serving only the object "d/", with get_folder mocked."""
+    def _hns_fs(get_folder_result, object_reads=None):
+        """An HNS filesystem serving only the object "d/", with get_folder mocked.
+
+        ``object_reads``, when given, lists the results of successive object
+        GETs instead.
+        """
         fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
         fs._storage_control_client = mock.AsyncMock()
         if isinstance(get_folder_result, Exception):
             fs._storage_control_client.get_folder.side_effect = get_folder_result
         else:
             fs._storage_control_client.get_folder.return_value = get_folder_result
+        reads = iter(object_reads or [])
 
         async def slash_object_only(method, path, bucket, key, **kwargs):
+            if object_reads is not None:
+                result = next(reads)
+                if isinstance(result, Exception):
+                    raise result
+                return result
             if key == "d/":
                 return {"name": "d/", "size": "13"}
             raise FileNotFoundError(f"{bucket}/{key}")
@@ -2679,6 +2689,29 @@ class TestExtendedGcsFileSystemInternal:
             assert await fs._isfile("hns-bucket/missing") is False
             with pytest.raises(type(folder_error)):
                 await fs._info("hns-bucket/missing")
+
+    @pytest.mark.asyncio
+    async def test_isfile_invalid_name_answered_with_400(self):
+        """HNS buckets answer 400, not 404, to the object GET for impossible names."""
+        bad_request = HttpError({"code": 400, "message": "Invalid argument."})
+        fs = self._hns_fs(
+            api_exceptions.InvalidArgument("name too long"),
+            object_reads=[bad_request, bad_request],
+        )
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            assert await fs._isfile("hns-bucket/" + "t" * 1025) is False
+
+    @pytest.mark.asyncio
+    async def test_isfile_recheck_error_is_chained(self):
+        unavailable = HttpError({"code": 503, "message": "backend unavailable"})
+        fs = self._hns_fs(
+            api_exceptions.InvalidArgument("folder path too deep"),
+            object_reads=[FileNotFoundError("hns-bucket/missing"), unavailable],
+        )
+        with mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True):
+            with pytest.raises(HttpError, match="backend unavailable") as excinfo:
+                await fs._isfile("hns-bucket/missing")
+        assert isinstance(excinfo.value.__cause__, api_exceptions.InvalidArgument)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

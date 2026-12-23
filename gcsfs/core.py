@@ -2169,18 +2169,19 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             return (await self._info(path))["type"] == "file"
         except FileNotFoundError:
             return False
-        except Exception:
-            # After a 404 on the object, _info also checks for a directory,
-            # and that check can fail where the object read doesn't (no list
-            # permission, HNS folder limits). If the object alone is missing,
-            # the path isn't a file. Otherwise raise the original error.
+        except Exception as first_err:
+            # _info failed, possibly only in its directory check. Answer from
+            # the object alone. HNS and zonal buckets answer 400, not 404, for
+            # names that can't be objects.
             try:
                 await self._get_object(path)
             except FileNotFoundError:
                 return False
-            except Exception:
-                pass
-            raise
+            except Exception as e:
+                if isinstance(e, HttpError) and e.code == 400:
+                    return False
+                raise e from first_err
+            return True
 
     async def _find(
         self,

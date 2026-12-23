@@ -341,18 +341,51 @@ async def test_isfile_propagates_object_get_errors(object_get_error):
 
 
 @pytest.mark.asyncio
-async def test_isfile_reraises_the_original_object_error():
+@pytest.mark.parametrize(
+    "recheck_result, expected",
+    [
+        ({"name": "object", "size": "4"}, True),
+        (FileNotFoundError("isfile-bucket/object"), False),
+        (RuntimeError("re-check failed"), RuntimeError),
+    ],
+)
+async def test_isfile_rechecks_the_object_after_an_error(recheck_result, expected):
+    # The first object read times out, and the second read decides.
     fs = _isfile_fs()
-    object_errors = iter([TimeoutError("first object read"), RuntimeError("re-check")])
+    object_reads = iter([TimeoutError("first object read"), recheck_result])
 
     async def call(method, path, *args, **kwargs):
         if path == "b/{}/o/{}":
-            raise next(object_errors)
-        return {"items": []}
+            result = next(object_reads)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        # A non-empty listing, so the directory check doesn't read the object.
+        return {"items": [{"name": "object/child", "size": "1"}]}
 
     with mock.patch.object(fs, "_call", new=call):
-        with pytest.raises(TimeoutError, match="first object read"):
-            await fs._isfile("isfile-bucket/object")
+        if expected is RuntimeError:
+            with pytest.raises(RuntimeError, match="re-check failed") as excinfo:
+                await fs._isfile("isfile-bucket/object")
+            assert isinstance(excinfo.value.__cause__, TimeoutError)
+        else:
+            assert await fs._isfile("isfile-bucket/object") is expected
+
+
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize(
+    "path",
+    ["bad-name-bucket/" + "t" * 1025, "bad-name-bucket/a\nb", "Invalid_Bucket!/f"],
+)
+def test_isfile_bad_request_names_return_false(fs_cls, path):
+    # HNS and zonal buckets answer 400, not 404, to the object GET and the
+    # listing for names that can't exist, as GCS does for invalid buckets.
+    fs = _isfile_fs(fs_cls)
+    bad_request = mock.AsyncMock(
+        side_effect=HttpError({"code": 400, "message": "Invalid argument."})
+    )
+    with mock.patch.object(fs, "_call", new=bad_request):
+        assert fs.isfile(path) is False
 
 
 class _InfoWithoutKwargs(CoreGCSFileSystem):
