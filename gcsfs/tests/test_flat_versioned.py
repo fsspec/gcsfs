@@ -111,6 +111,25 @@ def test_ls_versioned(gcs_versioned):
     ]
 
 
+@pytest.mark.parametrize("method", ["ls", "find"])
+def test_version_listings_do_not_mix_with_live_cache(gcs_versioned, method):
+    directory = posixpath.dirname(a)
+    with gcs_versioned.open(a, "wb") as archived:
+        archived.write(b"old")
+    with gcs_versioned.open(b, "wb") as live:
+        live.write(b"current")
+    gcs_versioned.rm_file(a)
+    versions = {f"{a}#{archived.generation}", f"{b}#{live.generation}"}
+
+    # Listing history must not put noncurrent generations in the live cache.
+    listing = getattr(gcs_versioned, method)
+    assert set(listing(directory, versions=True)) == versions
+    assert gcs_versioned.ls(directory) == [b]
+
+    # The cached live listing must not hide older generations either.
+    assert set(gcs_versioned.ls(directory, versions=True)) == versions
+
+
 def test_find_versioned(gcs_versioned):
     with gcs_versioned.open(a, "wb") as wo:
         wo.write(b"v1")
