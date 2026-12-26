@@ -906,9 +906,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         # NOTE: the inventory report logic is experimental.
         inventory_report_info = kwargs.get("inventory_report_info", None)
 
-        # Only attempt to list from the cache when the user does not use
-        # the inventory report service.
-        if not inventory_report_info:
+        # The directory cache holds live objects only. A version listing can
+        # include multiple generations of a name or even deleted objects.
+        if not versions and not inventory_report_info:
             try:
                 clisting = self._ls_from_cache(path)
                 hassubdirs = clisting and any(
@@ -954,7 +954,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         # Don't cache prefixed/partial listings, in addition to
         # not using the inventory report service to do listing directly.
-        if not prefix and not use_snapshot_listing and not max_results:
+        if not versions and not prefix and not use_snapshot_listing and not max_results:
             self.dircache[path] = out
         return out
 
@@ -2283,7 +2283,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             ]
 
         dirs = self._get_dirs_and_update_cache(
-            path, objects, prefix=prefix, update_cache=update_cache
+            path, objects, prefix=prefix, update_cache=update_cache and not versions
         )
 
         if withdirs:
