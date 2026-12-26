@@ -43,6 +43,7 @@ from gcsfs.tests.conftest import (
     b,
     csv_files,
     files,
+    is_hns_bucket,
     requires_real_gcs,
     text_files,
 )
@@ -5239,13 +5240,8 @@ def test_gcsfile_failed_read_init_drops_non_adaptive_cache(
     assert exc_info.value is not None
     del exc_info
 
-    # On Zonal/RCU buckets, ExtendedGcsFileSystem._open routes reads to ZonalFile,
-    # which fails at _checkout_pool before AbstractBufferedFile.__init__ builds a cache.
-    uses_grpc_read = (
-        hasattr(gcs, "_sync_lookup_bucket_layout")
-        and gcs._sync_lookup_bucket_layout(TEST_BUCKET).uses_grpc_data_path
-    )
-    expected_open_refs = 0 if uses_grpc_read else 1
+    # A missing object fails its metadata lookup (or, for ZonalFile, its pool
+    # checkout) before AbstractBufferedFile.__init__ builds a cache.
     missing = f"{TEST_BUCKET}/nonexistent"
 
     refs.clear()
@@ -5260,8 +5256,7 @@ def test_gcsfile_failed_read_init_drops_non_adaptive_cache(
             pass
         else:
             pytest.fail("Expected FileNotFoundError")
-        assert len(refs) == expected_open_refs
-        assert all(r() is None for r in refs)
+        assert refs == []
         if check_tmp_fds:
             assert open_tmp_fds() - fds_before == set()
     finally:
@@ -5274,10 +5269,42 @@ def test_gcsfile_failed_read_init_drops_non_adaptive_cache(
     with pytest.raises(FileNotFoundError) as open_exc_info:
         gcs.open(missing, "rb", size=4096, cache_type=cache_type)
     gc.collect()
-    assert len(refs) == expected_open_refs
-    assert all(r() is None for r in refs)
+    assert refs == []
     if check_tmp_fds:
         assert open_tmp_fds() - fds_before == set()
+    assert open_exc_info.value is not None
+    del open_exc_info
+
+    # On Zonal/RCU buckets, ExtendedGcsFileSystem._open routes reads to ZonalFile,
+    # which does not build its cache through AbstractBufferedFile.__init__.
+    if hasattr(gcs, "_sync_lookup_bucket_layout") and (
+        gcs._sync_lookup_bucket_layout(TEST_BUCKET).uses_grpc_data_path
+    ):
+        return
+
+    # A failure after AbstractBufferedFile.__init__ has built the cache releases
+    # it through gcs.open() too, also while the exception is still referenced.
+    def failing_checker(consistency):
+        raise RuntimeError("checker boom")
+
+    monkeypatch.setattr("gcsfs.core.get_consistency_checker", failing_checker)
+    existing = f"{TEST_BUCKET}/nested/file1"
+
+    refs.clear()
+    gc.collect()
+    fds_before = open_tmp_fds() if check_tmp_fds else set()
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(RuntimeError, match="checker boom") as open_exc_info:
+            gcs.open(existing, "rb", cache_type=cache_type)
+        assert len(refs) == 1
+        assert refs[0]() is None
+        if check_tmp_fds:
+            assert open_tmp_fds() - fds_before == set()
+    finally:
+        if was_gc_enabled:
+            gc.enable()
     assert open_exc_info.value is not None
 
 
@@ -6067,6 +6094,139 @@ def test_open_generation_forwarded():
         mock_gcs_file.assert_called_once()
         _, kwargs = mock_gcs_file.call_args
         assert kwargs.get("generation") == "123"
+
+
+def _open_with_mocked_info(fs, path):
+    details = {
+        "name": path,
+        "size": 4,
+        "type": "file",
+        "generation": "123",
+        "contentType": "application/octet-stream",
+    }
+    with mock.patch.object(fs, "info", return_value=details) as mock_info:
+        f = fs.open(path, "rb", cache_type="none")
+    return f, mock_info
+
+
+@pytest.mark.parametrize("version_aware", [False, True])
+def test_open_pins_generation(version_aware):
+    fs = gcsfs.core.GCSFileSystem(token="anon", version_aware=version_aware)
+    f, mock_info = _open_with_mocked_info(fs, "bucket/file")
+    mock_info.assert_called_once_with("bucket/file", generation=None, refresh=True)
+    assert f.generation == "123"
+    assert "generation=123" in f.url()
+
+    with mock.patch.object(fs, "cat_file", return_value=b"data") as mock_cat:
+        assert f.read() == b"data"
+    mock_cat.assert_called_once()
+    assert mock_cat.call_args.kwargs["generation"] == "123"
+
+
+def test_open_cache_all_reads_pinned_generation():
+    # cache_type="all" fetches the whole object while the file is constructed;
+    # the object is overwritten after the metadata lookup, so an unpinned fetch
+    # would return the new bytes.
+    fs = gcsfs.core.GCSFileSystem(token="anon")
+    versions = {"1": b"old", "2": b"newer"}
+
+    def cat_file(path, start=None, end=None, generation=None, **kwargs):
+        return versions[generation or "2"][start:end]
+
+    details = {"name": "bucket/file", "size": 3, "type": "file", "generation": "1"}
+    with (
+        mock.patch.object(fs, "info", return_value=details),
+        mock.patch.object(fs, "cat_file", side_effect=cat_file) as mock_cat,
+    ):
+        with fs.open("bucket/file", "rb", cache_type="all") as f:
+            assert f.read() == b"old"
+    assert [c.kwargs["generation"] for c in mock_cat.call_args_list] == ["1"]
+
+
+def test_open_ignores_stale_listing(gcs, skip_if_grpc_read):
+    parent = f"{TEST_BUCKET}/stale_{uuid.uuid4().hex}"
+    path = f"{parent}/file"
+    gcs.pipe(path, b"v1")
+    gcs.ls(parent)
+    stale = gcs.dircache[parent]
+    # another writer overwrites the object; this instance's listing is stale
+    gcs.pipe(path, b"v2, longer")
+    gcs.dircache[parent] = stale
+    with gcs.open(path, "rb") as f:
+        assert f.read() == b"v2, longer"
+    assert f.details["generation"] != stale[0]["generation"]
+    assert gcs.info(parent, refresh=True)["type"] == "directory"
+
+    gcs.rm(path)
+    gcs.dircache[parent] = stale
+    with pytest.raises(FileNotFoundError):
+        gcs.open(path, "rb")
+
+
+@pytest.mark.skipif(
+    is_hns_bucket, reason="objects named with a trailing slash are folders on HNS"
+)
+def test_open_object_named_with_trailing_slash(gcs, skip_if_grpc_read):
+    # On a flat bucket "d/" can be an ordinary object with data. The fresh
+    # objects.get for "d" misses it, so it must be looked up by its own name.
+    path = f"{TEST_BUCKET}/slash_{uuid.uuid4().hex}/"
+    gcs.pipe(path, b"data")
+    gcs.invalidate_cache()
+    assert gcs.info(path, refresh=True)["size"] == 4
+    gcs.invalidate_cache()
+    with gcs.open(path, "rb") as f:
+        assert f.read() == b"data"
+
+    gcs.rm(path)
+    gcs.invalidate_cache()
+    with pytest.raises(FileNotFoundError):
+        gcs.open(path, "rb")
+
+
+@pytest.mark.skipif(
+    is_hns_bucket, reason="objects named with a trailing slash are folders on HNS"
+)
+def test_open_trailing_slash_object_next_to_same_name(gcs, skip_if_grpc_read):
+    # "d" and "d/" can both be objects on a flat bucket; each path opens its own.
+    base = f"{TEST_BUCKET}/both_{uuid.uuid4().hex}"
+    gcs.pipe(base, b"plain object")
+    gcs.pipe(base + "/", b"slash")
+    for warm in (False, True):
+        gcs.invalidate_cache()
+        if warm:
+            gcs.ls(TEST_BUCKET)
+        assert gcs.info(base + "/", refresh=True)["name"] == base + "/"
+        with gcs.open(base + "/", "rb") as f:
+            assert f.read() == b"slash"
+        with gcs.open(base, "rb") as f:
+            assert f.read() == b"plain object"
+
+
+def test_open_overwritten_while_open(gcs, skip_if_grpc_read):
+    path = f"{TEST_BUCKET}/pinned_{uuid.uuid4().hex}"
+    gcs.pipe(path, b"v1" * 10)
+    with gcs.open(path, "rb", cache_type="none") as f:
+        assert f.read(2) == b"v1"
+        gcs.pipe(path, b"v2" * 10)
+        # the generation that was opened no longer exists on an unversioned
+        # bucket; reading must not silently switch to the new object
+        with pytest.raises(FileNotFoundError):
+            f.read()
+    assert gcs.cat(path) == b"v2" * 10
+
+
+@pytest.mark.asyncio
+async def test_async_fetch_range_passes_generation():
+    fs = gcsfs.core.GCSFileSystem(token="anon")
+    f, _ = _open_with_mocked_info(fs, "bucket/file")
+    assert f.generation == "123"
+
+    with mock.patch.object(
+        fs, "_cat_file_concurrent", new_callable=mock.AsyncMock
+    ) as mock_cat:
+        mock_cat.return_value = b"data"
+        assert await f._async_fetch_range(0, 4) == b"data"
+    assert mock_cat.call_args.kwargs["generation"] == "123"
 
 
 @pytest.mark.asyncio
