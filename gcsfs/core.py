@@ -2294,14 +2294,18 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             depth = path.rstrip("/").count("/") + maxdepth
             objects = list(filter(lambda o: o["name"].count("/") <= depth, objects))
 
+        # Directory entries (withdirs=True) have no generation to append.
+        names = [
+            (
+                f"{o['name']}#{o['generation']}"
+                if versions and "generation" in o
+                else o["name"]
+            )
+            for o in objects
+        ]
         if detail:
-            if versions:
-                return {f"{o['name']}#{o['generation']}": o for o in objects}
-            return {o["name"]: o for o in objects}
-
-        if versions:
-            return [f"{o['name']}#{o['generation']}" for o in objects]
-        return [o["name"] for o in objects]
+            return dict(zip(names, objects))
+        return names
 
     def _get_dirs_and_update_cache(self, path, objects, prefix="", update_cache=True):
         """

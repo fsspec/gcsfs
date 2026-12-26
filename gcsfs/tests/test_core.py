@@ -3880,6 +3880,36 @@ def test_transaction(gcs):
     assert gcs.cat(f"{TEST_BUCKET}/foo") == b"This is a test string"
 
 
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+def test_find_and_glob_versions_with_directories(fs_cls):
+    fs = fs_cls(token="anon", version_aware=True, skip_instance_cache=True)
+    fs._is_bucket_hns_enabled = mock.AsyncMock(return_value=False)
+    items = [
+        {"name": "d/a", "size": "1", "generation": "1"},
+        {"name": "d/a", "size": "1", "generation": "2"},
+        {"name": "d/sub/c", "size": "1", "generation": "3"},
+    ]
+
+    async def call(method, path, *args, **kwargs):
+        assert (method, path, kwargs["versions"]) == ("GET", "b/{}/o", "true")
+        prefix = kwargs.get("prefix") or ""
+        return {"items": [dict(i) for i in items if i["name"].startswith(prefix)]}
+
+    # Directories have no generation, so their names are left as they are.
+    children = ["vb/d/a#1", "vb/d/a#2", "vb/d/sub"]
+    tree = ["vb/d", *children, "vb/d/sub/c#3"]
+    with mock.patch.object(fs, "_call", new=call):
+        assert fs.find("vb/d", withdirs=True, versions=True) == tree
+        details = fs.find("vb/d", withdirs=True, versions=True, detail=True)
+        assert fs.glob("vb/d/*", versions=True) == children
+
+    assert list(details) == tree
+    assert [n for n, o in details.items() if o["type"] == "directory"] == [
+        "vb/d",
+        "vb/d/sub",
+    ]
+
+
 def test_find_maxdepth(gcs):
     assert gcs.find(f"{TEST_BUCKET}/nested", maxdepth=None) == [
         f"{TEST_BUCKET}/nested/file1",
