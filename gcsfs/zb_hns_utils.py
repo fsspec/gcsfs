@@ -530,7 +530,11 @@ def _defer_task(
     prevent asyncio garbage collection from discarding pending tasks mid-flight,
     and ensures unhandled task exceptions are retrieved and logged.
     """
-    task = loop.create_task(coro)
+    try:
+        task = loop.create_task(coro)
+    except BaseException:
+        coro.close()
+        raise
     with _deferred_close_lock:
         _deferred_close_tasks.add(task)
 
@@ -935,6 +939,8 @@ async def _close_mrds(mrds, raise_exception=False):
         *(mrd.close() for mrd in mrds), return_exceptions=True
     )
     for r in results:
+        if raise_exception and isinstance(r, asyncio.CancelledError):
+            raise r
         if isinstance(r, Exception):
             if raise_exception:
                 raise r
@@ -1302,6 +1308,16 @@ class MRDPoolCache:
         self._evictable_keys = collections.OrderedDict()
         self._closed = False
 
+    @property
+    def has_pools(self):
+        """Whether any pools remain after an explicit drain."""
+        return bool(self._mrd_queues)
+
+    @property
+    def in_use(self):
+        """Whether a pool has yet to return its downloaders."""
+        return bool(self._refcounts)
+
     def get_idle_mrd(self, key):
         """Gets an MRD from the queue for the given key."""
         if self._closed:
@@ -1449,11 +1465,15 @@ class MRDPoolCache:
         """
         if self._closed:
             return
+        self._closed = True
+        await self._drain()
+
+    async def _drain(self):
+        """Release pooled streams without making a cached filesystem unusable."""
         mrds_to_close = []
         for q in self._mrd_queues.values():
             mrds_to_close.extend(_drain_queue(q))
         self._mrd_queues.clear()
         self._refcounts.clear()
         self._evictable_keys.clear()
-        self._closed = True
         await _close_mrds(mrds_to_close, raise_exception=True)
