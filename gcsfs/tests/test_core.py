@@ -3910,6 +3910,35 @@ def test_find_and_glob_versions_with_directories(fs_cls):
     ]
 
 
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"prefix": "a"}, ["vb/d/a1", "vb/d/a2"]),
+        ({"max_results": 1}, ["vb/d/a1"]),
+    ],
+)
+def test_ls_partial_listing_after_full_listing(fs_cls, kwargs, expected):
+    fs = fs_cls(token="anon", skip_instance_cache=True)
+    fs._is_bucket_hns_enabled = mock.AsyncMock(return_value=False)
+    names = ["d/a1", "d/a2", "d/b1"]
+
+    async def call(method, path, *args, **kwargs):
+        assert (method, path) == ("GET", "b/{}/o")
+        found = [n for n in names if n.startswith(kwargs.get("prefix") or "")]
+        items = [{"name": n, "size": "1"} for n in found[: kwargs.get("maxResults")]]
+        return {"items": items}
+
+    with mock.patch.object(fs, "_call", side_effect=call) as mocked:
+        full = fs.ls("vb/d")
+        assert full == ["vb/d/a1", "vb/d/a2", "vb/d/b1"]
+        assert fs.ls("vb/d", **kwargs) == expected
+        # The full listing stays cached.
+        calls = mocked.call_count
+        assert fs.ls("vb/d") == full
+        assert mocked.call_count == calls
+
+
 def test_find_maxdepth(gcs):
     assert gcs.find(f"{TEST_BUCKET}/nested", maxdepth=None) == [
         f"{TEST_BUCKET}/nested/file1",
