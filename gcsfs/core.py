@@ -906,9 +906,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         # NOTE: the inventory report logic is experimental.
         inventory_report_info = kwargs.get("inventory_report_info", None)
 
-        # The directory cache holds live objects only. A version listing can
-        # include multiple generations of a name or even deleted objects.
-        if not versions and not inventory_report_info:
+        max_results = kwargs.get("max_results")
+
+        # The directory cache holds complete listings of live objects only. A
+        # version listing can include multiple generations of a name or even
+        # deleted objects, and prefix/max_results ask for part of a listing.
+        if (
+            not versions
+            and not inventory_report_info
+            and not prefix
+            and not max_results
+        ):
             try:
                 clisting = self._ls_from_cache(path)
                 hassubdirs = clisting and any(
@@ -949,8 +957,6 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         use_snapshot_listing = inventory_report_info and inventory_report_info.get(
             "use_snapshot_listing"
         )
-
-        max_results = kwargs.get("max_results")
 
         # Don't cache prefixed/partial listings, in addition to
         # not using the inventory report service to do listing directly.
