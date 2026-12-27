@@ -481,11 +481,68 @@ helm_uninstall_retry() {
   return 0
 }
 
+# Redact plaintext secret env values (e.g., HF_TOKEN) from `kubectl describe`
+# output, handling both CRD unstructured (`Name:` / `Value:`) and pod-style
+# (`KEY: value`) layouts without touching benign keys like `TopologyKey:`.
+_redact_kubectl_describe_secrets() {
+  awk '
+    BEGIN { redact = 0 }
+    /^[[:space:]]*Name:[[:space:]]*/ {
+      val = $0
+      sub(/^[[:space:]]*Name:[[:space:]]*/, "", val)
+      if (toupper(val) ~ /(HF_TOKEN|API_KEY|PRIVATE_KEY|SECRET_KEY|ACCESS_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/) {
+        redact = 1
+      } else {
+        redact = 0
+      }
+      print
+      next
+    }
+    redact && /^[[:space:]]*Value:[[:space:]]*/ {
+      sub(/:[[:space:]]*.*/, ": <REDACTED>")
+      redact = 0
+      print
+      next
+    }
+    {
+      if (redact && $0 !~ /^[[:space:]]*$/) {
+        redact = 0
+      }
+      if ($0 ~ /^[[:space:]]*[A-Za-z0-9_.-]*(HF_TOKEN|API_KEY|PRIVATE_KEY|SECRET_KEY|ACCESS_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Za-z0-9_.-]*:[[:space:]]+[^[:space:]]/) {
+        sub(/:[[:space:]]+.*/, ": <REDACTED>")
+      }
+      print
+    }
+  '
+}
+
+# Dump bounded, secret-safe diagnostics for a failed or timed-out JobSet
+# before Helm uninstall / cluster teardown removes its pods.
+dump_jobset_diagnostics() {
+  local jobset="$1" pod pods tail_lines="${JOBSET_DIAG_TAIL_LINES:-500}"
+  (kubectl describe jobset "$jobset" 2>&1 || true) | _redact_kubectl_describe_secrets || true
+  kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" -o wide || true
+  # Print pod/container status fields without `kubectl describe pods`, which
+  # dumps plaintext container env vars (e.g. HF_TOKEN).
+  kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" \
+    -o jsonpath='{range .items[*]}Pod: {.metadata.name} phase={.status.phase} reason={.status.reason} message={.status.message}{"\n"}{range .status.conditions[*]}  condition {.type}={.status} ({.reason}: {.message}){"\n"}{end}{range .status.initContainerStatuses[*]}  initContainer={.name} ready={.ready} restarts={.restartCount} state={.state} lastState={.lastState}{"\n"}{end}{range .status.containerStatuses[*]}  container={.name} ready={.ready} restarts={.restartCount} state={.state} lastState={.lastState}{"\n"}{end}{end}' \
+    || true
+  (kubectl get events --sort-by='.lastTimestamp' --field-selector type!=Normal 2>/dev/null || true) \
+    | grep -F -- "$jobset" | tail -n 100 || true
+  pods=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+    | LC_ALL=C sort || true)
+  while IFS= read -r pod; do
+    [ -n "$pod" ] || continue
+    echo "=== Logs for pod ${pod} (last ${tail_lines} lines) ==="
+    kubectl logs "$pod" --all-containers=true --prefix=true --tail="${tail_lines}" --timestamps=true --request-timeout=30s || true
+  done <<< "$pods"
+}
+
 _fail_wait_jobset() {
   local jobset="$1" step="$2" msg="$3" uninstall="${4:-false}"
   echo "$msg"
-  kubectl describe jobset "$jobset" || true
-  kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
+  dump_jobset_diagnostics "$jobset"
   if [[ "$uninstall" == "true" ]]; then
     uninstall_release "$jobset" || true
   fi

@@ -143,6 +143,29 @@ case "$*" in
       echo "error: set-context failed" >&2
       exit 1
     fi ;;
+  "describe jobset "*)
+    if [[ -n "${STUB_DESCRIBE_JOBSET:-}" ]]; then
+      printf '%s\n' "$STUB_DESCRIBE_JOBSET"
+    fi ;;
+  "get pods "*"containerStatuses"*)
+    if [[ -n "${STUB_POD_STATUS:-}" ]]; then
+      printf '%s\n' "$STUB_POD_STATUS"
+    fi ;;
+  "get pods "*"metadata.name"*)
+    if [[ -n "${STUB_DIAG_PODS:-}" ]]; then
+      printf '%s\n' "$STUB_DIAG_PODS"
+    fi ;;
+  "get events "*)
+    if [[ -n "${STUB_EVENTS:-}" ]]; then
+      printf '%s\n' "$STUB_EVENTS"
+    fi ;;
+  "logs "*)
+    pod="$2"
+    if [[ -n "${STUB_LOGS_FAIL_POD:-}" && "$pod" == "$STUB_LOGS_FAIL_POD" ]]; then
+      echo "Error from server (BadRequest): container is waiting to start" >&2
+      exit 1
+    fi
+    echo "log-line-from-${pod}" ;;
 esac
 exit 0
 """
@@ -2406,3 +2429,109 @@ def test_check_cluster_rejects_a_k8s_service_account_that_does_not_exist(
         == ["kubectl get serviceaccounts gcsfs-bench -o name"] * lookups
     )
     assert message in (proc.stdout + proc.stderr)
+
+
+def test_wait_for_jobset_dumps_bounded_pod_diagnostics_before_uninstall(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\nexport BUILD_DEADLINE_EPOCH=20000\n"
+    )
+    Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:\nfailed:True\n")
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        STUB_DIAG_PODS="j-workload-0-1\nj-workload-0-0",
+        STUB_POD_STATUS=(
+            "Pod: j-workload-0-1 phase=Failed container=workload "
+            "state={terminated:{exitCode:137,reason:OOMKilled}}"
+        ),
+        STUB_EVENTS=(
+            "10s Warning OOMKilling pod/j-workload-0-1 Memory cgroup out of memory\n"
+            "10s Warning BackOff pod/unrelated-tenant-pod Back-off restarting"
+        ),
+        STUB_LOGS_FAIL_POD="j-workload-0-0",
+    )
+
+    assert proc.returncode == 1
+    assert _failures(env) == ["run-workload"]
+    # Never run `kubectl describe pods`, which dumps plaintext container env vars.
+    assert not any(c.startswith("kubectl describe pods") for c in calls)
+    assert "kubectl describe jobset j" in calls
+    assert any("containerStatuses" in c for c in calls)
+    assert any(c.startswith("kubectl get events ") for c in calls)
+
+    # Sorted pod order; failing logs on pod 0 must not prevent dumping pod 1.
+    log_calls = [c for c in calls if c.startswith("kubectl logs ")]
+    expected_flags = (
+        "--all-containers=true --prefix=true --tail=500 "
+        "--timestamps=true --request-timeout=30s"
+    )
+    assert log_calls == [
+        f"kubectl logs j-workload-0-0 {expected_flags}",
+        f"kubectl logs j-workload-0-1 {expected_flags}",
+    ]
+    assert "log-line-from-j-workload-0-1" in proc.stdout
+    assert "OOMKilled" in proc.stdout
+    assert "pod/j-workload-0-1 Memory cgroup out of memory" in proc.stdout
+    assert "unrelated-tenant-pod" not in proc.stdout
+
+    # All diagnostics must complete before Helm deletes the pods.
+    uninstall_idx = next(
+        i for i, c in enumerate(calls) if c.startswith("helm uninstall j")
+    )
+    last_log_idx = max(
+        i for i, c in enumerate(calls) if c.startswith("kubectl logs ")
+    )
+    assert last_log_idx < uninstall_idx
+
+
+def test_wait_for_jobset_redacts_secrets_from_describe_jobset(env):
+    Path(env["BUILD_VARS_FILE"]).write_text("export BUILD_DEADLINE_EPOCH=20000\n")
+    Path(env["STUB_SEQ"]).write_text("completed:\nfailed:True\n")
+    describe_output = "\n".join(
+        [
+            "Name:         j",
+            "  Topology Key: kubernetes.io/hostname",
+            "  Env:",
+            "    Name:   HF_TOKEN",
+            "    Value:  dummy-hf-token-value",
+            "    Name:   MASTER_ADDR",
+            "    Value:  j-workload-0-0",
+            "    Name:   MY_SECRET_KEY",
+            "    Value From:",
+            "      Secret Key Ref: my-k8s-secret",
+            "    API_KEY: top_secret_456",
+        ]
+    )
+    proc, _ = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        STUB_DESCRIBE_JOBSET=describe_output,
+    )
+
+    assert proc.returncode == 1
+    combined = proc.stdout + proc.stderr
+    assert "dummy-hf-token-value" not in combined
+    assert "top_secret_456" not in combined
+    assert "<REDACTED>" in combined
+    assert "Value:  j-workload-0-0" in combined
+    assert "Topology Key: kubernetes.io/hostname" in combined
+    assert "Secret Key Ref: my-k8s-secret" in combined
+
+
+def test_wait_for_jobset_timeout_dumps_pod_diagnostics(env):
+    Path(env["BUILD_VARS_FILE"]).write_text("export BUILD_DEADLINE_EPOCH=10030\n")
+    proc, calls = _run_lib(
+        "wait_for_jobset j run-workload",
+        env,
+        WORKLOAD_TIMEOUT_SECONDS="30",
+        JOBSET_DIAG_TAIL_LINES="200",
+        STUB_DIAG_PODS="j-workload-0-0",
+    )
+
+    assert proc.returncode == 1
+    assert _failures(env) == ["run-workload"]
+    expected_cmd = (
+        "kubectl logs j-workload-0-0 --all-containers=true --prefix=true "
+        "--tail=200 --timestamps=true --request-timeout=30s"
+    )
+    assert expected_cmd in calls
