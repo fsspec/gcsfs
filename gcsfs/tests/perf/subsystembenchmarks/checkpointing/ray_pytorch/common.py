@@ -24,7 +24,10 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     child_env,
     launcher,
 )
-from gcsfs.tests.perf.subsystembenchmarks._common.ports import find_free_port
+from gcsfs.tests.perf.subsystembenchmarks._common.ports import (
+    find_free_port,
+    tpu_single_host_slicebuilder_addresses,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import cpu_main_path
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._llama_tp import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
@@ -63,6 +66,10 @@ def _configure_post_ray_tpu_env(world_size: int, master_port: int) -> None:
     )
     _apply_env(child_env.child_env(spec))
     os.environ[_RAY_NOSET_TPU_ENV] = "1"
+    os.environ.setdefault(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        tpu_single_host_slicebuilder_addresses(world_size, exclude=(master_port,)),
+    )
 
     from torch.tpu import distributed as tpu_distributed
 

@@ -11,11 +11,14 @@ suffix is the cache state reads start from:
 """
 
 import concurrent.futures
+import contextlib
 import logging
 import os
 import time
+import uuid
 
 import fsspec
+from google.api_core.exceptions import MethodNotImplemented
 
 from gcsfs.retry import HttpError
 
@@ -85,6 +88,17 @@ def _close(fs):
         logging.warning("could not close the gcsfs HTTP session: %s", exc)
 
 
+def _probe_rapid_write(fs, bucket):
+    """Verify RAPID appendable writes work on ``bucket`` without HTTP fallback."""
+    probe_path = f"{bucket}/.rcu-ready-probe-{uuid.uuid4().hex}"
+    try:
+        with fs.open(probe_path, "wb", finalize_on_close=True) as f:
+            f.write(b"x")
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            fs.rm(probe_path)
+
+
 def wait_for_rcu_layout(
     bucket, bucket_type, project, *, sleep=time.sleep, clock=time.monotonic
 ):
@@ -93,11 +107,19 @@ def wait_for_rcu_layout(
     gcsfs caches a bucket's layout per instance and detects RCU only while the cache
     is RUNNING, so a writer that looked the layout up too early would stage STANDARD
     objects for ``*_rcu_z``. Polls GetStorageLayout every 10 s on a fresh instance,
-    then checks the bucket's namespace matches the type (HNS for ``hns_rcu_*``).
+    checks the bucket's namespace matches the type (HNS for ``hns_rcu_*``), and for
+    ``*_rcu_z`` probes a small RAPID write to absorb control-to-data-plane 501
+    propagation lag.
     """
-    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+    from gcsfs.extended_gcsfs import (
+        ExtendedGcsFileSystem,
+        RapidCacheUltraDisabledError,
+    )
 
-    fs = ExtendedGcsFileSystem(project=project, skip_instance_cache=True)
+    is_rcu_z = rcu_state(bucket_type) == "z"
+    fs = ExtendedGcsFileSystem(
+        project=project, skip_instance_cache=True, rcu_rapid_write=is_rcu_z
+    )
     try:
         deadline = clock() + 600
         while True:
@@ -111,14 +133,28 @@ def wait_for_rcu_layout(
                     f"after 600 s (last layout: {layout})"
                 )
             sleep(10)
+        want_hns = bucket_type.startswith("hns_")
+        if layout.is_hierarchical != want_hns:
+            raise ValueError(
+                f"{bucket_type} needs an {'HNS' if want_hns else 'flat'} RCU bucket, "
+                f"but {bucket!r} is {'HNS' if layout.is_hierarchical else 'flat'}"
+            )
+        if is_rcu_z:
+            while True:
+                try:
+                    _probe_rapid_write(fs, bucket)
+                    break
+                except (MethodNotImplemented, RapidCacheUltraDisabledError) as exc:
+                    if isinstance(exc, RapidCacheUltraDisabledError):
+                        fs.invalidate_storage_layout_cache(bucket)
+                    if clock() >= deadline:
+                        raise TimeoutError(
+                            f"bucket {bucket!r} RAPID writes not ready after 600 s "
+                            f"(last error: {exc})"
+                        ) from exc
+                    sleep(10)
     finally:
         _close(fs)
-    want_hns = bucket_type.startswith("hns_")
-    if layout.is_hierarchical != want_hns:
-        raise ValueError(
-            f"{bucket_type} needs an {'HNS' if want_hns else 'flat'} RCU bucket, "
-            f"but {bucket!r} is {'HNS' if layout.is_hierarchical else 'flat'}"
-        )
 
 
 def assert_storage_class(prefix, bucket_type):

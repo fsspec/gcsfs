@@ -79,3 +79,78 @@ def test_dist_reexports_port_helpers():
     assert _dist.find_free_port is ports.find_free_port
     assert _dist._port_is_free is ports._port_is_free
     assert _dist.PORT_BLOCK_SIZE == ports.PORT_BLOCK_SIZE
+
+
+def test_read_ephemeral_port_range_parses_proc_and_falls_back(tmp_path, monkeypatch):
+    proc_file = tmp_path / "ip_local_port_range"
+    proc_file.write_text("32768\t60999\n")
+    monkeypatch.setattr(ports, "_EPHEMERAL_RANGE_PATH", str(proc_file))
+    assert ports._read_ephemeral_port_range() == (32768, 60999)
+
+    proc_file.write_text("invalid")
+    assert ports._read_ephemeral_port_range() == (32768, 60999)
+
+    monkeypatch.setattr(ports, "_EPHEMERAL_RANGE_PATH", str(tmp_path / "missing"))
+    assert ports._read_ephemeral_port_range() == (32768, 60999)
+
+
+def test_pick_non_ephemeral_ports_avoids_ephemeral_excluded_and_busy(monkeypatch):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_PORT_BASE", "22000")
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (32768, 60999))
+    busy = {22016, 22017}
+    monkeypatch.setattr(
+        ports, "_port_is_free_all_stacks", lambda p: p not in busy
+    )
+
+    picked = ports.pick_non_ephemeral_ports(8, exclude=(22018, 22019))
+
+    assert len(picked) == 8
+    assert len(set(picked)) == 8
+    assert all(not (32768 <= p <= 60999) for p in picked)
+    assert all(p not in busy for p in picked)
+    assert all(p not in {22018, 22019} for p in picked)
+    assert all(p not in range(22000, 22000 + PORT_BLOCK_SIZE) for p in picked)
+
+
+def test_pick_non_ephemeral_ports_falls_back_above_ephemeral_range(monkeypatch):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (20000, 65500))
+    monkeypatch.setattr(ports, "_port_is_free_all_stacks", lambda _p: True)
+
+    picked = ports.pick_non_ephemeral_ports(4)
+
+    assert len(picked) == 4
+    assert len(set(picked)) == 4
+    assert all(65501 <= p <= 65535 for p in picked)
+
+
+def test_pick_non_ephemeral_ports_raises_when_exhausted(monkeypatch):
+    monkeypatch.setattr(ports, "_port_is_free_all_stacks", lambda _p: False)
+    with pytest.raises(RuntimeError, match="non-ephemeral ports"):
+        ports.pick_non_ephemeral_ports(2)
+
+
+def test_port_is_free_all_stacks_tolerates_ipv4_only_hosts(monkeypatch):
+    import errno
+
+    monkeypatch.setattr(ports, "_port_is_free", lambda _p: True)
+    monkeypatch.setattr(socket, "has_ipv6", True)
+    real_socket = socket.socket
+
+    def ipv4_only_socket(family=socket.AF_INET, *args, **kwargs):
+        if family == socket.AF_INET6:
+            raise OSError(errno.EAFNOSUPPORT, "Address family not supported")
+        return real_socket(family, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "socket", ipv4_only_socket)
+    assert ports._port_is_free_all_stacks(22123) is True
+
+
+def test_tpu_single_host_slicebuilder_addresses_formats_localhost_list(monkeypatch):
+    monkeypatch.setattr(
+        ports, "pick_non_ephemeral_ports", lambda n, exclude=(): [22010 + i for i in range(n)]
+    )
+    assert (
+        ports.tpu_single_host_slicebuilder_addresses(3)
+        == "localhost:22010,localhost:22011,localhost:22012"
+    )

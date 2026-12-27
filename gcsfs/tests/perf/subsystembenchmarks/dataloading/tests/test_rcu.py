@@ -107,6 +107,7 @@ def storage_layout_rpc(monkeypatch):
         responses = ()
         calls = []
         closed = 0
+        probes = []
 
     rpc = _Rpc()
 
@@ -117,8 +118,12 @@ def storage_layout_rpc(monkeypatch):
     async def close_resources(self):
         rpc.closed += 1
 
+    def probe_rapid_write(fs, bucket):
+        rpc.probes.append((bucket, fs.rcu_rapid_write))
+
     monkeypatch.setattr(ExtendedGcsFileSystem, "_get_bucket_layout", get_bucket_layout)
     monkeypatch.setattr(ExtendedGcsFileSystem, "_close_resources", close_resources)
+    monkeypatch.setattr(rcu, "_probe_rapid_write", probe_rapid_write)
     return rpc
 
 
@@ -177,6 +182,124 @@ def test_wait_for_rcu_layout_rejects_a_bucket_with_the_wrong_namespace(
         )
 
     assert clock.sleeps == []
+    assert storage_layout_rpc.probes == []
+
+
+def test_wait_for_rcu_layout_probes_rapid_write_and_retries_501(
+    storage_layout_rpc, monkeypatch
+):
+    from google.api_core.exceptions import MethodNotImplemented
+
+    from gcsfs.extended_gcsfs import RapidCacheUltraDisabledError
+
+    storage_layout_rpc.responses = (layouts.STANDARD_RCU,)
+    attempts = 0
+    invalidated = []
+
+    def flaky_probe(fs, bucket):
+        nonlocal attempts
+        attempts += 1
+        assert fs.rcu_rapid_write is True
+        if attempts == 1:
+            raise MethodNotImplemented("501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED")
+        if attempts == 2:
+            raise RapidCacheUltraDisabledError("rcu disabled transient")
+
+    orig_invalidate = ExtendedGcsFileSystem.invalidate_storage_layout_cache
+
+    def track_invalidate(self, bucket=None):
+        invalidated.append(bucket)
+        return orig_invalidate(self, bucket)
+
+    monkeypatch.setattr(rcu, "_probe_rapid_write", flaky_probe)
+    monkeypatch.setattr(
+        ExtendedGcsFileSystem, "invalidate_storage_layout_cache", track_invalidate
+    )
+    clock = _Clock()
+
+    rcu.wait_for_rcu_layout(
+        "rcu-bkt", "standard_rcu_z", "proj", sleep=clock.sleep, clock=clock
+    )
+
+    assert attempts == 3
+    assert clock.sleeps == [10, 10]
+    assert storage_layout_rpc.closed == 1
+    assert invalidated.count("rcu-bkt") >= 2
+
+
+def test_wait_for_rcu_layout_probe_times_out_on_persistent_501(
+    storage_layout_rpc, monkeypatch
+):
+    from google.api_core.exceptions import MethodNotImplemented
+
+    storage_layout_rpc.responses = (layouts.STANDARD_RCU,)
+    monkeypatch.setattr(
+        rcu,
+        "_probe_rapid_write",
+        lambda _fs, _b: (_ for _ in ()).throw(
+            MethodNotImplemented("501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED")
+        ),
+    )
+    clock = _Clock()
+
+    with pytest.raises(TimeoutError, match="RAPID writes not ready"):
+        rcu.wait_for_rcu_layout(
+            "rcu-bkt", "standard_rcu_z", "proj", sleep=clock.sleep, clock=clock
+        )
+
+    assert clock.sleeps == [10] * 60
+    assert storage_layout_rpc.closed == 1
+
+
+def test_wait_for_rcu_layout_skips_probe_for_warm_and_cold(storage_layout_rpc):
+    storage_layout_rpc.responses = (layouts.STANDARD_RCU,)
+    clock = _Clock()
+
+    rcu.wait_for_rcu_layout(
+        "rcu-bkt", "standard_rcu_warm", "proj", sleep=clock.sleep, clock=clock
+    )
+    assert storage_layout_rpc.probes == []
+
+
+def test_probe_rapid_write_uses_zonal_open_and_cleans_up_on_error():
+    events = []
+
+    class _FakeFile:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def write(self, data):
+            events.append(("write", data))
+
+    class _FakeFS:
+        def open(self, path, mode, *, finalize_on_close=False):
+            events.append(("open", path, mode, finalize_on_close))
+            return _FakeFile()
+
+        def rm(self, path):
+            events.append(("rm", path))
+
+    rcu._probe_rapid_write(_FakeFS(), "rcu-bkt")
+    assert events[0][0] == "open"
+    assert events[0][1].startswith("rcu-bkt/.rcu-ready-probe-")
+    assert "/data/" not in events[0][1]
+    assert events[0][2:] == ("wb", True)
+    assert events[1] == ("write", b"x")
+    assert events[2] == ("rm", events[0][1])
+
+    # FileNotFoundError during cleanup after failed open must be suppressed.
+    class _FailingFS:
+        def open(self, _path, _mode, *, finalize_on_close=False):
+            raise RuntimeError("boom")
+
+        def rm(self, _path):
+            raise FileNotFoundError("not created")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        rcu._probe_rapid_write(_FailingFS(), "rcu-bkt")
 
 
 class _FakeGCS:

@@ -12,7 +12,7 @@ import os
 import sys
 from collections.abc import Sequence
 
-from gcsfs.tests.perf.subsystembenchmarks._common import child_env
+from gcsfs.tests.perf.subsystembenchmarks._common import child_env, ports
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -38,6 +38,13 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if parsed.nnodes == 1:
         child_env.tpu_single_host_scrub(os.environ)
+        # Pre-pin non-ephemeral SliceBuilder ports so TorchTPU's single-host
+        # set_tpu_launch_env() does not pick ports inside Linux's ephemeral
+        # range that torchrun/gloo can claim before PjRt binds them.
+        os.environ.setdefault(
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            ports.tpu_single_host_slicebuilder_addresses(parsed.nproc_per_node),
+        )
 
     import torch.tpu.distributed
 
