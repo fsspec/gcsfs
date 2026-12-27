@@ -478,6 +478,42 @@ async def close_mrd(mrd):
             )
 
 
+def _byte_length(data):
+    """Return the byte length of ``data`` for buffer-protocol or sized inputs."""
+    if isinstance(data, (bytes, bytearray)):
+        return len(data)
+    if isinstance(data, memoryview):
+        return data.nbytes
+    try:
+        with memoryview(data) as view:
+            return view.nbytes
+    except TypeError:
+        return len(data)
+
+
+async def append_aaow(aaow, data):
+    """Append ``data`` to ``aaow`` and fail fast if the writer offset did not advance.
+
+    Guards against upstream ``AsyncAppendableObjectWriter.append()`` retries
+    that silently drop or shift bytes without raising, across overwrite and
+    append modes.
+    """
+    nbytes = _byte_length(data)
+    offset_before = getattr(aaow, "offset", None)
+    track_offset = type(offset_before) is int and nbytes > 0
+    await aaow.append(data)
+    if track_offset:
+        offset_after = getattr(aaow, "offset", None)
+        expected_offset = offset_before + nbytes
+        if type(offset_after) is int and offset_after != expected_offset:
+            raise OSError(
+                f"Short append for {getattr(aaow, 'bucket_name', '')}/"
+                f"{getattr(aaow, 'object_name', '')}: expected writer offset "
+                f"{expected_offset}, got {offset_after} "
+                f"(started at {offset_before}, appended {nbytes} bytes)"
+            )
+
+
 async def close_aaow(aaow, finalize_on_close=False):
     """
     Closes the AsyncAppendableObjectWriter.

@@ -737,6 +737,7 @@ def test_zonal_file_text_mode_failed_write_surfaces_its_error(
         if append_calls == 2:
             aaow._is_stream_open = False
             raise NotFound("second append failed")
+        aaow.offset += len(data)
 
     aaow.flush.side_effect = closed_stream_flush
     aaow.append.side_effect = fail_second_append
@@ -3326,3 +3327,220 @@ def test_zonal_file_adaptive_cache_rebinds_when_global_loop_differs_from_fs_loop
                 thread2.join(timeout=5)
             if not loop2.is_running():
                 loop2.close()
+
+
+def test_zonal_file_short_append_aborts_without_finalizing(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for short append detection with mocks.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+    calls = 0
+
+    async def short_second_append(data):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            aaow.offset += len(data)
+        else:
+            # Simulate upstream google-cloud-storage<=3.18.2 retry dropping data
+            pass
+
+    aaow.append.side_effect = short_second_append
+
+    with pytest.raises(OSError, match="Short append"):
+        with extended_gcsfs.open(file_path, "wb", finalize_on_close=True) as f:
+            f.write(b"first-chunk")
+            f.write(b"second-chunk")
+
+    assert not any(
+        c.kwargs.get("finalize_on_close") for c in aaow.close.await_args_list
+    )
+
+
+def test_zonal_file_write_and_commit_chain_abort_error_after_failure(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for abort error chaining with mocks.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+    root_err = RuntimeError("503 throttling disconnect")
+    aaow.flush.side_effect = root_err
+
+    f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    f.write(b"payload")
+    with pytest.raises(RuntimeError, match="503 throttling disconnect"):
+        f.flush()
+
+    with pytest.raises(OSError, match="write stream was aborted") as write_exc:
+        f.write(b"more")
+    assert write_exc.value.__cause__ is root_err
+
+    with pytest.raises(OSError, match="Cannot commit") as commit_exc:
+        f.commit()
+    assert commit_exc.value.__cause__ is root_err
+    aaow.finalize.assert_not_awaited()
+
+    f.close()
+    assert not any(
+        c.kwargs.get("finalize_on_close") for c in aaow.close.await_args_list
+    )
+
+
+def test_zonal_file_ensure_aaow_failure_chains_error_on_subsequent_write(
+    extended_gcsfs, zonal_write_mocks, file_path, monkeypatch
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for _ensure_aaow error chaining with mocks.")
+    root_err = RuntimeError("501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED")
+    monkeypatch.setattr(
+        extended_gcsfs, "_init_aaow", mock.AsyncMock(side_effect=root_err)
+    )
+
+    f = extended_gcsfs.open(file_path, "wb")
+    with pytest.raises(RuntimeError, match="501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED"):
+        f.write(b"first")
+    assert f.closed
+
+    with pytest.raises(ValueError, match="I/O operation on closed file") as exc_info:
+        f.write(b"trailer")
+    assert exc_info.value.__cause__ is root_err
+    assert "501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED" in str(exc_info.value)
+
+
+def test_zonal_file_normal_close_does_not_suppress_context(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for normal close ValueError context.")
+    f = extended_gcsfs.open(file_path, "wb")
+    f.write(b"ok")
+    f.close()
+
+    with pytest.raises(ValueError, match="I/O operation on closed file") as exc_info:
+        f.write(b"after-close")
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is False
+
+
+def test_zonal_file_skips_redundant_flush_rpcs_on_double_flush_and_close(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for skipping redundant flush RPCs.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+
+    f = extended_gcsfs.open(file_path, "wb")
+    f.write(b"abc")
+    f.flush()
+    assert aaow.flush.await_count == 1
+
+    # Second flush with 0 new bytes (e.g. NoCloseWriter.__del__) is a 0-RPC no-op.
+    aaow.flush.side_effect = RuntimeError("503 would have failed redundant flush")
+    f.flush()
+    assert aaow.flush.await_count == 1
+
+    # Writing new bytes clears the clean state so the next flush does send an RPC.
+    aaow.flush.side_effect = None
+    f.write(b"def")
+    f.flush()
+    assert aaow.flush.await_count == 2
+
+    # Closing flush(force=True) skips the redundant RPC when already flushed,
+    # while still enforcing single-force-flush semantics.
+    f.flush(force=True)
+    assert aaow.flush.await_count == 2
+    with pytest.raises(ValueError, match="Force flush cannot be called more than once"):
+        f.flush(force=True)
+    f.close()
+
+
+def test_zonal_file_skips_flush_when_aaow_already_persisted(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for SDK auto-flush detection.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+    aaow.persisted_size = 0
+    aaow.bytes_appended_since_last_flush = 0
+
+    async def auto_flushing_append(data):
+        aaow.offset += len(data)
+        aaow.persisted_size = aaow.offset
+        aaow.bytes_appended_since_last_flush = 0
+
+    aaow.append.side_effect = auto_flushing_append
+
+    with extended_gcsfs.open(file_path, "wb") as f:
+        f.write(b"x" * 16)
+        f.flush()
+
+    aaow.flush.assert_not_awaited()
+
+
+def test_zonal_file_short_flush_aborts_without_finalizing(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for short flush detection.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+
+    async def short_flush():
+        aaow.offset = 2  # Smaller than appended 7 bytes
+
+    aaow.flush.side_effect = short_flush
+
+    f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    f.write(b"1234567")
+    with pytest.raises(OSError, match="Short flush") as flush_exc:
+        f.flush()
+    with pytest.raises(OSError, match="Cannot commit") as commit_exc:
+        f.commit()
+    assert commit_exc.value.__cause__ is flush_exc.value
+    f.close()
+    assert not any(
+        c.kwargs.get("finalize_on_close") for c in aaow.close.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_put_and_pipe_file_abort_without_finalizing_on_short_append(
+    extended_gcsfs, zonal_write_mocks, file_path, tmp_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for _put_file and _pipe_file short append detection.")
+    aaow = zonal_write_mocks["aaow"]
+
+    def _install_short_second_chunk():
+        aaow.offset = 0
+        aaow.close.reset_mock()
+        calls = 0
+
+        async def _append(data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                aaow.offset += len(data)
+
+        aaow.append.side_effect = _append
+
+    local_file = tmp_path / "src.bin"
+    local_file.write_bytes(b"a" * 10 + b"b" * 10)
+    _install_short_second_chunk()
+    with pytest.raises(OSError, match="Short append"):
+        await extended_gcsfs._put_file(str(local_file), file_path, chunksize=10)
+    assert not any(
+        c.kwargs.get("finalize_on_close") for c in aaow.close.await_args_list
+    )
+
+    _install_short_second_chunk()
+    with pytest.raises(OSError, match="Short append"):
+        await extended_gcsfs._pipe_file(file_path, b"a" * 10 + b"b" * 10, chunksize=10)
+    assert not any(
+        c.kwargs.get("finalize_on_close") for c in aaow.close.await_args_list
+    )

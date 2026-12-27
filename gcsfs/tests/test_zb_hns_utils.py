@@ -2886,3 +2886,76 @@ async def test_init_aaow_attaches_features_metadata(
         mock_writer_cls.assert_called_once()
         mock_writer_cls.from_blob.assert_not_called()
     writer.open.assert_awaited_once_with(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_append_aaow_advances_offset_for_bytes_memoryview_and_typed_array():
+    import array
+
+    writer = mock.MagicMock()
+    writer.bucket_name = "test-bucket"
+    writer.object_name = "test-obj"
+    writer.offset = 100  # Simulates append mode ("ab") on existing 100-byte object
+
+    async def fake_append(data):
+        if isinstance(data, memoryview):
+            writer.offset += data.nbytes
+        else:
+            with memoryview(data) as view:
+                writer.offset += view.nbytes
+
+    writer.append = mock.AsyncMock(side_effect=fake_append)
+
+    await zb_hns_utils.append_aaow(writer, b"hello")
+    assert writer.offset == 105
+
+    await zb_hns_utils.append_aaow(writer, memoryview(b"world!"))
+    assert writer.offset == 111
+
+    arr = array.array("I", [1, 2, 3])
+    await zb_hns_utils.append_aaow(writer, arr)
+    assert writer.offset == 111 + arr.itemsize * len(arr)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start_offset, end_offset, payload",
+    [
+        pytest.param(1024, 1024, b"x" * 512, id="silent_drop_after_retry"),
+        pytest.param(1024, 512, b"x" * 512, id="rewound_to_persisted_size"),
+        pytest.param(1024, 1280, b"x" * 512, id="shifted_partial_write"),
+        pytest.param(0, 128, b"x" * 512, id="short_first_write"),
+    ],
+)
+async def test_append_aaow_raises_on_short_append(start_offset, end_offset, payload):
+    writer = mock.MagicMock()
+    writer.bucket_name = "test-bucket"
+    writer.object_name = "test-obj"
+    writer.offset = start_offset
+
+    async def broken_append(_data):
+        writer.offset = end_offset
+
+    writer.append = mock.AsyncMock(side_effect=broken_append)
+
+    with pytest.raises(OSError, match="Short append for test-bucket/test-obj"):
+        await zb_hns_utils.append_aaow(writer, payload)
+
+
+@pytest.mark.asyncio
+async def test_append_aaow_tolerates_non_int_offset_and_empty_payload():
+    # Unconfigured MagicMock / bool offset or empty bytes should pass through cleanly.
+    for offset_val in (None, True, mock.MagicMock()):
+        writer = mock.MagicMock()
+        writer.offset = offset_val
+        writer.append = mock.AsyncMock()
+        data = b"abc"
+        await zb_hns_utils.append_aaow(writer, data)
+        writer.append.assert_awaited_once()
+        assert writer.append.await_args.args[0] is data
+
+    int_writer = mock.MagicMock()
+    int_writer.offset = 10
+    int_writer.append = mock.AsyncMock()
+    await zb_hns_utils.append_aaow(int_writer, b"")
+    int_writer.append.assert_awaited_once_with(b"")

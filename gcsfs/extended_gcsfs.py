@@ -3081,7 +3081,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     try:
                         try:
                             while chunk := f.read(chunksize):
-                                await writer.append(chunk)
+                                await zb_hns_utils.append_aaow(writer, chunk)
                                 callback.relative_update(len(chunk))
                         except BaseException:
                             # Leave a partially written object unfinalized.
@@ -3239,7 +3239,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         # all of bytes is the object itself, which io.BytesIO
                         # shares.
                         for i in range(0, len(data), chunksize):
-                            await writer.append(data[i : i + chunksize])
+                            await zb_hns_utils.append_aaow(
+                                writer, data[i : i + chunksize]
+                            )
                     except BaseException:
                         # Leave a partially written object unfinalized.
                         await zb_hns_utils.close_aaow(writer, finalize_on_close=False)
@@ -3692,7 +3694,7 @@ async def upload_chunk(fs, location, data, offset, size, content_type):
         raise ValueError("Writer is closed. Please initiate a new upload.")
 
     try:
-        await location.append(data)
+        await zb_hns_utils.append_aaow(location, data)
     except Exception as e:
         logger.error(
             f"Error uploading chunk at offset {location.offset}: {e}. Closing stream."
@@ -3863,7 +3865,7 @@ async def simple_upload(
                     "This parameter will be ignored."
                 )
             try:
-                await writer.append(datain)
+                await zb_hns_utils.append_aaow(writer, datain)
             except BaseException:
                 # Leave a partially written object unfinalized.
                 await zb_hns_utils.close_aaow(writer, finalize_on_close=False)
