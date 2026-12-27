@@ -1724,7 +1724,11 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         if isinstance(path1, list) and isinstance(path2, list):
             # No need to expand paths when both source and destination
-            # are provided as lists
+            # are provided as lists, but each source needs a corresponding target.
+            if len(path1) != len(path2):
+                raise ValueError(
+                    "Source and destination lists must have the same length"
+                )
             paths1 = path1
             paths2 = path2
         else:

@@ -2016,6 +2016,32 @@ def test_move_list_to_list(gcs):
             mock_mv_file.assert_any_await(fn2, fn2 + "2")
 
 
+@pytest.mark.parametrize("fs_class", [CoreGCSFileSystem, ExtendedGcsFileSystem])
+@pytest.mark.parametrize("source_count,target_count", [(2, 1), (1, 2), (1, 0), (0, 1)])
+def test_move_list_to_list_requires_equal_lengths(fs_class, source_count, target_count):
+    fs = fs_class(token="anon", project="dummy-project", skip_instance_cache=True)
+    source = [f"bucket/from{i}" for i in range(source_count)]
+    target = [f"bucket/to{i}" for i in range(target_count)]
+
+    with mock.patch.object(fs, "_mv_file", new_callable=mock.AsyncMock) as move:
+        with pytest.raises(ValueError, match="same length"):
+            fs.mv(source, target)
+        move.assert_not_called()
+
+
+@pytest.mark.parametrize("fs_class", [CoreGCSFileSystem, ExtendedGcsFileSystem])
+def test_move_list_to_list_equal_lengths(fs_class):
+    fs = fs_class(token="anon", project="dummy-project", skip_instance_cache=True)
+    source = ["bucket/from0", "bucket/from1"]
+    target = ["bucket/to0", "bucket/to1"]
+
+    with mock.patch.object(fs, "_mv_file", new_callable=mock.AsyncMock) as move:
+        fs.mv(source, target)
+        assert move.await_count == 2
+        move.assert_any_await(source[0], target[0])
+        move.assert_any_await(source[1], target[1])
+
+
 def test_move_raises_filenotfound(gcs):
     paths1 = [TEST_BUCKET + "/file1"]
     paths2 = [TEST_BUCKET + "/dest/file1"]
