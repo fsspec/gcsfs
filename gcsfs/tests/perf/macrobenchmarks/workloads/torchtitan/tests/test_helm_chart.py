@@ -485,6 +485,25 @@ class TestHelmChartRendering:
             ),
             (
                 "tt-tpu",
+                (*TPU_REQUIRED_SETS, "string:declaredDurationMinutes=181"),
+                "declaredDurationMinutes or tpu.durationMinutes must be in [1, 180]",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "string:tpu.topology=2x2"),
+                "tpu.topology must be a WxHxD string",
+            ),
+            (
+                "tt-tpu",
+                (
+                    *TPU_REQUIRED_SETS,
+                    "workload.nodes=1",
+                    "string:tpu.topology=2x2x2",
+                ),
+                "tpu.topology=2x2x2 has 8 chips, but workload.nodes * tpu.chipsPerNode = 4",
+            ),
+            (
+                "tt-tpu",
                 (*TPU_REQUIRED_SETS, "workload.nodes=3"),
                 "no tpu.topology entry configured for workload.nodes=3",
             ),
@@ -581,6 +600,82 @@ class TestHelmChartRendering:
     def test_run_id_is_unique_per_install(self):
         env = _container_env(_render())
         assert re.fullmatch(r"tt-llama70b-\d{8}-\d{6}", env["RUN_ID"])
+        assert env["OVERWRITE_EXISTING_RUN"] == "false"
+        overwrite_env = _container_env(_render("workload.overwriteExistingRun=true"))
+        assert overwrite_env["OVERWRITE_EXISTING_RUN"] == "true"
+
+    def test_shared_cluster_labels_and_declared_duration(self):
+        resources = _render(
+            "string:jobsetLabels.gcsfs-macrobench/infra-prefix=pfx",
+            "string:declaredDurationMinutes=45",
+            "kueueQueue=gpu-queue",
+        )
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        assert jobset["metadata"]["labels"] == {
+            "gcsfs-macrobench/infra-prefix": "pfx",
+            "kueue.x-k8s.io/queue-name": "gpu-queue",
+        }
+        pod_meta = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+            "metadata"
+        ]
+        assert pod_meta["labels"] == {"declared-duration-minutes": "45"}
+
+        # GPU without declaredDurationMinutes has no labels at all.
+        jobset = next(r for r in _render() if r.get("kind") == "JobSet")
+        assert "labels" not in jobset["metadata"]
+        pod_meta = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+            "metadata"
+        ]
+        assert "labels" not in pod_meta
+
+    @pytest.mark.parametrize(
+        ("sets", "expected"),
+        [((), "180"), (("string:declaredDurationMinutes=60",), "60")],
+    )
+    def test_tpu_declared_duration_overrides_duration_minutes(self, sets, expected):
+        resources = _render(*TPU_REQUIRED_SETS, "workload.nodes=1", *sets)
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        pod_meta = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+            "metadata"
+        ]
+        assert pod_meta["labels"]["declared-duration-minutes"] == expected
+
+    @pytest.mark.parametrize(
+        ("nodes", "topology", "hint"),
+        [
+            ("1", "2x2x1", "2,2,1,2"),
+            ("2", "2x2x2", "2,2,2,2"),
+            ("4", "2x4x2", "2,4,2,2"),
+        ],
+    )
+    def test_tpu_topology_string(self, nodes, topology, hint):
+        resources = _render(
+            *TPU_REQUIRED_SETS,
+            f"workload.nodes={nodes}",
+            f"string:tpu.topology={topology}",
+        )
+        assert (
+            _pod_spec(resources)["nodeSelector"]["cloud.google.com/gke-tpu-topology"]
+            == topology
+        )
+        assert _container_env(resources)["TPU_TOPOLOGY_HINT"] == hint
+
+    @pytest.mark.parametrize(
+        ("nodes", "queue", "expected"),
+        [("2", "tpu-queue", True), ("1", "tpu-queue", False), ("2", "", False)],
+    )
+    def test_tpu_slice_requires_one_node_pool_with_kueue(self, nodes, queue, expected):
+        resources = _render(
+            *TPU_REQUIRED_SETS, f"workload.nodes={nodes}", f"kueueQueue={queue}"
+        )
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        annotations = jobset["spec"]["replicatedJobs"][0]["template"]["spec"][
+            "template"
+        ]["metadata"]["annotations"]
+        assert (
+            annotations.get("kueue.x-k8s.io/podset-required-topology")
+            == "cloud.google.com/gke-nodepool"
+        ) is expected
 
     def test_defaults_do_not_point_at_personal_buckets(self):
         env = _container_env(_render())
@@ -791,6 +886,48 @@ class TestLauncherFailFast:
         assert dst.read_text() == (
             "# comment\n-r other.txt\ntorch_tpu==0.3.0\ntokamax==0.0.17\n\n"
         )
+
+    def test_clear_existing_run_deletes_only_the_run_directory(self, tmp_path):
+        stale = tmp_path / "checkpoints" / "rel-20261228-000000" / "step-2"
+        stale.mkdir(parents=True)
+        (stale / "shard").write_text("x")
+        other = tmp_path / "checkpoints" / "rel-20261227-000000"
+        other.mkdir()
+        result = self._bash(
+            "clear_existing_run",
+            CKPT_WRITE_PATH=f"{tmp_path}/checkpoints/",
+            RUN_ID="rel-20261228-000000",
+            CKPT_LOAD_PATH="",
+        )
+        assert result.returncode == 0, result.stderr
+        assert "from an earlier attempt" in result.stdout
+        assert not stale.parent.exists()
+        assert other.exists()
+
+        # Nothing to delete on a first attempt.
+        result = self._bash(
+            "clear_existing_run",
+            CKPT_WRITE_PATH=f"{tmp_path}/checkpoints",
+            RUN_ID="rel-20261228-000000",
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
+
+    @pytest.mark.parametrize("load_suffix", ["rel-1", "rel-1/step-2", "", "rel-1/"])
+    def test_clear_existing_run_refuses_overlapping_load_path(
+        self, tmp_path, load_suffix
+    ):
+        run_dir = tmp_path / "checkpoints" / "rel-1" / "step-2"
+        run_dir.mkdir(parents=True)
+        result = self._bash(
+            "clear_existing_run",
+            CKPT_WRITE_PATH=f"{tmp_path}/checkpoints",
+            RUN_ID="rel-1",
+            CKPT_LOAD_PATH=f"{tmp_path}/checkpoints/{load_suffix}",
+        )
+        assert result.returncode == 1
+        assert "overlaps CKPT_LOAD_PATH" in result.stderr
+        assert run_dir.exists()
 
 
 class TestCommonHelpers:

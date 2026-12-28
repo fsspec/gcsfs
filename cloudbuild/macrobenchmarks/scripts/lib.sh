@@ -21,6 +21,11 @@ _WORKLOAD="${_WORKLOAD:-hf-datasets-pytorch-lightning}"
 if [[ "${_WORKLOAD}" == "hf-pytorch-lightning-cpu" ]]; then
   _WORKLOAD="hf-datasets-pytorch-lightning"
 fi
+# Default image for every workload except torchtitan, whose chart pins its own
+# GPU and TPU images; an explicit _IMAGE still overrides them.
+if [[ -z "${_IMAGE:-}" && "${_WORKLOAD}" != "torchtitan" ]]; then
+  _IMAGE="nvcr.io/nvidia/pytorch:26.10-py3"
+fi
 
 # Object state the Rapid Cache Ultra (RCU) bucket types measure reads from:
 # z (written RAPID), warm (STANDARD, ingested into the cache before the run) or
@@ -340,8 +345,8 @@ shared_workload_helm_args() {
       --set workload.exclusiveNode=true
       --set-string "jobsetLabels.gcsfs-macrobench/infra-prefix=${_INFRA_PREFIX}"
     )
-    if [[ "${_WORKLOAD}" == "ray-data-ray-train-pytorch" ]]; then
-      # Evicted Ray JobSets are re-admitted with the same RUN_ID/SEED_RELEASE;
+    if [[ "${_WORKLOAD}" == "ray-data-ray-train-pytorch" || "${_WORKLOAD}" == "torchtitan" ]]; then
+      # Evicted JobSets are re-admitted with the same RUN_ID/SEED_RELEASE;
       # clear any partial run directory from a prior attempt before starting.
       SHARED_HELM_ARGS+=(--set workload.overwriteExistingRun=true)
     fi
@@ -357,6 +362,22 @@ shared_workload_helm_args() {
     SHARED_HELM_ARGS+=(
       --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"
     )
+  fi
+  if [[ "${_WORKLOAD}" == "torchtitan" ]]; then
+    # The model preset follows the caller's values_base.yaml. Empty model,
+    # flavor and sequence length keep the preset's or chart's values.
+    if [[ -n "${_TORCHTITAN_PRESET:-}" ]]; then
+      SHARED_HELM_ARGS+=(-f "gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_${_TORCHTITAN_PRESET}.yaml")
+    fi
+    if [[ -n "${_TORCHTITAN_MODEL:-}" ]]; then
+      SHARED_HELM_ARGS+=(--set-string workload.model="${_TORCHTITAN_MODEL}")
+    fi
+    if [[ -n "${_TORCHTITAN_FLAVOR:-}" ]]; then
+      SHARED_HELM_ARGS+=(--set-string workload.modelFlavor="${_TORCHTITAN_FLAVOR}")
+    fi
+    if [[ -n "${_TORCHTITAN_SEQ_LEN:-}" ]]; then
+      SHARED_HELM_ARGS+=(--set-string workload.seqLen="${_TORCHTITAN_SEQ_LEN}")
+    fi
   fi
 }
 

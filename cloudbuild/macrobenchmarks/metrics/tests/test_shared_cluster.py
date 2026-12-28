@@ -31,6 +31,9 @@ RAY_CHART = (
     / "gcsfs/tests/perf/macrobenchmarks/workloads"
     / "ray-data-ray-train-pytorch/helm_chart"
 )
+TORCHTITAN_CHART = (
+    REPO / "gcsfs/tests/perf/macrobenchmarks/workloads" / "torchtitan/helm_chart"
+)
 PLUMBING = (
     "PATH",
     "STUB_LOG",
@@ -262,7 +265,7 @@ def _failures(env):
 
 
 def _render_jobset(chart, helm_args):
-    helm = shutil.which("helm")
+    helm = shutil.which("helm") or os.environ.get("HELM_BIN")
     if not helm:
         pytest.skip("helm binary not available")
     cmd = [
@@ -275,7 +278,7 @@ def _render_jobset(chart, helm_args):
         *helm_args,
     ]
     rendered = subprocess.run(
-        cmd, check=True, capture_output=True, text=True, timeout=60
+        cmd, check=True, capture_output=True, text=True, timeout=60, cwd=REPO
     ).stdout
     return next(d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "JobSet")
 
@@ -2406,3 +2409,397 @@ def test_check_cluster_rejects_a_k8s_service_account_that_does_not_exist(
         == ["kubectl get serviceaccounts gcsfs-bench -o name"] * lookups
     )
     assert message in (proc.stdout + proc.stderr)
+
+
+# --- torchtitan -----------------------------------------------------------
+
+TORCHTITAN_TPU_ARGS = dict(
+    _WORKLOAD="torchtitan",
+    _ACCELERATOR="tpu",
+    _IMAGE="",
+    _MACHINE_TYPE="tpu7x-standard-4t",
+    _ZONE="us-west1-a",
+    _NODES="2",
+    _RANKS_PER_NODE="8",
+    _TRAINING_STRATEGY="fsdp_sharded",
+    _TPU_ACCELERATOR="tpu7x",
+    _TPU_TOPOLOGY="2x2x2",
+    _TPU_PRIORITY="medium",
+    _TPU_CHIPS_PER_NODE="4",
+    _KUEUE_QUEUE="tpu-queue",
+    _GPU_RDMA_CLAIM_TEMPLATE="",
+    _K8S_SERVICE_ACCOUNT="bench-ksa",
+    _INFRA_PREFIX="pfx",
+    _TORCHTITAN_FLAVOR="debugmodel",
+    _TORCHTITAN_SEQ_LEN="1024",
+)
+
+
+def _render_torchtitan_jobset(helm_args):
+    return _render_jobset(TORCHTITAN_CHART, helm_args)
+
+
+def _torchtitan_container_env(jobset):
+    pod_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
+        "spec"
+    ]
+    (container,) = pod_spec["containers"]
+    return container, {e["name"]: e.get("value") for e in container["env"]}
+
+
+def test_shared_args_render_torchtitan_chart_on_tpu(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\nexport DECLARED_DURATION_MINUTES=45\n"
+    )
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args", env, **TORCHTITAN_TPU_ARGS
+    )
+    assert helm_args[helm_args.index("workload.image=") - 1] == "--set-string"
+
+    jobset = _render_torchtitan_jobset(helm_args)
+    pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+    pod_spec = pod_tmpl["spec"]
+    container, env_map = _torchtitan_container_env(jobset)
+
+    assert jobset["metadata"]["labels"] == {
+        "gcsfs-macrobench/infra-prefix": "pfx",
+        "kueue.x-k8s.io/queue-name": "tpu-queue",
+        "kueue.x-k8s.io/priority-class": "medium",
+    }
+    assert pod_tmpl["metadata"]["labels"]["declared-duration-minutes"] == "45"
+    assert (
+        pod_tmpl["metadata"]["annotations"]["kueue.x-k8s.io/podset-required-topology"]
+        == "cloud.google.com/gke-nodepool"
+    )
+    assert pod_spec["serviceAccountName"] == "bench-ksa"
+    assert pod_spec["priorityClassName"] == "medium"
+    assert pod_spec["nodeSelector"] == {
+        "node.kubernetes.io/instance-type": "tpu7x-standard-4t",
+        "topology.kubernetes.io/zone": "us-west1-a",
+        "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+        "cloud.google.com/gke-tpu-topology": "2x2x2",
+    }
+    # An empty _IMAGE keeps the chart's pinned TPU image.
+    assert "torch-tpu:0.3.0-rc1@sha256:" in container["image"]
+    assert container["resources"]["limits"] == {"google.com/tpu": 4}
+    assert env_map["TPU_TOPOLOGY_HINT"] == "2,2,2,2"
+    assert env_map["TORCHTITAN_FLAVOR"] == "debugmodel"
+    assert env_map["SEQ_LEN"] == "1024"
+    assert env_map["TRAINING_STRATEGY"] == "fsdp_sharded"
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
+    assert env_map["RUN_ID"].startswith("rel-test-")
+
+
+def test_shared_args_render_torchtitan_chart_on_gpu(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\nexport DECLARED_DURATION_MINUTES=90\n"
+    )
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        _WORKLOAD="torchtitan",
+        _ACCELERATOR="gpu",
+        _IMAGE="example.com/torch:gpu",
+        _MACHINE_TYPE="a3-ultragpu-8g",
+        _ZONE="us-east1-b",
+        _NODES="2",
+        _RANKS_PER_NODE="8",
+        _TRAINING_STRATEGY="model_parallel_sharded",
+        _TENSOR_PARALLEL_SIZE="2",
+        _DATA_PARALLEL_SIZE="8",
+        _KUEUE_QUEUE="gpu-queue",
+        _GPU_RDMA_CLAIM_TEMPLATE="rdma-tmpl",
+        _INFRA_PREFIX="pfx",
+        _TORCHTITAN_MODEL="deepseek_v3_671b",
+        _TORCHTITAN_FLAVOR="debugmodel",
+    )
+
+    jobset = _render_torchtitan_jobset(helm_args)
+    pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+    container, env_map = _torchtitan_container_env(jobset)
+
+    assert jobset["metadata"]["labels"]["gcsfs-macrobench/infra-prefix"] == "pfx"
+    assert jobset["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "gpu-queue"
+    assert pod_tmpl["metadata"]["labels"]["declared-duration-minutes"] == "90"
+    assert pod_tmpl["spec"]["resourceClaims"] == [
+        {"name": "rdma", "resourceClaimTemplateName": "rdma-tmpl"}
+    ]
+    assert container["image"] == "example.com/torch:gpu"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 8
+    assert env_map["TORCHTITAN_MODEL"] == "deepseek_v3_671b"
+    assert env_map["TENSOR_PARALLEL_SIZE"] == "2"
+    assert env_map["DATA_PARALLEL_SIZE"] == "8"
+    assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
+
+
+def test_torchtitan_args_add_preset_and_only_set_overrides(env):
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        **{
+            **TORCHTITAN_TPU_ARGS,
+            "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
+            "_TORCHTITAN_FLAVOR": "debugmodel_moe",
+            "_TORCHTITAN_SEQ_LEN": "",
+        },
+    )
+    preset = helm_args.index("-f")
+    assert helm_args[preset + 1] == (
+        "gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/"
+        "values_qwen3_5_397b_tpu.yaml"
+    )
+    assert "workload.modelFlavor=debugmodel_moe" in helm_args
+    assert not any(
+        a.startswith(("workload.model=", "workload.seqLen=")) for a in helm_args
+    )
+
+    jobset = _render_torchtitan_jobset(helm_args)
+    _, env_map = _torchtitan_container_env(jobset)
+    assert env_map["TORCHTITAN_MODEL"] == "qwen3_5_397b"
+    assert env_map["SEQ_LEN"] == "4096"
+    assert env_map["EXPERT_PARALLEL_SIZE"] == "8"
+
+
+@pytest.mark.parametrize(
+    ("workload", "image", "expected"),
+    [
+        ("hf-datasets-pytorch-lightning", "", "nvcr.io/nvidia/pytorch:26.10-py3"),
+        ("ray-data-ray-train-pytorch", "", "nvcr.io/nvidia/pytorch:26.10-py3"),
+        ("torchtitan", "", ""),
+        ("torchtitan", "example.com/custom:1", "example.com/custom:1"),
+        (
+            "hf-datasets-pytorch-lightning",
+            "example.com/custom:1",
+            "example.com/custom:1",
+        ),
+    ],
+)
+def test_image_default_skips_torchtitan(env, workload, image, expected):
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args", env, _WORKLOAD=workload, _IMAGE=image
+    )
+    assert f"workload.image={expected}" in helm_args
+
+
+def test_pipeline_wires_torchtitan_substitutions():
+    pipeline = _load_pipeline()
+    subs = pipeline["substitutions"]
+    assert subs["_IMAGE"] == ""
+    steps = {s["id"]: s for s in pipeline["steps"]}
+    for name, step_ids in {
+        "_TORCHTITAN_MODEL": (
+            "init-variables",
+            "seed-checkpoint",
+            "run-workload",
+            "scrape-metrics",
+        ),
+        "_TORCHTITAN_FLAVOR": ("init-variables", "seed-checkpoint", "run-workload"),
+        "_TORCHTITAN_SEQ_LEN": ("init-variables", "seed-checkpoint", "run-workload"),
+        "_TORCHTITAN_PRESET": (
+            "init-variables",
+            "seed-checkpoint",
+            "run-workload",
+            "scrape-metrics",
+        ),
+    }.items():
+        assert subs[name] == ""
+        for step_id in step_ids:
+            assert f"{name}=${{{name}}}" in steps[step_id].get("env", []), (
+                name,
+                step_id,
+            )
+
+
+@pytest.fixture
+def shared_torchtitan_init_env(shared_tpu_init_env):
+    return {
+        **shared_tpu_init_env,
+        "_WORKLOAD": "torchtitan",
+        "_SEED_CHECKPOINT": "false",
+        "_CKPT_TO_KEEP": "2",
+        "_TPU_PRIORITY": "medium",
+        "_KUEUE_QUEUE": "default",
+        "_TORCHTITAN_FLAVOR": "debugmodel",
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"_CKPT_TO_KEEP": "3"},
+        {
+            "_NODES": "1",
+            "_TPU_TOPOLOGY": "2x2x1",
+            "_TORCHTITAN_MODEL": "llama3_70b",
+            "_TORCHTITAN_SEQ_LEN": "2048",
+        },
+        # Qwen3.5 on TPU uses model_parallel_sharded with TP * DP == world.
+        {
+            "_TRAINING_STRATEGY": "model_parallel_sharded",
+            "_TENSOR_PARALLEL_SIZE": "1",
+            "_DATA_PARALLEL_SIZE": "16",
+            "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
+            "_TORCHTITAN_FLAVOR": "debugmodel_moe",
+        },
+        # A preset's pipeline dimension makes TP * DP a divisor of the world.
+        {
+            "_ACCELERATOR": "gpu",
+            "_TPU_ACCELERATOR": "",
+            "_TPU_TOPOLOGY": "",
+            "_TPU_PRIORITY": "",
+            "_MACHINE_TYPE": "a3-ultragpu-8g",
+            "_NODES": "12",
+            "_TRAINING_STRATEGY": "model_parallel_sharded",
+            "_TENSOR_PARALLEL_SIZE": "2",
+            "_DATA_PARALLEL_SIZE": "24",
+            "_TORCHTITAN_PRESET": "qwen3_5_397b_gpu",
+            "_TORCHTITAN_FLAVOR": "",
+        },
+    ],
+    ids=["tpu-debug", "keep-3", "tpu-1-node", "tpu-qwen-preset", "gpu-pp-preset"],
+)
+def test_init_shared_accepts_torchtitan(shared_torchtitan_init_env, overrides):
+    proc, _ = _run_step("init-variables", shared_torchtitan_init_env, **overrides)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _build_var(shared_torchtitan_init_env, "SHARED_CLUSTER") == "true"
+    assert _build_var(shared_torchtitan_init_env, "DECLARED_DURATION_MINUTES") == "120"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_msg"),
+    [
+        ({"_SEED_CHECKPOINT": "true"}, "needs _SEED_CHECKPOINT=false"),
+        (
+            {"_CHECKPOINT_LOAD_PATH": "gs://ckpt/step-2"},
+            "an empty _CHECKPOINT_LOAD_PATH",
+        ),
+        ({"_TRAINING_STRATEGY": "ddp"}, "needs _TRAINING_STRATEGY fsdp_sharded"),
+        (
+            {"_TRAINING_STRATEGY": "model_parallel_full"},
+            "needs _TRAINING_STRATEGY fsdp_sharded",
+        ),
+        ({"_CKPT_TO_KEEP": "1"}, "needs _CKPT_TO_KEEP >= 2"),
+        ({"_TORCHTITAN_MODEL": "llama3_8b"}, "_TORCHTITAN_MODEL must be"),
+        ({"_TORCHTITAN_FLAVOR": "8B"}, "_TORCHTITAN_FLAVOR must be"),
+        ({"_TORCHTITAN_SEQ_LEN": "0"}, "_TORCHTITAN_SEQ_LEN must be"),
+        ({"_TORCHTITAN_PRESET": "llama3_70b_tpu"}, "_TORCHTITAN_PRESET must be"),
+        (
+            {"_TORCHTITAN_PRESET": "qwen3_5_397b_gpu"},
+            "does not match _ACCELERATOR=tpu",
+        ),
+        (
+            {"_TORCHTITAN_MODEL": "deepseek_v3_671b"},
+            "deepseek_v3_671b is only supported with _ACCELERATOR=gpu",
+        ),
+        (
+            {
+                "_TRAINING_STRATEGY": "model_parallel_sharded",
+                "_TENSOR_PARALLEL_SIZE": "3",
+                "_DATA_PARALLEL_SIZE": "2",
+            },
+            "must divide _NODES * _RANKS_PER_NODE",
+        ),
+        ({"_RANKS_PER_NODE": "4"}, "must equal 2 * _TPU_CHIPS_PER_NODE"),
+        ({"_DATASET_PATH": ""}, "needs _DATASET_PATH and _CLUSTER"),
+    ],
+)
+def test_init_shared_rejects_torchtitan(
+    shared_torchtitan_init_env, overrides, expected_msg
+):
+    proc, calls = _run_step("init-variables", shared_torchtitan_init_env, **overrides)
+
+    assert proc.returncode == 1, proc.stdout
+    assert expected_msg in proc.stdout, proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+def test_init_cpu_rejects_torchtitan(init_env):
+    proc, calls = _run_step(
+        "init-variables", init_env, _WORKLOAD="torchtitan", _SEED_CHECKPOINT="false"
+    )
+    assert proc.returncode == 1, proc.stdout
+    assert "needs _DATASET_PATH and _CLUSTER" in proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_TORCHTITAN_MODEL",
+        "_TORCHTITAN_FLAVOR",
+        "_TORCHTITAN_SEQ_LEN",
+        "_TORCHTITAN_PRESET",
+    ],
+)
+def test_init_rejects_torchtitan_substitutions_for_other_workloads(
+    shared_init_env, name
+):
+    proc, _ = _run_step("init-variables", shared_init_env, **{name: "1"})
+    assert proc.returncode == 1, proc.stdout
+    assert f"{name} is only supported when _WORKLOAD=torchtitan" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_workload_name"),
+    [
+        ({}, "torchtitan-llama3_70b-tpu"),
+        ({"_TORCHTITAN_PRESET": "qwen3_5_397b_tpu"}, "torchtitan-qwen3_5_397b-tpu"),
+        (
+            {"_TORCHTITAN_PRESET": "qwen3_5_397b_gpu", "_ACCELERATOR": "gpu"},
+            "torchtitan-qwen3_5_397b-gpu",
+        ),
+        (
+            {"_TORCHTITAN_MODEL": "deepseek_v3_671b", "_ACCELERATOR": "gpu"},
+            "torchtitan-deepseek_v3_671b-gpu",
+        ),
+    ],
+)
+def test_scrape_names_torchtitan_rows_by_model_and_accelerator(
+    env, tmp_path, overrides, expected_workload_name
+):
+    bin_dir = Path(env["PATH"].split(":", 1)[0])
+    (bin_dir / "python3").write_text(
+        '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
+    )
+    (bin_dir / "python3").chmod(0o755)
+    (tmp_path / "start_time.txt").write_text("2026-12-15T00:00:00Z")
+    (tmp_path / "end_time.txt").write_text("2026-12-15T01:00:00Z")
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export RUN_ID=buildid-test\n"
+        "export SHARED_CLUSTER=true\n"
+        "export CLUSTER_PROJECT=cp\n"
+        "export CLUSTER_NAME=c\n"
+        "export K8S_NAMESPACE=ns\n"
+        "export MEASURED_NODE_NAMES=n1\n"
+        "export CHECKPOINT_BUCKET=ckpt-bucket\n"
+        "export DATASET_BUCKET=dataset-bucket\n"
+        "export RESULTS_BUCKET=results-bucket\n"
+        "export REGION=us-east1\n"
+    )
+
+    proc, calls = _run_step(
+        "scrape-metrics",
+        env,
+        **{
+            "_WORKLOAD": "torchtitan",
+            "_ACCELERATOR": "tpu",
+            "_STEPS": "4",
+            "_CHECKPOINT_INTERVAL": "2",
+            "_SEED_CHECKPOINT": "false",
+            **overrides,
+        },
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    python_calls = _calls(calls, "python3")
+    assert [c for c in python_calls if "-m metrics.parsers.hf" in c]
+    calculate_calls = [c for c in python_calls if "-m metrics.calculate" in c]
+    assert calculate_calls
+    for call in calculate_calls:
+        assert f"--workload-name {expected_workload_name}" in call
+        assert "--require-data-loading-metrics --require-data-wait-metrics" in call
+        assert "--min-write-datapoints 2" in call
+        assert "--resume-run" not in call

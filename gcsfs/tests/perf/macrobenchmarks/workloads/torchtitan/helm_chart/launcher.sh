@@ -167,6 +167,32 @@ flash_attn_requirement() {
   fi
 }
 
+# Deletes <CKPT_WRITE_PATH>/<RUN_ID> left by an earlier attempt of this install
+# (for example a Kueue eviction), so TorchTitan starts fresh instead of resuming
+# from it. Refuses when CKPT_LOAD_PATH overlaps that directory.
+clear_existing_run() {
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'
+import os
+import sys
+
+import fsspec
+
+target = f"{os.environ['CKPT_WRITE_PATH'].rstrip('/')}/{os.environ['RUN_ID']}"
+load = os.environ.get("CKPT_LOAD_PATH", "").rstrip("/")
+if load and (
+    load == target or load.startswith(f"{target}/") or target.startswith(f"{load}/")
+):
+    sys.exit(
+        f"ERROR: OVERWRITE_EXISTING_RUN would delete {target}, which overlaps "
+        f"CKPT_LOAD_PATH {load}."
+    )
+fs, path = fsspec.core.url_to_fs(target)
+if fs.exists(path):
+    print(f"Deleting {target} from an earlier attempt.", flush=True)
+    fs.rm(path, recursive=True)
+PY
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
@@ -491,6 +517,12 @@ else
     --rdzv_endpoint="${MASTER_ADDR:-127.0.0.1}:${MASTER_PORT:-29500}"
     --rdzv_conf="timeout=${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-3600}"
   )
+fi
+
+# Node 0 clears the run directory before its torchrun starts. The other nodes
+# cannot pass the static rendezvous on node 0 until then.
+if [[ "${OVERWRITE_EXISTING_RUN:-false}" == "true" && "${NODE_RANK}" == "0" && -n "${CKPT_WRITE_PATH:-}" ]]; then
+  clear_existing_run
 fi
 
 echo "Launching TorchTitan (${ACCELERATOR}) distributed training via torchrun..."

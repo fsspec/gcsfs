@@ -64,12 +64,25 @@
   {{- if and $prio (not (has $prio (list "medium" "low" "very-low"))) -}}
     {{- fail (printf "tpu.priority must be empty or one of medium, low, very-low (got %q)" $prio) -}}
   {{- end -}}
-  {{- $duration := int .Values.tpu.durationMinutes -}}
+  {{- $duration := int (include "torchtitan.declaredDuration" .) -}}
   {{- if or (lt $duration 1) (gt $duration 180) -}}
-    {{- fail (printf "tpu.durationMinutes must be in [1, 180] (the TPU queue limit), got %v" .Values.tpu.durationMinutes) -}}
+    {{- fail (printf "declaredDurationMinutes or tpu.durationMinutes must be in [1, 180] (the TPU queue limit), got %q" (include "torchtitan.declaredDuration" .)) -}}
   {{- end -}}
-  {{- if not (index .Values.tpu.topology (toString (int .Values.workload.nodes))) -}}
-    {{- fail (printf "no tpu.topology entry configured for workload.nodes=%v" .Values.workload.nodes) -}}
+  {{- $topology := include "torchtitan.tpuTopology" . -}}
+  {{- if kindIs "map" .Values.tpu.topology -}}
+    {{- if not (index .Values.tpu.topology (toString (int .Values.workload.nodes))) -}}
+      {{- fail (printf "no tpu.topology entry configured for workload.nodes=%v" .Values.workload.nodes) -}}
+    {{- end -}}
+  {{- else if not (regexMatch "^[1-9][0-9]*x[1-9][0-9]*x[1-9][0-9]*$" $topology) -}}
+    {{- fail (printf "tpu.topology must be a WxHxD string or a map keyed by workload.nodes (got %q)" $topology) -}}
+  {{- else -}}
+    {{- $topologyChips := 1 -}}
+    {{- range splitList "x" $topology -}}
+      {{- $topologyChips = mul $topologyChips (int .) -}}
+    {{- end -}}
+    {{- if ne (int $topologyChips) (mul (int .Values.workload.nodes) $chips) -}}
+      {{- fail (printf "tpu.topology=%s has %d chips, but workload.nodes * tpu.chipsPerNode = %d" $topology (int $topologyChips) (mul (int .Values.workload.nodes) $chips)) -}}
+    {{- end -}}
   {{- end -}}
   {{- $tpuSelector := dict "cloud.google.com/gke-tpu-accelerator" (toString .Values.tpu.accelerator) "cloud.google.com/gke-tpu-topology" (include "torchtitan.tpuTopology" .) -}}
   {{- if and (gt (int .Values.workload.nodes) 1) .Values.tpu.multiNodePlacementPolicy -}}
@@ -92,8 +105,22 @@
 {{- end -}}
 {{- end -}}
 
+{{/* A WxHxD string (as the macrobenchmark pipeline passes it) or a map from workload.nodes to WxHxD. */}}
 {{- define "torchtitan.tpuTopology" -}}
+{{- if kindIs "map" .Values.tpu.topology -}}
 {{- index .Values.tpu.topology (toString (int .Values.workload.nodes)) -}}
+{{- else -}}
+{{- .Values.tpu.topology | default "" | toString -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Pod label declared-duration-minutes: declaredDurationMinutes, or tpu.durationMinutes on TPU. Empty omits the label. */}}
+{{- define "torchtitan.declaredDuration" -}}
+{{- $declared := .Values.declaredDurationMinutes | default "" | toString -}}
+{{- if and (not $declared) (eq (toString .Values.accelerator) "tpu") -}}
+{{- $declared = toString .Values.tpu.durationMinutes -}}
+{{- end -}}
+{{- $declared -}}
 {{- end -}}
 
 {{/* TorchTPU slice hint: chip topology dims, plus TensorCores per chip when ranks run per core (2x2x4 with 8 ranks on 4 chips -> 2,2,4,2). Validation guarantees ranksPerNode is chipsPerNode or 2x it. */}}

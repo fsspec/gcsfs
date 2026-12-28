@@ -73,8 +73,60 @@ case "${_WORKLOAD}" in
       echo "ERROR: _WORKLOAD=adk-agent supports _BUCKET_TYPE regional, zonal or hns (got '${_BUCKET_TYPE}')."; exit 1
     fi
     ;;
-  *) echo "ERROR: _WORKLOAD must be hf-datasets-pytorch-lightning, ray-data-ray-train-pytorch or adk-agent (got '${_WORKLOAD}')."; exit 1 ;;
+  torchtitan)
+    # The TorchTitan chart runs only on GPUs or TPUs, so it needs a shared
+    # cluster. Seeding and restore are not wired up for it yet.
+    if [ -z "${_DATASET_PATH}" ] || [ -z "${_CLUSTER:-}" ]; then
+      echo "ERROR: _WORKLOAD=torchtitan needs _DATASET_PATH and _CLUSTER."; exit 1
+    fi
+    if [ "${_SEED_CHECKPOINT}" != "false" ] || [ -n "${_CHECKPOINT_LOAD_PATH}" ]; then
+      echo "ERROR: _WORKLOAD=torchtitan needs _SEED_CHECKPOINT=false and an empty _CHECKPOINT_LOAD_PATH (seeded TorchTitan runs are not supported yet)."; exit 1
+    fi
+    case "${_TRAINING_STRATEGY}" in
+      fsdp_sharded|model_parallel_sharded) ;;
+      *) echo "ERROR: _WORKLOAD=torchtitan needs _TRAINING_STRATEGY fsdp_sharded or model_parallel_sharded (got '${_TRAINING_STRATEGY}')."; exit 1 ;;
+    esac
+    # TorchTitan purges before each save, so it keeps 0 (all) or >= 2.
+    if ! [[ "${_CKPT_TO_KEEP}" =~ ^[0-9]+$ ]] || (( 10#${_CKPT_TO_KEEP} < 2 )); then
+      echo "ERROR: _WORKLOAD=torchtitan needs _CKPT_TO_KEEP >= 2 (got '${_CKPT_TO_KEEP}')."; exit 1
+    fi
+    case "${_TORCHTITAN_MODEL:-}" in
+      ""|llama3_70b|qwen3_5_397b|deepseek_v3_671b) ;;
+      *) echo "ERROR: _TORCHTITAN_MODEL must be empty, llama3_70b, qwen3_5_397b or deepseek_v3_671b (got '${_TORCHTITAN_MODEL}')."; exit 1 ;;
+    esac
+    case "${_TORCHTITAN_FLAVOR:-}" in
+      ""|70B|debugmodel|397B-A17B|397B-A17B_mm|debugmodel_moe|debugmodel_moe_mm|671B) ;;
+      *) echo "ERROR: _TORCHTITAN_FLAVOR must be empty or a flavor the TorchTitan chart supports (got '${_TORCHTITAN_FLAVOR}')."; exit 1 ;;
+    esac
+    if ! [[ "${_TORCHTITAN_SEQ_LEN:-}" =~ ^([1-9][0-9]*)?$ ]]; then
+      echo "ERROR: _TORCHTITAN_SEQ_LEN must be empty or a positive integer (got '${_TORCHTITAN_SEQ_LEN}')."; exit 1
+    fi
+    case "${_TORCHTITAN_PRESET:-}" in
+      "") ;;
+      qwen3_5_397b_gpu|qwen3_5_397b_tpu|deepseek_v3_671b_gpu)
+        if [ "${_TORCHTITAN_PRESET##*_}" != "${_ACCELERATOR:-cpu}" ]; then
+          echo "ERROR: _TORCHTITAN_PRESET=${_TORCHTITAN_PRESET} does not match _ACCELERATOR=${_ACCELERATOR:-cpu}."; exit 1
+        fi
+        ;;
+      *) echo "ERROR: _TORCHTITAN_PRESET must be empty, qwen3_5_397b_gpu, qwen3_5_397b_tpu or deepseek_v3_671b_gpu (got '${_TORCHTITAN_PRESET}')."; exit 1 ;;
+    esac
+    if [ "${_ACCELERATOR:-cpu}" = "tpu" ] && [ "${_TORCHTITAN_MODEL:-}" = "deepseek_v3_671b" ]; then
+      echo "ERROR: _TORCHTITAN_MODEL=deepseek_v3_671b is only supported with _ACCELERATOR=gpu."; exit 1
+    fi
+    ;;
+  *) echo "ERROR: _WORKLOAD must be hf-datasets-pytorch-lightning, ray-data-ray-train-pytorch, torchtitan or adk-agent (got '${_WORKLOAD}')."; exit 1 ;;
 esac
+if [ "${_WORKLOAD}" != "torchtitan" ]; then
+  for pair in "_TORCHTITAN_MODEL=${_TORCHTITAN_MODEL:-}" \
+    "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR:-}" \
+    "_TORCHTITAN_SEQ_LEN=${_TORCHTITAN_SEQ_LEN:-}" \
+    "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET:-}"; do
+    key=${pair%%=*}; val=${pair#*=}
+    if [ -n "$val" ]; then
+      echo "ERROR: $key is only supported when _WORKLOAD=torchtitan (got '${val}' with _WORKLOAD=${_WORKLOAD})."; exit 1
+    fi
+  done
+fi
 # Validate config before provisioning anything: an unsupported _BUCKET_TYPE
 # silently skips checkpoint-bucket creation, and a non-positive _CHECKPOINT_INTERVAL
 # divides-by-zero in scrape-metrics. Fail fast here so misconfig never reaches
@@ -161,12 +213,19 @@ for pair in "_NODES=${_NODES}" "_RANKS_PER_NODE=${_RANKS_PER_NODE}" \
   fi
 done
 # model_parallel mesh must tile the world (TP * DP == nodes * ranks_per_node);
-# fail fast before provisioning.
+# fail fast before provisioning. TorchTitan's mesh also has pipeline, context
+# and replicate dimensions (from its preset), so TP * DP only has to divide the
+# world there; TorchTitan validates the full mesh at startup.
 case "${_TRAINING_STRATEGY:-ddp}" in
   model_parallel_*)
     WORLD=$(( _NODES * _RANKS_PER_NODE ))
     MESH=$(( _TENSOR_PARALLEL_SIZE * _DATA_PARALLEL_SIZE ))
-    if [ "${MESH}" -ne "${WORLD}" ]; then
+    if [ "${_WORKLOAD}" = "torchtitan" ]; then
+      if (( WORLD % MESH != 0 )); then
+        echo "ERROR: _TENSOR_PARALLEL_SIZE * _DATA_PARALLEL_SIZE (${_TENSOR_PARALLEL_SIZE} * ${_DATA_PARALLEL_SIZE} = ${MESH}) must divide _NODES * _RANKS_PER_NODE (${_NODES} * ${_RANKS_PER_NODE} = ${WORLD})."
+        exit 1
+      fi
+    elif [ "${MESH}" -ne "${WORLD}" ]; then
       echo "ERROR: _TENSOR_PARALLEL_SIZE * _DATA_PARALLEL_SIZE (${_TENSOR_PARALLEL_SIZE} * ${_DATA_PARALLEL_SIZE} = ${MESH}) must equal _NODES * _RANKS_PER_NODE (${_NODES} * ${_RANKS_PER_NODE} = ${WORLD})."
       exit 1
     fi
@@ -209,9 +268,9 @@ if [ -n "${_CLUSTER:-}" ]; then
       ;;
   esac
   case "${_WORKLOAD}" in
-    hf-datasets-pytorch-lightning|ray-data-ray-train-pytorch) ;;
+    hf-datasets-pytorch-lightning|ray-data-ray-train-pytorch|torchtitan) ;;
     *)
-      echo "ERROR: shared-cluster mode requires _WORKLOAD=hf-datasets-pytorch-lightning or ray-data-ray-train-pytorch (got '${_WORKLOAD}')."; exit 1
+      echo "ERROR: shared-cluster mode requires _WORKLOAD=hf-datasets-pytorch-lightning, ray-data-ray-train-pytorch or torchtitan (got '${_WORKLOAD}')."; exit 1
       ;;
   esac
   if ! [[ "${_BUCKET_TYPE}" =~ ^(regional|zonal|hns)$ ]]; then
@@ -245,9 +304,12 @@ if [ -n "${_CLUSTER:-}" ]; then
     seed_tolerations_json "${_SEED_TOLERATIONS}" || exit 1
   fi
   if [ "${ACCELERATOR}" = "tpu" ]; then
-    if [ "${_WORKLOAD}" != "ray-data-ray-train-pytorch" ]; then
-      echo "ERROR: _ACCELERATOR=tpu requires _WORKLOAD=ray-data-ray-train-pytorch (got '${_WORKLOAD}')."; exit 1
-    fi
+    case "${_WORKLOAD}" in
+      ray-data-ray-train-pytorch|torchtitan) ;;
+      *)
+        echo "ERROR: _ACCELERATOR=tpu requires _WORKLOAD=ray-data-ray-train-pytorch or torchtitan (got '${_WORKLOAD}')."; exit 1
+        ;;
+    esac
     if [ -z "${_TPU_ACCELERATOR:-}" ]; then
       echo "ERROR: _TPU_ACCELERATOR is required when _ACCELERATOR=tpu."; exit 1
     fi
@@ -274,12 +336,10 @@ if [ -n "${_CLUSTER:-}" ]; then
     if [ "${_RANKS_PER_NODE}" -ne "${EXPECTED_TPU_RANKS}" ]; then
       echo "ERROR: _RANKS_PER_NODE (${_RANKS_PER_NODE}) must equal 2 * _TPU_CHIPS_PER_NODE (${EXPECTED_TPU_RANKS}) when _ACCELERATOR=tpu."; exit 1
     fi
-    case "${_TRAINING_STRATEGY:-ddp}" in
-      fsdp_sharded) ;;
-      *)
-        echo "ERROR: _ACCELERATOR=tpu supports _TRAINING_STRATEGY=fsdp_sharded (got '${_TRAINING_STRATEGY:-ddp}')."; exit 1
-        ;;
-    esac
+    # TorchTitan's strategies were validated with the workload above.
+    if [ "${_WORKLOAD}" != "torchtitan" ] && [ "${_TRAINING_STRATEGY:-ddp}" != "fsdp_sharded" ]; then
+      echo "ERROR: _ACCELERATOR=tpu supports _TRAINING_STRATEGY=fsdp_sharded (got '${_TRAINING_STRATEGY:-ddp}')."; exit 1
+    fi
     if [ -n "${_GPU_RDMA_CLAIM_TEMPLATE:-}" ]; then
       echo "ERROR: _GPU_RDMA_CLAIM_TEMPLATE must be empty when _ACCELERATOR=tpu (got '${_GPU_RDMA_CLAIM_TEMPLATE}')."; exit 1
     fi

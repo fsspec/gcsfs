@@ -62,6 +62,14 @@ case "${_WORKLOAD}" in
     MIN_WRITE_DATAPOINTS=0
     MIN_RESTORE_DATAPOINTS=0
     ;;
+  torchtitan)
+    # One series per model and accelerator. The model comes from
+    # _TORCHTITAN_MODEL, else the preset name, else the chart default.
+    TORCHTITAN_MODEL_NAME="${_TORCHTITAN_MODEL:-${_TORCHTITAN_PRESET%_*}}"
+    WORKLOAD_ID="torchtitan-${TORCHTITAN_MODEL_NAME:-llama3_70b}-${ACCELERATOR}"
+    PARSER_MODULE=metrics.parsers.hf
+    PROFILE_ARGS=(--require-data-loading-metrics --require-data-wait-metrics)
+    ;;
   *)
     # Preserve 'hf-pytorch-lightning-cpu' as the stable workload_name ID in
     # BigQuery so historical time-series queries remain contiguous across the
