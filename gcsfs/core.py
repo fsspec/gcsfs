@@ -696,6 +696,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 path = path[len(protocol) + 3 :]
             elif path.startswith(protocol + "::"):
                 path = path[len(protocol) + 2 :]
+        # Like ``_split_path``, ignore leading slashes, so that listings are looked
+        # up, cached and invalidated under the "bucket/key" names they contain.
+        path = path.lstrip("/")
         # use of root_marker to make minimum required path, e.g., "/"
         return path or cls.root_marker
 
@@ -847,6 +850,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     async def _get_object(self, path, generation=None):
         """Return object information at the given path."""
+        path = self._strip_protocol(path)
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
 

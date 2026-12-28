@@ -39,6 +39,11 @@ def _seed_tree(fs):
     ]
 
 
+def _list_response(names):
+    """An object listing response, as returned by the JSON API."""
+    return {"items": [{"name": n, "bucket": BUCKET, "size": "1"} for n in names]}
+
+
 class TestDirCacheUpdaterWrite:
     @pytest.mark.asyncio
     async def test_write_with_cached_parent_invalidates_only_immediate_parent(self):
@@ -102,6 +107,47 @@ class TestDirCacheUpdaterRm:
         # ...but an unrelated subtree is preserved.
         assert other in fs.dircache
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("prefix", ["/", "gs:///"])
+    async def test_rm_leading_slash_invalidates_parent_chain(self, prefix):
+        fs = _fs()
+        _seed_tree(fs)
+
+        async def mock_call(*args, **kwargs):
+            return {}, b""
+
+        fs._call = mock_call
+
+        await fs._rm_file(f"{prefix}{BUCKET}/dir/sub/g.txt")
+
+        assert f"{BUCKET}/dir/sub" not in fs.dircache
+        assert f"{BUCKET}/dir" not in fs.dircache
+        assert BUCKET not in fs.dircache
+
+    @pytest.mark.asyncio
+    async def test_rm_recursive_leading_slash(self):
+        """The listing names have no leading slash, so the path must not either."""
+        fs = _fs()
+        deleted = []
+
+        async def mock_call(method, path, *args, **kwargs):
+            assert method == "GET"
+            name = "dir/f.txt"
+            if path == "b/{}/o" and name.startswith(kwargs.get("prefix") or ""):
+                return _list_response([name])
+            raise FileNotFoundError(args)
+
+        async def mock_delete_files(files, *args, **kwargs):
+            deleted.extend(files)
+            return files
+
+        fs._call = mock_call
+        fs._delete_files = mock_delete_files
+
+        await fs._rm(f"/{BUCKET}/dir", recursive=True)
+
+        assert f"{BUCKET}/dir/f.txt" in deleted
+
 
 class TestDirCacheUpdaterMv:
     @pytest.mark.asyncio
@@ -152,3 +198,106 @@ class TestDirCacheUpdaterMkdirRmdir:
 
         # The root cache must be invalidated because a bucket was removed
         assert "" not in fs.dircache
+
+
+class TestLeadingSlash:
+    @pytest.mark.asyncio
+    async def test_get_object_uses_cached_listing(self):
+        fs = _fs()
+        _seed_tree(fs)
+
+        async def mock_call(*args, **kwargs):
+            raise AssertionError("the cached listing was not used")
+
+        fs._call = mock_call
+
+        info = await fs._get_object(f"/{BUCKET}/dir/f.txt")
+
+        assert info["name"] == f"{BUCKET}/dir/f.txt"
+
+    @pytest.mark.asyncio
+    async def test_cat_keys_match_protocol_paths(self):
+        fs = _fs()
+
+        async def mock_cat_file(path, **kwargs):
+            return b"data"
+
+        fs._cat_file = mock_cat_file
+        expected = {f"{BUCKET}/a": b"data", f"{BUCKET}/b": b"data"}
+
+        for prefix in ("gs://", "/"):
+            paths = [f"{prefix}{BUCKET}/a", f"{prefix}{BUCKET}/b"]
+            assert await fs._cat(paths) == expected
+
+    @pytest.mark.asyncio
+    async def test_glob(self):
+        fs = _fs()
+
+        async def mock_call(*args, **kwargs):
+            return _list_response(["dir/f.txt", "dir/g.txt"])
+
+        fs._call = mock_call
+
+        assert await fs._glob(f"/{BUCKET}/dir/f*") == [f"{BUCKET}/dir/f.txt"]
+
+    @pytest.mark.asyncio
+    async def test_batch_rm_updates_listing(self, monkeypatch):
+        # Without this, STORAGE_EMULATOR_HOST would select single deletes.
+        monkeypatch.setattr(GCSFileSystem, "on_google", True)
+        fs = _fs()
+        names = ["dir/f.txt", "dir/g.txt"]
+
+        async def mock_call(method, *args, **kwargs):
+            if method == "POST":
+                names.remove("dir/f.txt")
+                part = "Content-Type: application/http\n\nHTTP/1.1 204 No Content\n"
+                return (
+                    {"Content-Type": "multipart/mixed; boundary=batch"},
+                    f"--batch\n{part}\n--batch--".encode(),
+                )
+            return _list_response(names)
+
+        fs._call = mock_call
+
+        await fs._ls(f"{BUCKET}/dir")
+        await fs._rm(f"/{BUCKET}/dir/f.txt")
+
+        assert await fs._ls(f"{BUCKET}/dir") == [f"{BUCKET}/dir/g.txt"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", [BUCKET, f"/{BUCKET}"])
+    async def test_rm_bucket(self, path):
+        fs = _fs()
+        calls = []
+
+        async def mock_call(*args, **kwargs):
+            calls.append(args)
+
+        fs._call = mock_call
+
+        await fs._rm(path)
+
+        assert calls == [("DELETE", "b/{}", BUCKET)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", [BUCKET, f"/{BUCKET}"])
+    async def test_rm_bucket_recursive(self, path):
+        fs = _fs()
+        deleted = []
+
+        async def mock_call(method, path, *args, **kwargs):
+            if method == "DELETE":
+                deleted.append(args)
+                return None
+            return _list_response(["f.txt"])
+
+        async def mock_delete_files(files, *args, **kwargs):
+            deleted.extend(files)
+            return files
+
+        fs._call = mock_call
+        fs._delete_files = mock_delete_files
+
+        await fs._rm(path, recursive=True)
+
+        assert deleted == [f"{BUCKET}/f.txt", (BUCKET,)]
