@@ -2212,10 +2212,10 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             await self._write_file_cache_update(rpath)
 
     async def _isdir(self, path):
-
+        # Copy and move use this result to decide whether to append a filename.
         try:
             return (await self._info(path))["type"] == "directory"
-        except OSError:
+        except FileNotFoundError:
             return False
 
     async def _isfile(self, path):

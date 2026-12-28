@@ -214,6 +214,23 @@ _CHILD_ONLY_CACHE = {"cb/a": [_CACHED_A_B]}
 _A_OBJECTS = {"a": b"aaaaa", "a/b": b"bbbbbbb"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation, transfer", [("_copy", "_cp_file"), ("_mv", "_mv_file")]
+)
+async def test_transfer_stops_on_destination_lookup_timeout(operation, transfer):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    fs.dircache["cb"] = [_CACHED_A]
+    call = _fake_call({}, listing_error=TimeoutError("listing timed out"))
+    with (
+        mock.patch.object(fs, "_call", new=call),
+        mock.patch.object(fs, transfer) as transfer_file,
+    ):
+        with pytest.raises(TimeoutError, match="listing timed out"):
+            await getattr(fs, operation)("cb/a", "other/destination")
+        transfer_file.assert_not_awaited()
+
+
 @pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
 @pytest.mark.parametrize(
     "objects, query, dircache, expected",
