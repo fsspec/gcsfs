@@ -1982,6 +1982,30 @@ async def test_get_file_request_missing_hash_raises_not_implemented(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("concurrency", [1, 2])
+async def test_get_file_error_keeps_existing_file(
+    async_gcs, gcs_bucket_mocks, tmp_path, file_path, bucket_layout, concurrency
+):
+    """
+    Tests that a gRPC download that fails before it opens the local file leaves
+    the file already there alone.
+    """
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {"size": len(json_data)}
+        lpath = tmp_path / "output.txt"
+        lpath.write_bytes(b"previous")
+        with pytest.raises(NotImplementedError, match="No md5 checksum"):
+            await async_gcs._get_file(
+                file_path, str(lpath), consistency="md5", concurrency=concurrency
+            )
+
+        assert lpath.read_bytes() == b"previous"
+        mocks["downloader"].download_ranges.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
 async def test_get_file_checksum_mismatch_removes_file(
     async_gcs, gcs_bucket_mocks, tmp_path, file_path, bucket_layout
 ):

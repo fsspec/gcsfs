@@ -45,6 +45,7 @@ from gcsfs.core import (
     _gcp_universe_domain,
     _get_prefetcher_and_cache_config,
     _location,
+    _open_local_file,
     _resolve_generation_match,
     _validate_rm_concurrency,
 )
@@ -3392,7 +3393,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     self._reconcile_grpc_consistency(rpath, details, None, consistency)
                     callback.set_size(None)
                     os.makedirs(lparent, exist_ok=True)
-                    with open(lpath, "wb") as f2:
+                    with _open_local_file(lpath) as f2:
                         await mrd.download_ranges(
                             [(0, 0, f2)],
                             **zb_hns_utils._download_ranges_kwargs(type(mrd)),
@@ -3442,7 +3443,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     os.makedirs(lparent, exist_ok=True)
 
                     offset = 0
-                    with open(lpath, "wb") as f2:
+                    with _open_local_file(lpath) as f2:
                         while offset < size:
                             data = await zb_hns_utils.download_range(
                                 offset=offset,
@@ -3457,17 +3458,12 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                             offset += len(data)
                             callback.relative_update(len(data))
 
-                    if offset != size:
-                        raise aiohttp.ClientError(
-                            f"Expected {size} bytes, but only received {offset} bytes"
-                        )
-                    # Validate before keeping lpath; a failure removes it below.
-                    checker.validate_json_response(details)
-        except Exception as e:
-            # Clean up the corrupted file before raising error
-            if os.path.exists(lpath):
-                os.remove(lpath)
-            raise e
+                        if offset != size:
+                            raise aiohttp.ClientError(
+                                f"Expected {size} bytes, but only received {offset} bytes"
+                            )
+                        # Validate before keeping lpath; a failure removes it.
+                        checker.validate_json_response(details)
         finally:
             await mrd_pool.close()
 

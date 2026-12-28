@@ -36,7 +36,7 @@ from gcsfs.core import GCSFile
 from gcsfs.core import GCSFileSystem as CoreGCSFileSystem
 from gcsfs.credentials import GoogleCredentials
 from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
-from gcsfs.retry import GenerationMismatchError, HttpError
+from gcsfs.retry import ChecksumError, GenerationMismatchError, HttpError
 from gcsfs.tests.conftest import (
     a,
     allfiles,
@@ -6541,6 +6541,80 @@ def test_get_file_generation_conflict(tmp_path, concurrency):
             )
         download.assert_not_called()
     assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.parametrize("status, error", [(404, FileNotFoundError), (403, OSError)])
+def test_get_file_error_keeps_existing_file(tmp_path, concurrency, status, error):
+    """A download that never starts leaves the file already at lpath alone."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    target = tmp_path / "checkpoint"
+    target.write_bytes(b"previous")
+    with mock.patch.object(fs, "_session", mock.MagicMock()) as session:
+        for method in (session.get, session.request):
+            reply = method.return_value.__aenter__.return_value
+            reply.status = status
+            reply.headers = {}
+            reply.read = mock.AsyncMock(return_value=b"denied")
+        with pytest.raises(error):
+            fs.get_file("bucket/model", str(target), concurrency=concurrency)
+    assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_get_file_partial_download_is_removed(tmp_path, concurrency):
+    """Once lpath was opened for writing, a failed download does not stay there."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    fs.MIN_CHUNK_SIZE_FOR_CONCURRENCY = 1
+    target = tmp_path / "checkpoint"
+    target.write_bytes(b"previous")
+    seen = []
+
+    async def cat_file(path, start, end, **kwargs):
+        seen.append(target.read_bytes() != b"previous")
+        if start:
+            raise ValueError("connection broke")
+        return b"x" * (end - start)
+
+    async def read(n):
+        seen.append(target.read_bytes() != b"previous")
+        if len(seen) > 1:
+            raise ValueError("connection broke")
+        return b"xxxx"
+
+    with (
+        mock.patch.object(fs, "_session", mock.MagicMock()) as session,
+        mock.patch.object(fs, "_info", return_value={"size": 8}),
+        mock.patch.object(fs, "_get_threshold_for_disk_reads", return_value=1),
+        mock.patch.object(fs, "_cat_file", side_effect=cat_file),
+    ):
+        reply = session.get.return_value.__aenter__.return_value
+        reply.status = 200
+        reply.headers = {"content-length": "8"}
+        reply.content.read = read
+        with pytest.raises(ValueError, match="connection broke"):
+            fs.get_file(
+                "bucket/model", str(target), concurrency=concurrency, chunk_size=4
+            )
+    assert seen and all(seen)
+    assert not target.exists()
+
+
+def test_get_file_checksum_mismatch_is_removed(tmp_path):
+    """A serial download that fails its checksum does not stay at lpath."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    target = tmp_path / "checkpoint"
+    with (
+        mock.patch("asyncio.sleep", mock.AsyncMock()),
+        mock.patch.object(fs, "_session", mock.MagicMock()) as session,
+    ):
+        reply = session.get.return_value.__aenter__.return_value
+        reply.status = 200
+        reply.headers = {"X-Goog-Hash": "md5=AAAAAAAAAAAAAAAAAAAAAA=="}
+        reply.content.read = mock.AsyncMock(side_effect=[b"data", b""] * 10)
+        with pytest.raises(ChecksumError):
+            fs.get_file("bucket/model", str(target), concurrency=1, consistency="md5")
+    assert not target.exists()
 
 
 def test_url_with_zero_and_invalid_generation():
