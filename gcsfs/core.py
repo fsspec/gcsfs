@@ -2212,11 +2212,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             await self._write_file_cache_update(rpath)
 
     async def _isdir(self, path):
-        # Copy and move use this result to decide whether to append a filename.
+        # Put, copy and move use this to decide whether to append a filename.
         try:
             return (await self._info(path))["type"] == "directory"
-        except FileNotFoundError:
-            return False
+        except OSError as e:
+            # A caller may be allowed to create objects but not list the bucket.
+            if isinstance(e, FileNotFoundError) or str(e).startswith("Forbidden:"):
+                return False
+            raise
 
     async def _isfile(self, path):
         # Unlike fsspec's default, only a missing path means "not a file".
