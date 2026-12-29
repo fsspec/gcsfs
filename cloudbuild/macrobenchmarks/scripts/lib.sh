@@ -481,16 +481,36 @@ helm_uninstall_retry() {
   return 0
 }
 
-# Redact plaintext secret env values (e.g., HF_TOKEN) from `kubectl describe`
-# output, handling both CRD unstructured (`Name:` / `Value:`) and pod-style
-# (`KEY: value`) layouts without touching benign keys like `TopologyKey:`.
+# Redact plaintext env values matching known secret key patterns (e.g.,
+# HF_TOKEN) from `kubectl describe` output, handling both CRD unstructured
+# (`Name:` / `Value:`, including multi-line values) and pod-style (`KEY: value`,
+# case-insensitive) layouts without touching benign keys like `Topology Key:`
+# or `TOKENIZE_BATCH_SIZE`.
 _redact_kubectl_describe_secrets() {
   awk '
-    BEGIN { redact = 0 }
+    BEGIN {
+      redact = 0
+      in_redacted_value = 0
+      val_indent = 0
+      secret_re = "(TOKEN|SECRETS?|PASSWORD|PASSWD|CREDENTIALS?)([^A-Z0-9]|$)|(^|[^A-Z0-9])((API|ACCESS|PRIVATE|SSH|AUTH)[_.-]?KEY|AUTH_HEADER|AUTHORIZATION|BEARER|COOKIE|DSN)([^A-Z0-9]|$)"
+    }
+    in_redacted_value {
+      tmp = $0
+      sub(/[^[:space:]].*/, "", tmp)
+      line_indent = length(tmp)
+      if ((val_indent > 0 && line_indent > 0 && line_indent >= val_indent - 2 && line_indent <= val_indent && $0 ~ /^[[:space:]]+[A-Z][A-Za-z0-9 ]*:([[:space:]]|$)/) ||
+          (val_indent > 0 && line_indent == 0 && $0 ~ /^(Status|Events):([[:space:]]|$)/) ||
+          (val_indent == 0 && $0 ~ /^[A-Z][A-Za-z0-9 ]*:([[:space:]]|$)/)) {
+        in_redacted_value = 0
+      } else {
+        next
+      }
+    }
     /^[[:space:]]*Name:[[:space:]]*/ {
       val = $0
       sub(/^[[:space:]]*Name:[[:space:]]*/, "", val)
-      if (toupper(val) ~ /(HF_TOKEN|API_KEY|PRIVATE_KEY|SECRET_KEY|ACCESS_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)/) {
+      sub(/[[:space:]]+$/, "", val)
+      if (toupper(val) ~ secret_re) {
         redact = 1
       } else {
         redact = 0
@@ -499,8 +519,10 @@ _redact_kubectl_describe_secrets() {
       next
     }
     redact && /^[[:space:]]*Value:[[:space:]]*/ {
+      val_indent = index($0, "V") - 1
       sub(/:[[:space:]]*.*/, ": <REDACTED>")
       redact = 0
+      in_redacted_value = 1
       print
       next
     }
@@ -508,33 +530,44 @@ _redact_kubectl_describe_secrets() {
       if (redact && $0 !~ /^[[:space:]]*$/) {
         redact = 0
       }
-      if ($0 ~ /^[[:space:]]*[A-Za-z0-9_.-]*(HF_TOKEN|API_KEY|PRIVATE_KEY|SECRET_KEY|ACCESS_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Za-z0-9_.-]*:[[:space:]]+[^[:space:]]/) {
-        sub(/:[[:space:]]+.*/, ": <REDACTED>")
+      if ($0 ~ /^[[:space:]]*[A-Za-z0-9_.-]+:[[:space:]]+[^[:space:]]/) {
+        key = $0
+        sub(/^[[:space:]]*/, "", key)
+        sub(/:.*/, "", key)
+        if (toupper(key) ~ secret_re) {
+          sub(/:[[:space:]]+.*/, ": <REDACTED>")
+        }
       }
       print
     }
   '
 }
 
-# Dump bounded, secret-safe diagnostics for a failed or timed-out JobSet
-# before Helm uninstall / cluster teardown removes its pods.
+# Dump bounded diagnostics for a failed or timed-out JobSet before Helm
+# uninstall / cluster teardown removes its pods, redacting known secret env
+# vars from `kubectl describe jobset` and avoiding `kubectl describe pods`.
+# JOBSET_DIAG_TAIL_LINES defaults to 500 lines per container (overridable via
+# environment for tests).
 dump_jobset_diagnostics() {
-  local jobset="$1" pod pods tail_lines="${JOBSET_DIAG_TAIL_LINES:-500}"
-  (kubectl describe jobset "$jobset" 2>&1 || true) | _redact_kubectl_describe_secrets || true
-  kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" -o wide || true
+  local jobset="$1" pod pods
+  local selector="jobset.sigs.k8s.io/jobset-name=${jobset}"
+  local tail_lines="${JOBSET_DIAG_TAIL_LINES:-500}"
+  (kubectl describe jobset "$jobset" --request-timeout=30s 2>&1 || true) \
+    | _redact_kubectl_describe_secrets || true
+  kubectl get pods -l "$selector" -o wide --request-timeout=30s || true
   # Print pod/container status fields without `kubectl describe pods`, which
   # dumps plaintext container env vars (e.g. HF_TOKEN).
-  kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" \
+  kubectl get pods -l "$selector" \
     -o jsonpath='{range .items[*]}Pod: {.metadata.name} phase={.status.phase} reason={.status.reason} message={.status.message}{"\n"}{range .status.conditions[*]}  condition {.type}={.status} ({.reason}: {.message}){"\n"}{end}{range .status.initContainerStatuses[*]}  initContainer={.name} ready={.ready} restarts={.restartCount} state={.state} lastState={.lastState}{"\n"}{end}{range .status.containerStatuses[*]}  container={.name} ready={.ready} restarts={.restartCount} state={.state} lastState={.lastState}{"\n"}{end}{end}' \
-    || true
-  (kubectl get events --sort-by='.lastTimestamp' --field-selector type!=Normal 2>/dev/null || true) \
+    --request-timeout=30s || true
+  (kubectl get events --sort-by='.lastTimestamp' --field-selector type!=Normal --request-timeout=30s 2>/dev/null || true) \
     | grep -F -- "$jobset" | tail -n 100 || true
-  pods=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${jobset}" \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+  pods=$(kubectl get pods -l "$selector" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' --request-timeout=30s 2>/dev/null \
     | LC_ALL=C sort || true)
   while IFS= read -r pod; do
     [ -n "$pod" ] || continue
-    echo "=== Logs for pod ${pod} (last ${tail_lines} lines) ==="
+    echo "=== Logs for pod ${pod} (last ${tail_lines} lines per container) ==="
     kubectl logs "$pod" --all-containers=true --prefix=true --tail="${tail_lines}" --timestamps=true --request-timeout=30s || true
   done <<< "$pods"
 }

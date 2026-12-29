@@ -503,9 +503,10 @@ build-project storage/BigQuery roles from [Prerequisites](#prerequisites):
     `jobsets.jobset.x-k8s.io` and `services`; `create`, `get`, `list`,
     `update`, and `delete` on `configmaps` (Helm stores and updates release
     state in ConfigMaps via `HELM_DRIVER=configmap`, so no Secrets access is
-    needed); plus `get`/`list` on `pods` and `get` on `pods/log`.
-    `check-cluster` fails the build up front when one of these is missing
-    (`pods/log` is only used for diagnostics and is not checked).
+    needed); plus `get`/`list` on `pods`, `get` on `pods/log`, and `list` on
+    `events`. `check-cluster` fails the build up front when one of these is
+    missing (`pods/log` and `events` are only used for diagnostics and are not
+    checked).
   * Optional: `get` on `localqueues.kueue.x-k8s.io`, so `check-cluster` can
     reject a `_KUEUE_QUEUE` that does not exist instead of leaving the JobSet
     suspended until the queue timeout.

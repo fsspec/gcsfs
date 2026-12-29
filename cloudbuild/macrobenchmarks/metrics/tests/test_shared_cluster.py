@@ -144,18 +144,39 @@ case "$*" in
       exit 1
     fi ;;
   "describe jobset "*)
+    if [[ -n "${STUB_DIAG_FAIL:-}" ]]; then
+      echo "Error from server (InternalError): describe jobset failed" >&2
+      exit 1
+    fi
     if [[ -n "${STUB_DESCRIBE_JOBSET:-}" ]]; then
       printf '%s\n' "$STUB_DESCRIBE_JOBSET"
     fi ;;
+  "get pods "*"-o wide"*)
+    if [[ -n "${STUB_DIAG_FAIL:-}" ]]; then
+      echo "Error from server (Forbidden): pods list failed" >&2
+      exit 1
+    fi ;;
   "get pods "*"containerStatuses"*)
+    if [[ -n "${STUB_DIAG_FAIL:-}" ]]; then
+      echo "Error from server (Forbidden): pods status failed" >&2
+      exit 1
+    fi
     if [[ -n "${STUB_POD_STATUS:-}" ]]; then
       printf '%s\n' "$STUB_POD_STATUS"
     fi ;;
   "get pods "*"metadata.name"*)
+    if [[ -n "${STUB_DIAG_FAIL:-}" ]]; then
+      echo "Error from server (Forbidden): pods names failed" >&2
+      exit 1
+    fi
     if [[ -n "${STUB_DIAG_PODS:-}" ]]; then
       printf '%s\n' "$STUB_DIAG_PODS"
     fi ;;
   "get events "*)
+    if [[ -n "${STUB_DIAG_FAIL:-}" ]]; then
+      echo "Error from server (Forbidden): events is forbidden" >&2
+      exit 1
+    fi
     if [[ -n "${STUB_EVENTS:-}" ]]; then
       printf '%s\n' "$STUB_EVENTS"
     fi ;;
@@ -859,8 +880,11 @@ def test_wait_for_jobset_cpu_deadline_caps_run_at_build_budget(env):
     assert "helm uninstall j" not in calls
     assert not any("{.spec.suspend}" in c for c in calls)
     assert not any("{.status.restarts}" in c for c in calls)
-    assert "kubectl describe jobset j" in calls
-    assert "kubectl get pods -l jobset.sigs.k8s.io/jobset-name=j -o wide" in calls
+    assert "kubectl describe jobset j --request-timeout=30s" in calls
+    assert (
+        "kubectl get pods -l jobset.sigs.k8s.io/jobset-name=j -o wide "
+        "--request-timeout=30s" in calls
+    )
     sleeps = [c for c in calls if c == "sleep 30"]
     # 3600s / 30s = 120 ticks; allow +-1 poll around BUILD_DEADLINE_EPOCH.
     assert 119 <= len(sleeps) <= 121, f"expected ~120 polls, got {len(sleeps)}"
@@ -882,7 +906,7 @@ def test_wait_for_jobset_queue_deadline_uninstalls(env):
     assert "Timed out waiting in the queue for JobSet j" in proc.stdout
     assert _failures(env) == ["run-workload"]
     assert "helm uninstall j --cascade=foreground --wait --timeout 10m" in calls
-    assert "kubectl describe jobset j" in calls
+    assert "kubectl describe jobset j --request-timeout=30s" in calls
 
 
 def test_wait_for_jobset_long_queue_then_success(env):
@@ -2436,28 +2460,41 @@ def test_wait_for_jobset_dumps_bounded_pod_diagnostics_before_uninstall(env):
         "export SHARED_CLUSTER=true\nexport BUILD_DEADLINE_EPOCH=20000\n"
     )
     Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:\nfailed:True\n")
+    jobset = "bench-jobset-1"
     proc, calls = _run_lib(
-        "wait_for_jobset j run-workload",
+        f"wait_for_jobset {jobset} run-workload",
         env,
-        STUB_DIAG_PODS="j-workload-0-1\nj-workload-0-0",
+        STUB_DIAG_PODS=f"{jobset}-workload-0-1\n{jobset}-workload-0-0",
         STUB_POD_STATUS=(
-            "Pod: j-workload-0-1 phase=Failed container=workload "
+            f"Pod: {jobset}-workload-0-1 phase=Failed container=workload "
             "state={terminated:{exitCode:137,reason:OOMKilled}}"
         ),
         STUB_EVENTS=(
-            "10s Warning OOMKilling pod/j-workload-0-1 Memory cgroup out of memory\n"
-            "10s Warning BackOff pod/unrelated-tenant-pod Back-off restarting"
+            f"10s Warning OOMKilling pod/{jobset}-workload-0-1 "
+            "Memory cgroup out of memory\n"
+            "10s Warning BackOff job/other-tenant-pod Back-off restarting"
         ),
-        STUB_LOGS_FAIL_POD="j-workload-0-0",
+        STUB_LOGS_FAIL_POD=f"{jobset}-workload-0-0",
     )
 
     assert proc.returncode == 1
     assert _failures(env) == ["run-workload"]
     # Never run `kubectl describe pods`, which dumps plaintext container env vars.
     assert not any(c.startswith("kubectl describe pods") for c in calls)
-    assert "kubectl describe jobset j" in calls
-    assert any("containerStatuses" in c for c in calls)
-    assert any(c.startswith("kubectl get events ") for c in calls)
+    assert f"kubectl describe jobset {jobset} --request-timeout=30s" in calls
+    assert (
+        f"kubectl get pods -l jobset.sigs.k8s.io/jobset-name={jobset} -o wide "
+        "--request-timeout=30s" in calls
+    )
+    assert any("containerStatuses" in c and "--request-timeout=30s" in c for c in calls)
+    assert any(
+        c.startswith("kubectl get events ") and "--request-timeout=30s" in c
+        for c in calls
+    )
+    assert any(
+        "{range .items[*]}{.metadata.name}" in c and "--request-timeout=30s" in c
+        for c in calls
+    )
 
     # Sorted pod order; failing logs on pod 0 must not prevent dumping pod 1.
     log_calls = [c for c in calls if c.startswith("kubectl logs ")]
@@ -2466,21 +2503,23 @@ def test_wait_for_jobset_dumps_bounded_pod_diagnostics_before_uninstall(env):
         "--timestamps=true --request-timeout=30s"
     )
     assert log_calls == [
-        f"kubectl logs j-workload-0-0 {expected_flags}",
-        f"kubectl logs j-workload-0-1 {expected_flags}",
+        f"kubectl logs {jobset}-workload-0-0 {expected_flags}",
+        f"kubectl logs {jobset}-workload-0-1 {expected_flags}",
     ]
-    assert "log-line-from-j-workload-0-1" in proc.stdout
+    assert (
+        f"=== Logs for pod {jobset}-workload-0-1 (last 500 lines per container) ==="
+        in proc.stdout
+    )
+    assert f"log-line-from-{jobset}-workload-0-1" in proc.stdout
     assert "OOMKilled" in proc.stdout
-    assert "pod/j-workload-0-1 Memory cgroup out of memory" in proc.stdout
-    assert "unrelated-tenant-pod" not in proc.stdout
+    assert f"pod/{jobset}-workload-0-1 Memory cgroup out of memory" in proc.stdout
+    assert "other-tenant-pod" not in proc.stdout
 
     # All diagnostics must complete before Helm deletes the pods.
     uninstall_idx = next(
-        i for i, c in enumerate(calls) if c.startswith("helm uninstall j")
+        i for i, c in enumerate(calls) if c.startswith(f"helm uninstall {jobset}")
     )
-    last_log_idx = max(
-        i for i, c in enumerate(calls) if c.startswith("kubectl logs ")
-    )
+    last_log_idx = max(i for i, c in enumerate(calls) if c.startswith("kubectl logs "))
     assert last_log_idx < uninstall_idx
 
 
@@ -2489,33 +2528,125 @@ def test_wait_for_jobset_redacts_secrets_from_describe_jobset(env):
     Path(env["STUB_SEQ"]).write_text("completed:\nfailed:True\n")
     describe_output = "\n".join(
         [
-            "Name:         j",
+            "Name:         bench-jobset-1",
+            "Spec:",
             "  Topology Key: kubernetes.io/hostname",
+            "  Tolerations:",
+            "    Key: nvidia.com/gpu",
             "  Env:",
             "    Name:   HF_TOKEN",
             "    Value:  dummy-hf-token-value",
+            "    Name:   PGPASSWORD",
+            "    Value:  pg-leak-secret",
+            "    Name:   authToken",
+            "    Value:  camel-token-secret",
+            "    Name:   TOKENIZE_BATCH_SIZE",
+            "    Value:  1000",
             "    Name:   MASTER_ADDR",
-            "    Value:  j-workload-0-0",
+            "    Value:  bench-jobset-1-workload-0-0",
+            "    Name:   MULTILINE_PRIVATE_KEY",
+            "    Value:  -----BEGIN KEY-----",
+            "LINE2SECRETBODY",
+            "",
+            "Name: spoofed-column-zero",
+            "-----END KEY-----",
+            "    Name:   HF_TOKEN",
+            "    Value:  second-secret-after-multiline",
+            "    Name:   GOOGLE_CREDENTIALS",
+            "    Value:  {",
+            '  "type": "service_account",',
+            '  "private_key": "json-secret-body"',
+            "}",
+            "  Image: us-docker.pkg.dev/example/token-runner:latest",
+            "  Env:",
             "    Name:   MY_SECRET_KEY",
             "    Value From:",
             "      Secret Key Ref: my-k8s-secret",
             "    API_KEY: top_secret_456",
+            "    api_key: lower_api_secret",
+            "    hf_token: lower_case_leak",
+            "    Password: mixed_case_pass",
+            "    SSH_KEY: ssh_secret_val",
+            "    DB_DSN: postgres://user:pass@host/db",
+            "    TOKENIZE_BATCH_SIZE: 1000",
+            "Events:",
+            "  Warning  BackOff  10s  Back-off restarting",
         ]
     )
     proc, _ = _run_lib(
-        "wait_for_jobset j run-workload",
+        "wait_for_jobset bench-jobset-1 run-workload",
         env,
         STUB_DESCRIBE_JOBSET=describe_output,
     )
 
     assert proc.returncode == 1
     combined = proc.stdout + proc.stderr
-    assert "dummy-hf-token-value" not in combined
-    assert "top_secret_456" not in combined
+    for leaked in (
+        "dummy-hf-token-value",
+        "pg-leak-secret",
+        "camel-token-secret",
+        "LINE2SECRETBODY",
+        "spoofed-column-zero",
+        "-----END KEY-----",
+        "second-secret-after-multiline",
+        "json-secret-body",
+        "top_secret_456",
+        "lower_api_secret",
+        "lower_case_leak",
+        "mixed_case_pass",
+        "ssh_secret_val",
+        "postgres://user:pass@host/db",
+    ):
+        assert leaked not in combined
     assert "<REDACTED>" in combined
-    assert "Value:  j-workload-0-0" in combined
+    assert "Value:  1000" in combined
+    assert "TOKENIZE_BATCH_SIZE: 1000" in combined
+    assert "Value:  bench-jobset-1-workload-0-0" in combined
     assert "Topology Key: kubernetes.io/hostname" in combined
+    assert "Key: nvidia.com/gpu" in combined
+    assert "Image: us-docker.pkg.dev/example/token-runner:latest" in combined
     assert "Secret Key Ref: my-k8s-secret" in combined
+    assert "Back-off restarting" in combined
+
+
+def test_wait_for_jobset_uninstalls_even_when_all_diagnostics_fail(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export SHARED_CLUSTER=true\nexport BUILD_DEADLINE_EPOCH=20000\n"
+    )
+    # Direct ERR-trap check on dump_jobset_diagnostics under set -eE.
+    diag_proc, _ = _run_lib(
+        "set -eE\n"
+        "trap 'echo ERR_TRAP_FIRED >&2' ERR\n"
+        "dump_jobset_diagnostics bench-jobset-1",
+        env,
+        STUB_DIAG_FAIL="1",
+    )
+    assert diag_proc.returncode == 0, diag_proc.stdout + diag_proc.stderr
+    assert "ERR_TRAP_FIRED" not in diag_proc.stderr
+
+    Path(env["STUB_LOG"]).unlink()
+    Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:\nfailed:True\n")
+    proc, calls = _run_lib(
+        "wait_for_jobset bench-jobset-1 run-workload",
+        env,
+        STUB_DIAG_FAIL="1",
+    )
+
+    assert proc.returncode == 1
+    assert _failures(env) == ["run-workload"]
+    assert "kubectl describe jobset bench-jobset-1 --request-timeout=30s" in calls
+    assert any("-o wide --request-timeout=30s" in c for c in calls)
+    assert any("containerStatuses" in c for c in calls)
+    assert any(c.startswith("kubectl get events ") for c in calls)
+    assert any("{range .items[*]}{.metadata.name}" in c for c in calls)
+    uninstall_cmd = (
+        "helm uninstall bench-jobset-1 --cascade=foreground --wait --timeout 10m"
+    )
+    assert uninstall_cmd in calls
+    last_diag_idx = max(
+        i for i, c in enumerate(calls) if "{range .items[*]}{.metadata.name}" in c
+    )
+    assert last_diag_idx < calls.index(uninstall_cmd)
 
 
 def test_wait_for_jobset_timeout_dumps_pod_diagnostics(env):
