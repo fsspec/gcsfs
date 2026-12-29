@@ -102,23 +102,6 @@ class TestDirCacheUpdaterRm:
         # ...but an unrelated subtree is preserved.
         assert other in fs.dircache
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("prefix", ["/", "gs:///"])
-    async def test_rm_leading_slash_invalidates_parent_chain(self, prefix):
-        fs = _fs()
-        _seed_tree(fs)
-
-        async def mock_call(*args, **kwargs):
-            return {}, b""
-
-        fs._call = mock_call
-
-        await fs._rm_file(f"{prefix}{BUCKET}/dir/sub/g.txt")
-
-        assert f"{BUCKET}/dir/sub" not in fs.dircache
-        assert f"{BUCKET}/dir" not in fs.dircache
-        assert BUCKET not in fs.dircache
-
 
 class TestDirCacheUpdaterMv:
     @pytest.mark.asyncio
@@ -169,46 +152,3 @@ class TestDirCacheUpdaterMkdirRmdir:
 
         # The root cache must be invalidated because a bucket was removed
         assert "" not in fs.dircache
-
-
-class TestLeadingSlash:
-    @pytest.mark.asyncio
-    async def test_get_object_uses_cached_listing(self):
-        fs = _fs()
-        _seed_tree(fs)
-
-        async def mock_call(*args, **kwargs):
-            raise AssertionError("the cached listing was not used")
-
-        fs._call = mock_call
-
-        info = await fs._get_object(f"/{BUCKET}/dir/f.txt")
-
-        assert info["name"] == f"{BUCKET}/dir/f.txt"
-
-    @pytest.mark.asyncio
-    async def test_batch_rm_updates_listing(self, monkeypatch):
-        # Without this, STORAGE_EMULATOR_HOST would select single deletes.
-        monkeypatch.setattr(GCSFileSystem, "on_google", True)
-        fs = _fs()
-        items = [
-            {"name": "dir/f.txt", "size": "1"},
-            {"name": "dir/g.txt", "size": "1"},
-        ]
-
-        async def mock_call(method, *args, **kwargs):
-            if method == "POST":
-                del items[0]
-                part = "Content-Type: application/http\n\nHTTP/1.1 204 No Content\n"
-                return (
-                    {"Content-Type": "multipart/mixed; boundary=batch"},
-                    f"--batch\n{part}\n--batch--".encode(),
-                )
-            return {"items": items}
-
-        fs._call = mock_call
-
-        await fs._ls(f"{BUCKET}/dir")
-        await fs._rm(f"/{BUCKET}/dir/f.txt")
-
-        assert await fs._ls(f"{BUCKET}/dir") == [f"{BUCKET}/dir/g.txt"]

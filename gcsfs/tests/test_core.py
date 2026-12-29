@@ -3945,6 +3945,152 @@ def _list_response(names):
     return {"items": [{"name": name, "size": "1"} for name in names]}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path, directory, filename",
+    [
+        ("/b/dir", "b/dir", "f.txt"),
+        ("/b/dir/sub", "b/dir/sub", "g.txt"),
+        ("b/dir", "b/dir", "f.txt"),
+        ("gs:///b/dir/", "b/dir", "f.txt"),
+    ],
+)
+async def test_list_objects_uses_warm_cache(path, directory, filename):
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    entries = [{"name": f"{directory}/{filename}", "type": "file"}]
+    fs.dircache[fs._parent(directory)] = [{"name": directory, "type": "directory"}]
+    fs.dircache[directory] = entries
+
+    with mock.patch.object(fs, "_call", side_effect=AssertionError("cache miss")):
+        assert await fs._list_objects(path) == entries
+        assert await fs._list_objects(path, pageToken=None) == entries
+
+
+@pytest.mark.asyncio
+async def test_list_objects_leading_slash_caches_canonical_path():
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    with mock.patch.object(fs, "_call", return_value=_list_response(["dir/f.txt"])):
+        entries = await fs._list_objects("/b/dir/")
+
+    assert [entry["name"] for entry in entries] == ["b/dir/f.txt"]
+    assert list(fs.dircache) == ["b/dir"]
+    assert fs.dircache["b/dir"] == entries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/b/dir", "b/dir"])
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize(
+    "params", [{"delimiter": ""}, {"delimiter": None}, {"pageToken": "next"}]
+)
+async def test_list_objects_with_api_params_does_not_use_cache(path, warm, params):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    if warm:
+        fs.dircache["b/dir"] = [{"name": "b/dir/sub", "type": "directory"}]
+    cached = dict(fs.dircache)
+    response = _list_response(["dir/sub/g.txt"])
+    with mock.patch.object(fs, "_call", return_value=response):
+        entries = await fs._list_objects(path, **params)
+
+    assert [entry["name"] for entry in entries] == ["b/dir/sub/g.txt"]
+    assert dict(fs.dircache) == cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/b/dir/f.txt#123", "b/dir/f.txt#123"])
+async def test_list_objects_generation_bypasses_warm_cache(path):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True, version_aware=True)
+    live = [{"name": "b/dir/f.txt", "type": "file", "generation": "456"}]
+    fs.dircache["b/dir"] = live
+    with mock.patch.object(
+        fs, "_call", side_effect=[{}, {"name": "dir/f.txt", "generation": "123"}]
+    ) as call:
+        entries = await fs._list_objects(path)
+
+    assert [(entry["name"], entry["generation"]) for entry in entries] == [
+        ("b/dir/f.txt", "123")
+    ]
+    assert call.await_args_list[0].kwargs["versions"] == "true"
+    assert call.await_args_list[1] == mock.call(
+        "GET", "b/{}/o/{}", "b", "dir/f.txt", json_out=True, generation="123"
+    )
+    assert fs.dircache["b/dir"] == live
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["/", "gs:///"])
+async def test_rm_leading_slash_invalidates_parent_chain(prefix):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    fs.dircache[LEADING_SLASH_BUCKET] = [
+        {"name": f"{LEADING_SLASH_BUCKET}/dir", "type": "directory"}
+    ]
+    fs.dircache[f"{LEADING_SLASH_BUCKET}/dir"] = [
+        {"name": f"{LEADING_SLASH_BUCKET}/dir/sub", "type": "directory"},
+        {"name": f"{LEADING_SLASH_BUCKET}/dir/f.txt", "type": "file"},
+    ]
+    fs.dircache[f"{LEADING_SLASH_BUCKET}/dir/sub"] = [
+        {"name": f"{LEADING_SLASH_BUCKET}/dir/sub/g.txt", "type": "file"}
+    ]
+
+    async def mock_call(*args, **kwargs):
+        return {}, b""
+
+    fs._call = mock_call
+
+    await fs._rm_file(f"{prefix}{LEADING_SLASH_BUCKET}/dir/sub/g.txt")
+
+    assert f"{LEADING_SLASH_BUCKET}/dir/sub" not in fs.dircache
+    assert f"{LEADING_SLASH_BUCKET}/dir" not in fs.dircache
+    assert LEADING_SLASH_BUCKET not in fs.dircache
+
+
+@pytest.mark.asyncio
+async def test_get_object_uses_cached_listing():
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    fs.dircache[f"{LEADING_SLASH_BUCKET}/dir"] = [
+        {"name": f"{LEADING_SLASH_BUCKET}/dir/f.txt", "type": "file"}
+    ]
+
+    async def mock_call(*args, **kwargs):
+        raise AssertionError("the cached listing was not used")
+
+    fs._call = mock_call
+
+    info = await fs._get_object(f"/{LEADING_SLASH_BUCKET}/dir/f.txt")
+
+    assert info["name"] == f"{LEADING_SLASH_BUCKET}/dir/f.txt"
+
+
+@pytest.mark.asyncio
+async def test_batch_rm_updates_listing(monkeypatch):
+    # Without this, STORAGE_EMULATOR_HOST would select single deletes.
+    monkeypatch.setattr(CoreGCSFileSystem, "on_google", True)
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    items = [
+        {"name": "dir/f.txt", "size": "1"},
+        {"name": "dir/g.txt", "size": "1"},
+    ]
+
+    async def mock_call(method, *args, **kwargs):
+        if method == "POST":
+            del items[0]
+            part = "Content-Type: application/http\n\nHTTP/1.1 204 No Content\n"
+            return (
+                {"Content-Type": "multipart/mixed; boundary=batch"},
+                f"--batch\n{part}\n--batch--".encode(),
+            )
+        return {"items": items}
+
+    fs._call = mock_call
+
+    await fs._ls(f"{LEADING_SLASH_BUCKET}/dir")
+    await fs._rm(f"/{LEADING_SLASH_BUCKET}/dir/f.txt")
+
+    assert await fs._ls(f"{LEADING_SLASH_BUCKET}/dir") == [
+        f"{LEADING_SLASH_BUCKET}/dir/g.txt"
+    ]
+
+
 def test_rm_recursive_leading_slash():
     """The listing names have no leading slash, so the path must not either."""
     fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
