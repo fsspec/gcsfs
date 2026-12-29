@@ -2919,15 +2919,30 @@ async def test_append_aaow_advances_offset_for_bytes_memoryview_and_typed_array(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "start_offset, end_offset, payload",
+    "start_offset, end_offset, payload, expected_prefix",
     [
-        pytest.param(1024, 1024, b"x" * 512, id="silent_drop_after_retry"),
-        pytest.param(1024, 512, b"x" * 512, id="rewound_to_persisted_size"),
-        pytest.param(1024, 1280, b"x" * 512, id="shifted_partial_write"),
-        pytest.param(0, 128, b"x" * 512, id="short_first_write"),
+        pytest.param(
+            1024, 1024, b"x" * 512, "Short append", id="silent_drop_after_retry"
+        ),
+        pytest.param(
+            1024, 512, b"x" * 512, "Short append", id="rewound_to_persisted_size"
+        ),
+        pytest.param(
+            1024, 1280, b"x" * 512, "Short append", id="shifted_partial_write"
+        ),
+        pytest.param(0, 128, b"x" * 512, "Short append", id="short_first_write"),
+        pytest.param(
+            1024,
+            2048,
+            b"x" * 512,
+            "Unexpected append offset",
+            id="overshoot_offset",
+        ),
     ],
 )
-async def test_append_aaow_raises_on_short_append(start_offset, end_offset, payload):
+async def test_append_aaow_raises_on_offset_mismatch(
+    start_offset, end_offset, payload, expected_prefix
+):
     writer = mock.MagicMock()
     writer.bucket_name = "test-bucket"
     writer.object_name = "test-obj"
@@ -2938,24 +2953,67 @@ async def test_append_aaow_raises_on_short_append(start_offset, end_offset, payl
 
     writer.append = mock.AsyncMock(side_effect=broken_append)
 
-    with pytest.raises(OSError, match="Short append for test-bucket/test-obj"):
+    with pytest.raises(OSError, match=f"{expected_prefix} for test-bucket/test-obj"):
         await zb_hns_utils.append_aaow(writer, payload)
 
 
 @pytest.mark.asyncio
-async def test_append_aaow_tolerates_non_int_offset_and_empty_payload():
+async def test_append_aaow_tolerates_non_int_offset_and_empty_payload(caplog):
     # Unconfigured MagicMock / bool offset or empty bytes should pass through cleanly.
     for offset_val in (None, True, mock.MagicMock()):
+        caplog.clear()
         writer = mock.MagicMock()
+        writer.bucket_name = "test-bucket"
+        writer.object_name = "test-obj"
         writer.offset = offset_val
         writer.append = mock.AsyncMock()
         data = b"abc"
-        await zb_hns_utils.append_aaow(writer, data)
+        with caplog.at_level(logging.DEBUG, logger="gcsfs"):
+            await zb_hns_utils.append_aaow(writer, data)
         writer.append.assert_awaited_once()
         assert writer.append.await_args.args[0] is data
+        assert "Skipping append offset check" in caplog.text
+
+    # Non-int offset after append also logs a debug message instead of raising.
+    caplog.clear()
+    post_writer = mock.MagicMock()
+    post_writer.bucket_name = "test-bucket"
+    post_writer.object_name = "test-obj"
+    post_writer.offset = 0
+
+    async def set_none_offset(_data):
+        post_writer.offset = None
+
+    post_writer.append = mock.AsyncMock(side_effect=set_none_offset)
+    with caplog.at_level(logging.DEBUG, logger="gcsfs"):
+        await zb_hns_utils.append_aaow(post_writer, b"abc")
+    assert "Skipping post-append offset check" in caplog.text
 
     int_writer = mock.MagicMock()
     int_writer.offset = 10
     int_writer.append = mock.AsyncMock()
     await zb_hns_utils.append_aaow(int_writer, b"")
     int_writer.append.assert_awaited_once_with(b"")
+
+
+@pytest.mark.asyncio
+async def test_append_aaow_handles_uninspectable_payloads():
+    """Payloads raising TypeError, ValueError, or BufferError in memoryview() delegate directly."""
+    released = memoryview(b"abc")
+    released.release()
+
+    class LockedBuffer:
+        def __buffer__(self, flags):
+            raise BufferError("buffer locked")
+
+    class BadBuffer:
+        def __buffer__(self, flags):
+            raise ValueError("invalid buffer")
+
+    for payload in (released, LockedBuffer(), BadBuffer(), object()):
+        writer = mock.MagicMock()
+        writer.offset = 0
+        writer.append = mock.AsyncMock()
+        await zb_hns_utils.append_aaow(writer, payload)
+        writer.append.assert_awaited_once()
+        assert writer.append.await_args.args[0] is payload

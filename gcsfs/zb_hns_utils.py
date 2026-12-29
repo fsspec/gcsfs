@@ -479,35 +479,60 @@ async def close_mrd(mrd):
 
 
 def _byte_length(data):
-    """Return the byte length of ``data`` for buffer-protocol or sized inputs."""
+    """Return the byte length of ``data``, or ``None`` if it cannot be determined."""
     if isinstance(data, (bytes, bytearray)):
         return len(data)
-    if isinstance(data, memoryview):
-        return data.nbytes
     try:
+        if isinstance(data, memoryview):
+            return data.nbytes
         with memoryview(data) as view:
             return view.nbytes
-    except TypeError:
-        return len(data)
+    except (TypeError, ValueError, BufferError):
+        return None
 
 
 async def append_aaow(aaow, data):
-    """Append ``data`` to ``aaow`` and fail fast if the writer offset did not advance.
+    """Append ``data`` to ``aaow`` and fail fast if the writer offset disagrees.
 
     Guards against upstream ``AsyncAppendableObjectWriter.append()`` retries
     that silently drop or shift bytes without raising, across overwrite and
-    append modes.
+    append modes. Raises ``OSError`` if the integer writer offset after
+    ``append()`` does not equal ``offset_before + nbytes``. Skips the check
+    when ``data`` is empty, has no inspectable byte length, or ``aaow.offset``
+    is not a plain ``int``.
     """
     nbytes = _byte_length(data)
     offset_before = getattr(aaow, "offset", None)
-    track_offset = type(offset_before) is int and nbytes > 0
+    track_offset = False
+    if nbytes is not None and nbytes > 0:
+        if type(offset_before) is int:
+            track_offset = True
+        else:
+            logger.debug(
+                "Skipping append offset check for %s/%s: offset has non-int type %s",
+                getattr(aaow, "bucket_name", ""),
+                getattr(aaow, "object_name", ""),
+                type(offset_before).__name__,
+            )
     await aaow.append(data)
     if track_offset:
         offset_after = getattr(aaow, "offset", None)
         expected_offset = offset_before + nbytes
-        if type(offset_after) is int and offset_after != expected_offset:
+        if type(offset_after) is not int:
+            logger.debug(
+                "Skipping post-append offset check for %s/%s: offset has non-int type %s",
+                getattr(aaow, "bucket_name", ""),
+                getattr(aaow, "object_name", ""),
+                type(offset_after).__name__,
+            )
+        elif offset_after != expected_offset:
+            kind = (
+                "Short append"
+                if offset_after < expected_offset
+                else "Unexpected append offset"
+            )
             raise OSError(
-                f"Short append for {getattr(aaow, 'bucket_name', '')}/"
+                f"{kind} for {getattr(aaow, 'bucket_name', '')}/"
                 f"{getattr(aaow, 'object_name', '')}: expected writer offset "
                 f"{expected_offset}, got {offset_after} "
                 f"(started at {offset_before}, appended {nbytes} bytes)"

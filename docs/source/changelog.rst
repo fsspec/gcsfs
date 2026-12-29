@@ -7,6 +7,18 @@ releasing in step with fsspec.
 Unreleased
 ----------
 
+* Zonal/RCU gRPC write paths (``ZonalFile``, ``_put_file()``, ``_pipe_file()``,
+  ``upload_chunk()``, and ``simple_upload()``) now verify that
+  ``AsyncAppendableObjectWriter.offset`` advances by the payload byte length on
+  each append (and remains unchanged across ``ZonalFile.flush()``), raising
+  ``OSError`` and aborting without finalizing on a mismatch.
+* ``ZonalFile.flush()`` now skips redundant flush RPCs when no new bytes were
+  written since the last flush or the writer already reports all bytes as
+  persisted.
+* ``ZonalFile`` now records the first abort cause and chains it from subsequent
+  ``write()``, ``commit()``, and closed or force ``flush()`` calls (raising
+  ``OSError`` on an open aborted stream and refusing to finalize it in
+  ``commit()``, or ``ValueError`` with the abort cause once closed).
 * ``get()`` / ``get_file()`` on Zonal/RCU buckets with ``consistency="crc32c"``
   now validates grown unfinalized downloads, and downloads whose metadata omits
   ``crc32c``, against the MRD stream's ``crc32c`` when
