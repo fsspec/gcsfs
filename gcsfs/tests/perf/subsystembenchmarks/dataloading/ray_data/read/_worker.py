@@ -4,9 +4,11 @@
 (pinned to CPU for host-only feature-column cases). For multi-rank TPU cases,
 Ray starts first with ``RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS=1``; after
 Ray daemons bind their ports, this worker allocates ``MASTER_PORT`` from
-``ports.find_free_port()`` and calls ``set_tpu_launch_env(nnodes=1, ...)`` so
-SliceBuilder ports never collide with Ray's local daemons. Each rank-pinned
-actor then receives the launch keys and ``child_env.rank_env`` explicitly.
+``ports.find_free_port()``, pre-pins non-ephemeral SliceBuilder ports via
+``child_env.pin_single_host_tpu_slicebuilder``, and calls
+``set_tpu_launch_env(nnodes=1, ...)`` so SliceBuilder ports never collide with
+Ray's local daemons or Linux's ephemeral range. Each rank-pinned actor then
+receives the launch keys and ``child_env.rank_env`` explicitly.
 """
 
 from __future__ import annotations
@@ -66,7 +68,7 @@ def _prepare_worker_env(kind: str, world_size: int, *, uses_actors: bool) -> Non
 
 
 def _configure_post_ray_tpu_env(world_size: int) -> None:
-    """Allocate ``MASTER_PORT`` and TorchTPU launch env after Ray daemons bind."""
+    """Allocate ``MASTER_PORT``, pin non-ephemeral SliceBuilder ports, and run TorchTPU launch env."""
     master_port = ports.find_free_port()
     spec = child_env.LaunchSpec(
         kind="tpu",
@@ -77,11 +79,8 @@ def _configure_post_ray_tpu_env(world_size: int) -> None:
     )
     # child_env keeps _RAY_NOSET_TPU_ENV, set before Ray started.
     _apply_env(child_env.child_env(spec))
-    os.environ.setdefault(
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-        ports.tpu_single_host_slicebuilder_addresses(
-            world_size, exclude=(master_port,)
-        ),
+    child_env.pin_single_host_tpu_slicebuilder(
+        os.environ, world_size, exclude=(master_port,)
     )
 
     from torch.tpu import distributed as tpu_distributed

@@ -859,17 +859,28 @@ def _install_fake_tpu_distributed(monkeypatch, fn):
 def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
     tmp_path, monkeypatch
 ):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (32768, 60999))
     monkeypatch.delenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", raising=False)
 
     events = []
+    pre_pinned_slicebuilder: list[tuple[str | None, str | None]] = []
+    run_slicebuilder: list[str | None] = []
 
     def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
+        pre_pinned_slicebuilder.append(
+            (
+                os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"),
+                os.environ.get("MASTER_PORT"),
+            )
+        )
         os.environ["TORCH_TPU_TOPOLOGY"] = "2x2"
-        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = "localhost:30001"
+        # Real TorchTPU preserves TORCH_TPU_SLICEBUILDER_ADDRESSES when already set.
+        os.environ.setdefault("TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:35001")
         events.append(
             (
                 "set_tpu_launch_env",
@@ -914,6 +925,7 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
     def fake_run_in_process(prefix, params, **kw):
         assert isinstance(params, RayDataReadParameters)
         assert params.has_features is False
+        run_slicebuilder.append(os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"))
         events.append(
             (
                 "run",
@@ -951,6 +963,22 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
         ("run", "gs://b/p/", 4, "2x2", "localhost"),
         ("ray_shutdown",),
     ]
+    assert len(pre_pinned_slicebuilder) == 1
+    pinned, master_port_str = pre_pinned_slicebuilder[0]
+    assert pinned is not None
+    assert master_port_str is not None
+    pinned_addrs = pinned.split(",")
+    assert len(pinned_addrs) == 4
+    pinned_ports: set[int] = set()
+    for addr in pinned_addrs:
+        host, port_str = addr.rsplit(":", 1)
+        port = int(port_str)
+        assert host == "localhost"
+        assert not (32768 <= port <= 60999)
+        assert port != int(master_port_str)
+        pinned_ports.add(port)
+    assert len(pinned_ports) == 4
+    assert run_slicebuilder == [pinned]
     assert json.loads(result_file.read_text()) == {
         "durations": [1.1, 1.2],
         "rows": [20, 20],
@@ -967,10 +995,12 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
 def test_isolated_worker_sets_master_for_multi_rank_tpu(
     tmp_path, monkeypatch, split_by_node, world_size
 ):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (32768, 60999))
     # Seed dirty inherited rank/TPU vars (and NOSET_TPU) to prove scrubbing.
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("LOCAL_RANK", "0")
@@ -1019,12 +1049,19 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
         port = int(env_at_run["MASTER_PORT"])
         assert 1 <= port <= 65535
         assert env_at_run.get("TORCH_TPU_TOPOLOGY") == "2x2"
+        addrs = env_at_run["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
+        assert len(addrs) == world_size
+        sb_ports = {int(a.rsplit(":", 1)[1]) for a in addrs}
+        assert len(sb_ports) == world_size
+        assert all(a.startswith("localhost:") for a in addrs)
+        assert all(not (32768 <= p <= 60999) and p != port for p in sb_ports)
         assert env_at_run.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS") == "1"
         assert tpu_calls == [{"nnodes": 1, "nproc_per_node": world_size}]
     else:
         assert "MASTER_ADDR" not in env_at_run
         assert "MASTER_PORT" not in env_at_run
         assert "TORCH_TPU_TOPOLOGY" not in env_at_run
+        assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in env_at_run
         assert "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS" not in env_at_run
         assert tpu_calls == []
 

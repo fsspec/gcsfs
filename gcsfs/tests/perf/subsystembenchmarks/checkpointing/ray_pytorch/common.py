@@ -24,10 +24,7 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     child_env,
     launcher,
 )
-from gcsfs.tests.perf.subsystembenchmarks._common.ports import (
-    find_free_port,
-    tpu_single_host_slicebuilder_addresses,
-)
+from gcsfs.tests.perf.subsystembenchmarks._common.ports import find_free_port
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import cpu_main_path
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._llama_tp import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
@@ -56,7 +53,7 @@ def _apply_env(target_env: Mapping[str, str]) -> None:
 
 
 def _configure_post_ray_tpu_env(world_size: int, master_port: int) -> None:
-    """Apply ``child_env`` with ``master_port`` and TorchTPU launch env after Ray starts."""
+    """Apply ``child_env`` with ``master_port``, pin non-ephemeral SliceBuilder ports, and run TorchTPU launch env."""
     spec = child_env.LaunchSpec(
         kind="tpu",
         world_size=world_size,
@@ -66,9 +63,8 @@ def _configure_post_ray_tpu_env(world_size: int, master_port: int) -> None:
     )
     _apply_env(child_env.child_env(spec))
     os.environ[_RAY_NOSET_TPU_ENV] = "1"
-    os.environ.setdefault(
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-        tpu_single_host_slicebuilder_addresses(world_size, exclude=(master_port,)),
+    child_env.pin_single_host_tpu_slicebuilder(
+        os.environ, world_size, exclude=(master_port,)
     )
 
     from torch.tpu import distributed as tpu_distributed
@@ -146,8 +142,10 @@ def _init_isolated_ray(world_size: int) -> None:
 
     On TPU with ``world_size > 1``, ``RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS=1``
     is set before ``ray.init()`` so the raylet does not mask sibling chips from
-    TorchTPU multi-process workers. ``set_tpu_launch_env`` runs after ``ray.init()``
-    so SliceBuilder ports never collide with Ray daemon ephemeral ports.
+    TorchTPU multi-process workers. After ``ray.init()``,
+    ``_configure_post_ray_tpu_env`` pre-pins non-ephemeral SliceBuilder ports and
+    runs ``set_tpu_launch_env`` so SliceBuilder never collides with Ray daemons or
+    ephemeral ports.
     """
     if ray.is_initialized():
         return

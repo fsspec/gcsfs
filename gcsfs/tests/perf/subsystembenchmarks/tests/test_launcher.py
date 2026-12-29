@@ -418,6 +418,9 @@ def test_launcher_terminates_process_group_on_keyboard_interrupt(on_cpu, monkeyp
 
 
 def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
+
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (32768, 60999))
     recorded: dict = {}
 
     def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
@@ -447,13 +450,14 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
     assert recorded["nproc_per_node"] == 4
     addrs = recorded["slicebuilder_before"].split(",")
     assert len(addrs) == 4
-    from gcsfs.tests.perf.subsystembenchmarks._common import ports
-
-    eph_lo, eph_hi = ports._read_ephemeral_port_range()
+    seen_ports: set[int] = set()
     for addr in addrs:
         host, port_str = addr.rsplit(":", 1)
+        port = int(port_str)
         assert host == "localhost"
-        assert not (eph_lo <= int(port_str) <= eph_hi)
+        assert not (32768 <= port <= 60999)
+        seen_ports.add(port)
+    assert len(seen_ports) == 4
     assert recorded["execv"] == (
         sys.executable,
         [
@@ -469,6 +473,8 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
 
 
 def test_tpu_torchrun_respects_existing_slicebuilder_and_skips_multinode(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
+
     recorded: list[str | None] = []
 
     def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
@@ -481,8 +487,17 @@ def test_tpu_torchrun_respects_existing_slicebuilder_and_skips_multinode(monkeyp
     monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
     monkeypatch.setitem(sys.modules, "torch.tpu.distributed", fake_dist)
     monkeypatch.setattr(os, "execv", lambda *_args: None)
+    monkeypatch.setattr(
+        ports,
+        "pick_non_ephemeral_ports",
+        lambda *_args, **_kwargs: pytest.fail(
+            "must not probe ports when already set or multi-node"
+        ),
+    )
 
-    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:23000,localhost:23001")
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:23000,localhost:23001"
+    )
     _tpu_torchrun.main(["--nnodes", "1", "--nproc-per-node", "2", "--", "-m", "m"])
     assert recorded[-1] == "localhost:23000,localhost:23001"
 

@@ -1,3 +1,4 @@
+import logging
 import socket
 import subprocess
 
@@ -5,7 +6,7 @@ import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks._common import child_env as child_env_mod
-from gcsfs.tests.perf.subsystembenchmarks._common import launcher
+from gcsfs.tests.perf.subsystembenchmarks._common import launcher, ports
 from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (
     CHILD_MARKER_ENV,
     TPU_SLICE_ADDRESSES_ENV,
@@ -13,6 +14,7 @@ from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (
     LaunchSpec,
     NetworkSetupError,
     child_env,
+    pin_single_host_tpu_slicebuilder,
     rank_env,
     tpu_single_host_scrub,
 )
@@ -446,3 +448,54 @@ def test_launcher_reexports_tpu_slice_constants():
 def test_launch_spec_validates_fields(kwargs):
     with pytest.raises(ValueError):
         LaunchSpec(**kwargs)
+
+
+def test_pin_single_host_tpu_slicebuilder_sets_non_ephemeral_ports(monkeypatch):
+    seen_exclude: list[tuple[int, ...]] = []
+
+    def fake_addresses(nproc_per_node, *, exclude=()):
+        seen_exclude.append(tuple(exclude))
+        return ",".join(f"localhost:{22100 + i}" for i in range(nproc_per_node))
+
+    monkeypatch.setattr(ports, "tpu_single_host_slicebuilder_addresses", fake_addresses)
+
+    env: dict[str, str] = {}
+    pin_single_host_tpu_slicebuilder(env, 2, exclude=(29500,))
+    assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:22100,localhost:22101"
+    assert seen_exclude == [(29500,)]
+
+    # Empty or whitespace-only values are treated as unset.
+    whitespace_env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "   "}
+    pin_single_host_tpu_slicebuilder(whitespace_env, 1)
+    assert whitespace_env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:22100"
+
+
+def test_pin_single_host_tpu_slicebuilder_preserves_existing_without_probing(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        ports,
+        "tpu_single_host_slicebuilder_addresses",
+        lambda *_args, **_kwargs: pytest.fail("must not probe when already set"),
+    )
+    env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:23000,localhost:23001"}
+    pin_single_host_tpu_slicebuilder(env, 2)
+    assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:23000,localhost:23001"
+
+
+def test_pin_single_host_tpu_slicebuilder_warns_and_falls_back_on_exhaustion(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (1024, 65535))
+    env: dict[str, str] = {}
+    with caplog.at_level(logging.WARNING):
+        pin_single_host_tpu_slicebuilder(env, 4)
+
+    assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in env
+    assert any("TORCH_TPU_SLICEBUILDER_ADDRESSES" in r.message for r in caplog.records)
+
+
+def test_pin_single_host_tpu_slicebuilder_rejects_non_positive_nproc():
+    env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:23000"}
+    with pytest.raises(ValueError, match=">= 1"):
+        pin_single_host_tpu_slicebuilder(env, 0)

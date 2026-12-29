@@ -148,6 +148,8 @@ def test_wait_for_rcu_layout_polls_until_the_cache_is_reported(
     assert storage_layout_rpc.calls == ["rcu-bkt"] * 3
     assert clock.sleeps == [10, 10]
     assert storage_layout_rpc.closed == 1
+    expected_probes = [("rcu-bkt", True)] if bucket_type == "standard_rcu_z" else []
+    assert storage_layout_rpc.probes == expected_probes
 
 
 def test_wait_for_rcu_layout_times_out_after_ten_minutes(storage_layout_rpc):
@@ -224,7 +226,7 @@ def test_wait_for_rcu_layout_probes_rapid_write_and_retries_501(
     assert attempts == 3
     assert clock.sleeps == [10, 10]
     assert storage_layout_rpc.closed == 1
-    assert invalidated.count("rcu-bkt") >= 2
+    assert invalidated.count("rcu-bkt") == 2
 
 
 def test_wait_for_rcu_layout_probe_times_out_on_persistent_501(
@@ -251,17 +253,30 @@ def test_wait_for_rcu_layout_probe_times_out_on_persistent_501(
     assert storage_layout_rpc.closed == 1
 
 
-def test_wait_for_rcu_layout_skips_probe_for_warm_and_cold(storage_layout_rpc):
-    storage_layout_rpc.responses = (layouts.STANDARD_RCU,)
+@pytest.mark.parametrize(
+    "bucket_type, layout",
+    [
+        ("standard_rcu_warm", layouts.STANDARD_RCU),
+        ("standard_rcu_cold", layouts.STANDARD_RCU),
+        ("hns_rcu_warm", layouts.HIERARCHICAL_RCU),
+        ("hns_rcu_cold", layouts.HIERARCHICAL_RCU),
+    ],
+)
+def test_wait_for_rcu_layout_skips_probe_for_warm_and_cold(
+    storage_layout_rpc, bucket_type, layout
+):
+    storage_layout_rpc.responses = (layout,)
     clock = _Clock()
 
     rcu.wait_for_rcu_layout(
-        "rcu-bkt", "standard_rcu_warm", "proj", sleep=clock.sleep, clock=clock
+        "rcu-bkt", bucket_type, "proj", sleep=clock.sleep, clock=clock
     )
     assert storage_layout_rpc.probes == []
 
 
-def test_probe_rapid_write_uses_zonal_open_and_cleans_up_on_error():
+def test_probe_rapid_write_opens_finalized_root_object_and_cleans_up(caplog):
+    from gcsfs.extended_gcsfs import RapidCacheUltraDisabledError
+
     events = []
 
     class _FakeFile:
@@ -275,12 +290,27 @@ def test_probe_rapid_write_uses_zonal_open_and_cleans_up_on_error():
             events.append(("write", data))
 
     class _FakeFS:
+        def __init__(self, *, grpc_write=True, open_err=None, rm_err=None):
+            self.grpc_write = grpc_write
+            self.open_err = open_err
+            self.rm_err = rm_err
+
+        def _sync_lookup_bucket_layout(self, bucket):
+            return layouts.STANDARD_RCU if self.grpc_write else layouts.STANDARD
+
+        def _uses_grpc_write_path(self, layout):
+            return layout.is_rcu
+
         def open(self, path, mode, *, finalize_on_close=False):
             events.append(("open", path, mode, finalize_on_close))
+            if self.open_err is not None:
+                raise self.open_err
             return _FakeFile()
 
         def rm(self, path):
             events.append(("rm", path))
+            if self.rm_err is not None:
+                raise self.rm_err
 
     rcu._probe_rapid_write(_FakeFS(), "rcu-bkt")
     assert events[0][0] == "open"
@@ -290,16 +320,143 @@ def test_probe_rapid_write_uses_zonal_open_and_cleans_up_on_error():
     assert events[1] == ("write", b"x")
     assert events[2] == ("rm", events[0][1])
 
-    # FileNotFoundError during cleanup after failed open must be suppressed.
-    class _FailingFS:
-        def open(self, _path, _mode, *, finalize_on_close=False):
-            raise RuntimeError("boom")
+    # Non-gRPC write path must fail before open() so HTTP fallback never passes.
+    events.clear()
+    with pytest.raises(RapidCacheUltraDisabledError):
+        rcu._probe_rapid_write(_FakeFS(grpc_write=False), "rcu-bkt")
+    assert events == []
 
-        def rm(self, _path):
-            raise FileNotFoundError("not created")
+    # FileNotFoundError during cleanup after failed open is suppressed quietly.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="write boom"):
+            rcu._probe_rapid_write(
+                _FakeFS(
+                    open_err=RuntimeError("write boom"),
+                    rm_err=FileNotFoundError("not created"),
+                ),
+                "rcu-bkt",
+            )
+    assert caplog.records == []
 
-    with pytest.raises(RuntimeError, match="boom"):
-        rcu._probe_rapid_write(_FailingFS(), "rcu-bkt")
+    # Other cleanup errors log a warning and never mask the primary write error.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="write boom"):
+            rcu._probe_rapid_write(
+                _FakeFS(
+                    open_err=RuntimeError("write boom"),
+                    rm_err=OSError("rm failed"),
+                ),
+                "rcu-bkt",
+            )
+    assert any("rm failed" in rec.message for rec in caplog.records)
+
+    # A cleanup failure after a successful probe logs a warning and still succeeds.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        rcu._probe_rapid_write(_FakeFS(rm_err=OSError("rm transient")), "rcu-bkt")
+    assert any("rm transient" in rec.message for rec in caplog.records)
+
+
+def test_wait_for_rcu_layout_real_open_never_falls_back_to_http_after_rcu_flap(
+    monkeypatch,
+):
+    from google.api_core.exceptions import MethodNotImplemented
+
+    from gcsfs import extended_gcsfs, zb_hns_utils
+
+    # Sequence of GetStorageLayout responses:
+    # 1. Initial poll -> STANDARD_RCU (enters probe)
+    # 2. _rcu_disabled_after_error re-check after 501 -> STANDARD (raises RapidCacheUltraDisabledError)
+    # 3. Re-poll after RapidCacheUltraDisabledError -> STANDARD (still flapping; must NOT probe via HTTP)
+    # 4. Re-poll -> STANDARD_RCU (enters probe again and succeeds via ZonalFile)
+    layout_responses = iter(
+        (
+            layouts.STANDARD_RCU,
+            layouts.STANDARD,
+            layouts.STANDARD,
+            layouts.STANDARD_RCU,
+        )
+    )
+    layout_calls = []
+    aaow_calls = []
+    written = []
+    finalized = []
+    removed = []
+    closed = 0
+
+    async def fake_get_bucket_layout(self, bucket):
+        layout_calls.append(bucket)
+        return next(layout_responses)
+
+    async def fake_get_grpc_client(self):
+        self._grpc_client = object()
+        return self._grpc_client
+
+    async def fake_close_resources(self):
+        nonlocal closed
+        closed += 1
+
+    async def fake_rm(self, path, recursive=False, maxdepth=None):
+        removed.append(path)
+
+    class _FakeAAOW:
+        def __init__(self, bucket, key):
+            self.bucket_name = bucket
+            self.object_name = key
+            self._is_stream_open = True
+
+        async def append(self, data):
+            written.append(bytes(data))
+
+        async def flush(self):
+            pass
+
+        async def close(self, *, finalize_on_close=False):
+            self._is_stream_open = False
+            finalized.append(finalize_on_close)
+
+    async def fake_init_aaow(
+        grpc_client, bucket, key, generation, flush_interval_bytes, **kwargs
+    ):
+        aaow_calls.append((bucket, key, kwargs.get("storage_class")))
+        if len(aaow_calls) == 1:
+            raise MethodNotImplemented("501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED")
+        return _FakeAAOW(bucket, key)
+
+    monkeypatch.setattr(
+        ExtendedGcsFileSystem, "_get_bucket_layout", fake_get_bucket_layout
+    )
+    monkeypatch.setattr(ExtendedGcsFileSystem, "_get_grpc_client", fake_get_grpc_client)
+    monkeypatch.setattr(ExtendedGcsFileSystem, "_close_resources", fake_close_resources)
+    monkeypatch.setattr(ExtendedGcsFileSystem, "_rm", fake_rm)
+    monkeypatch.setattr(zb_hns_utils, "init_aaow", fake_init_aaow)
+    monkeypatch.setattr(
+        extended_gcsfs,
+        "GCSFile",
+        lambda *_args, **_kwargs: pytest.fail(
+            "RCU probe must never fall back to HTTP GCSFile"
+        ),
+    )
+
+    clock = _Clock()
+    rcu.wait_for_rcu_layout(
+        "rcu-bkt", "standard_rcu_z", "proj", sleep=clock.sleep, clock=clock
+    )
+
+    assert layout_calls == ["rcu-bkt"] * 4
+    assert len(aaow_calls) == 2
+    assert all(
+        bkt == "rcu-bkt" and storage_class == "RAPID"
+        for bkt, _key, storage_class in aaow_calls
+    )
+    assert written == [b"x"]
+    assert finalized == [True]
+    assert len(removed) == 2
+    assert all(p.startswith("rcu-bkt/.rcu-ready-probe-") for p in removed)
+    assert clock.sleeps == [10, 10]
+    assert closed == 1
 
 
 class _FakeGCS:

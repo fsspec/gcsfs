@@ -11,7 +11,6 @@ suffix is the cache state reads start from:
 """
 
 import concurrent.futures
-import contextlib
 import logging
 import os
 import time
@@ -89,14 +88,32 @@ def _close(fs):
 
 
 def _probe_rapid_write(fs, bucket):
-    """Verify RAPID appendable writes work on ``bucket`` without HTTP fallback."""
+    """Verify RAPID appendable writes work on ``bucket`` without HTTP fallback.
+
+    Checks that ``fs`` routes writes for ``bucket`` through the gRPC appendable
+    path before opening so a flapped non-RCU layout can never pass the probe via
+    HTTP ``GCSFile``. Cleanup errors are logged rather than raised so they cannot
+    mask a write error or fail an otherwise ready bucket.
+    """
+    from gcsfs.extended_gcsfs import RapidCacheUltraDisabledError
+
+    if not fs._uses_grpc_write_path(fs._sync_lookup_bucket_layout(bucket)):
+        raise RapidCacheUltraDisabledError(
+            f"bucket {bucket!r} is not on the gRPC RAPID write path"
+        )
     probe_path = f"{bucket}/.rcu-ready-probe-{uuid.uuid4().hex}"
     try:
         with fs.open(probe_path, "wb", finalize_on_close=True) as f:
             f.write(b"x")
     finally:
-        with contextlib.suppress(FileNotFoundError):
+        try:
             fs.rm(probe_path)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logging.warning(
+                "could not delete RCU readiness probe %s: %s", probe_path, exc
+            )
 
 
 def wait_for_rcu_layout(
@@ -109,7 +126,14 @@ def wait_for_rcu_layout(
     objects for ``*_rcu_z``. Polls GetStorageLayout every 10 s on a fresh instance,
     checks the bucket's namespace matches the type (HNS for ``hns_rcu_*``), and for
     ``*_rcu_z`` probes a small RAPID write to absorb control-to-data-plane 501
-    propagation lag.
+    propagation lag. The 600 s deadline is shared across layout polling and write
+    probing; if a probe sees ``RapidCacheUltraDisabledError``, the loop returns to
+    layout polling before probing again so writes never fall back to HTTP.
+
+    Raises:
+        TimeoutError: If the bucket does not report a running RCU cache (or, for
+            ``*_rcu_z``, accept a RAPID write) within the shared 600 s budget.
+        ValueError: If the bucket's HNS/flat namespace does not match ``bucket_type``.
     """
     from gcsfs.extended_gcsfs import (
         ExtendedGcsFileSystem,
@@ -117,42 +141,44 @@ def wait_for_rcu_layout(
     )
 
     is_rcu_z = rcu_state(bucket_type) == "z"
+    want_hns = bucket_type.startswith("hns_")
     fs = ExtendedGcsFileSystem(
         project=project, skip_instance_cache=True, rcu_rapid_write=is_rcu_z
     )
     try:
         deadline = clock() + 600
+        layout = None
         while True:
-            fs.invalidate_storage_layout_cache(bucket)
-            layout = fs._sync_lookup_bucket_layout(bucket)
-            if layout.is_rcu:
-                break
-            if clock() >= deadline:
-                raise TimeoutError(
-                    f"bucket {bucket!r} reported no running Rapid Cache Ultra cache "
-                    f"after 600 s (last layout: {layout})"
-                )
-            sleep(10)
-        want_hns = bucket_type.startswith("hns_")
-        if layout.is_hierarchical != want_hns:
-            raise ValueError(
-                f"{bucket_type} needs an {'HNS' if want_hns else 'flat'} RCU bucket, "
-                f"but {bucket!r} is {'HNS' if layout.is_hierarchical else 'flat'}"
-            )
-        if is_rcu_z:
-            while True:
-                try:
-                    _probe_rapid_write(fs, bucket)
-                    break
-                except (MethodNotImplemented, RapidCacheUltraDisabledError) as exc:
-                    if isinstance(exc, RapidCacheUltraDisabledError):
-                        fs.invalidate_storage_layout_cache(bucket)
+            if layout is None or not layout.is_rcu:
+                fs.invalidate_storage_layout_cache(bucket)
+                layout = fs._sync_lookup_bucket_layout(bucket)
+                if not layout.is_rcu:
                     if clock() >= deadline:
                         raise TimeoutError(
-                            f"bucket {bucket!r} RAPID writes not ready after 600 s "
-                            f"(last error: {exc})"
-                        ) from exc
+                            f"bucket {bucket!r} reported no running Rapid Cache Ultra cache "
+                            f"after 600 s (last layout: {layout})"
+                        )
                     sleep(10)
+                    continue
+                if layout.is_hierarchical != want_hns:
+                    raise ValueError(
+                        f"{bucket_type} needs an {'HNS' if want_hns else 'flat'} RCU bucket, "
+                        f"but {bucket!r} is {'HNS' if layout.is_hierarchical else 'flat'}"
+                    )
+            if not is_rcu_z:
+                return
+            try:
+                _probe_rapid_write(fs, bucket)
+                return
+            except (MethodNotImplemented, RapidCacheUltraDisabledError) as exc:
+                if isinstance(exc, RapidCacheUltraDisabledError):
+                    layout = None
+                if clock() >= deadline:
+                    raise TimeoutError(
+                        f"bucket {bucket!r} RAPID writes not ready after 600 s "
+                        f"(last error: {exc})"
+                    ) from exc
+                sleep(10)
     finally:
         _close(fs)
 
