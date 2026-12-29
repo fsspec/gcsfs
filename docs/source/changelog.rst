@@ -30,14 +30,17 @@ Unreleased
   raising ``ValueError`` with ``token="google_default"`` or skipping the default
   credentials with ``token=None``. The default project is still used when no
   ``project`` is given (#483).
-* A leading slash in a path (``/bucket/key``) is now ignored when matching paths
-  with listings. ``rm()`` no longer leaves the deleted object in cached listings,
-  and recursive ``rm()``, ``find()`` and ``glob()`` no longer miss existing
-  objects. Results for such paths, including the keys of the dict returned by
-  ``cat()``, are now named ``bucket/key``, as for ``gs://bucket/key``.
-  This includes deleting a bucket: ``rm()``, ``rmdir()`` and ``rm_file()`` on
-  ``/bucket`` now do what they do for ``gs://bucket``. With extended feature
-  support off, ``rmdir()`` and ``rm_file()`` still ignore both forms (#300).
+* Leading slashes no longer cause stale listings after ``rm()`` or missed
+  objects in recursive calls. Results such as ``cat()`` keys use ``bucket/key``.
+  On ``/bucket``, ``info()`` now reads bucket metadata, ``exists()`` and
+  ``isdir()`` recognize empty buckets, and ``make_bucket_requester_pays()``
+  uses the bucket name. ``rm()`` now attempts bucket deletion, after
+  deleting objects when called with ``recursive=True``. With extended
+  feature support on (the default), ``rmdir()`` and ``rm_file()`` also
+  attempt bucket deletion, and ``mkdir()`` creates a missing bucket or
+  raises HTTP 409 (``HttpError``) for an existing one, with or without
+  ``create_parents=True``. With extended support off, these three
+  methods keep their prior behavior (#300).
 
 2026.12.0
 ---------

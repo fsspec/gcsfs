@@ -50,6 +50,7 @@ from gcsfs.tests.utils import tempdir, tmpfile
 from gcsfs.zb_hns_utils import MAX_PREFETCH_SIZE
 
 TEST_BUCKET = gcsfs.tests.settings.TEST_BUCKET
+LEADING_SLASH_BUCKET = "leading-slash-test-bucket"
 TEST_PROJECT = gcsfs.tests.settings.TEST_PROJECT
 TEST_REQUESTER_PAYS_BUCKET = gcsfs.tests.settings.TEST_REQUESTER_PAYS_BUCKET
 TEST_KMS_KEY = gcsfs.tests.settings.TEST_KMS_KEY
@@ -3937,6 +3938,159 @@ def test_ls_partial_listing_after_full_listing(fs_cls, kwargs, expected):
         calls = mocked.call_count
         assert fs.ls("vb/d") == full
         assert mocked.call_count == calls
+
+
+def _list_response(names):
+    """An object listing response, as returned by the JSON API."""
+    return {"items": [{"name": name, "size": "1"} for name in names]}
+
+
+def test_rm_recursive_leading_slash():
+    """The listing names have no leading slash, so the path must not either."""
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    deleted = []
+
+    async def mock_call(method, path, *args, **kwargs):
+        assert method == "GET"
+        name = "dir/f.txt"
+        if path == "b/{}/o" and name.startswith(kwargs.get("prefix") or ""):
+            return _list_response([name])
+        raise FileNotFoundError(args)
+
+    async def mock_delete_files(files, *args, **kwargs):
+        deleted.extend(files)
+        return files
+
+    fs._call = mock_call
+    fs._delete_files = mock_delete_files
+
+    fs.rm(f"/{LEADING_SLASH_BUCKET}/dir", recursive=True)
+
+    assert f"{LEADING_SLASH_BUCKET}/dir/f.txt" in deleted
+
+
+def test_cat_leading_slash_keys_match_protocol_paths():
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+
+    async def mock_cat_file(path, **kwargs):
+        return b"data"
+
+    fs._cat_file = mock_cat_file
+    expected = {f"{LEADING_SLASH_BUCKET}/{key}": b"data" for key in ("a", "b")}
+
+    for prefix in ("gs://", "/"):
+        paths = [
+            f"{prefix}{LEADING_SLASH_BUCKET}/a",
+            f"{prefix}{LEADING_SLASH_BUCKET}/b",
+        ]
+        assert fs.cat(paths) == expected
+
+
+def test_glob_leading_slash():
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+
+    async def mock_call(*args, **kwargs):
+        return _list_response(["dir/f.txt", "dir/g.txt"])
+
+    fs._call = mock_call
+
+    assert fs.glob(f"/{LEADING_SLASH_BUCKET}/dir/f*") == [
+        f"{LEADING_SLASH_BUCKET}/dir/f.txt"
+    ]
+
+
+@pytest.mark.parametrize("path", [LEADING_SLASH_BUCKET, f"/{LEADING_SLASH_BUCKET}"])
+def test_rm_bucket_leading_slash(path):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    calls = []
+
+    async def mock_call(*args, **kwargs):
+        calls.append(args)
+
+    fs._call = mock_call
+
+    fs.rm(path)
+
+    assert calls == [("DELETE", "b/{}", LEADING_SLASH_BUCKET)]
+
+
+@pytest.mark.parametrize("path", [LEADING_SLASH_BUCKET, f"/{LEADING_SLASH_BUCKET}"])
+def test_rm_bucket_recursive_leading_slash(path):
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    deleted = []
+
+    async def mock_call(method, path, *args, **kwargs):
+        if method == "DELETE":
+            deleted.append(args)
+            return None
+        return _list_response(["f.txt"])
+
+    async def mock_delete_files(files, *args, **kwargs):
+        deleted.extend(files)
+        return files
+
+    fs._call = mock_call
+    fs._delete_files = mock_delete_files
+
+    fs.rm(path, recursive=True)
+
+    assert deleted == [f"{LEADING_SLASH_BUCKET}/f.txt", (LEADING_SLASH_BUCKET,)]
+
+
+@pytest.mark.parametrize("exists", [False, True])
+@pytest.mark.parametrize("kwargs", [{}, {"create_parents": True}])
+def test_mkdir_bucket_leading_slash(exists, kwargs):
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    bucket = LEADING_SLASH_BUCKET
+    extended = isinstance(fs, ExtendedGcsFileSystem)
+
+    async def call(method, path, *args, **kwargs):
+        if (method, path) == ("GET", "b/{}"):
+            assert args == (bucket,)
+            if exists:
+                return {"name": bucket}
+            raise FileNotFoundError(bucket)
+        if (method, path) == ("GET", "b/{}/o"):
+            raise FileNotFoundError(bucket)
+
+        assert (method, path, args) == ("POST", "b", ())
+        assert kwargs["json"] == {"name": bucket}
+        if exists:
+            raise HttpError({"code": 409, "message": "Bucket already exists"})
+        return {"name": bucket}
+
+    with mock.patch.object(fs, "_call", side_effect=call) as mocked:
+        if extended and exists:
+            with pytest.raises(HttpError) as error:
+                fs.mkdir(f"/{bucket}", **kwargs)
+            assert error.value.code == 409
+        elif not extended and not exists and not kwargs:
+            with pytest.raises(FileNotFoundError):
+                fs.mkdir(f"/{bucket}", **kwargs)
+        else:
+            assert fs.mkdir(f"/{bucket}", **kwargs) is None
+
+    posts = [
+        request
+        for request in mocked.await_args_list
+        if request.kwargs.get("method") == "POST"
+    ]
+    expected_post = extended or (not exists and bool(kwargs))
+    assert len(posts) == int(expected_post)
+
+
+def test_info_bucket_leading_slash():
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    metadata = {"name": LEADING_SLASH_BUCKET, "location": "US"}
+
+    with mock.patch.object(fs, "_call", return_value=metadata.copy()) as mocked:
+        assert fs.info(f"/{LEADING_SLASH_BUCKET}") == {
+            **metadata,
+            "size": 0,
+            "type": "directory",
+        }
+
+    mocked.assert_awaited_once_with("GET", "b/{}", LEADING_SLASH_BUCKET, json_out=True)
 
 
 def test_find_maxdepth(gcs):
