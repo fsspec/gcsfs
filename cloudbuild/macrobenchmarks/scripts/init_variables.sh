@@ -86,32 +86,77 @@ case "${_WORKLOAD}" in
       fsdp_sharded|model_parallel_sharded) ;;
       *) echo "ERROR: _WORKLOAD=torchtitan needs _TRAINING_STRATEGY fsdp_sharded or model_parallel_sharded (got '${_TRAINING_STRATEGY}')."; exit 1 ;;
     esac
-    # TorchTitan purges before each save, so it keeps 0 (all) or >= 2.
+    # TorchTitan rejects 1 (it purges before each save). The pipeline-wide
+    # positive-integer check below rejects 0 (keep all), which would also never
+    # measure a checkpoint delete. So TorchTitan runs need >= 2.
     if ! [[ "${_CKPT_TO_KEEP}" =~ ^[0-9]+$ ]] || (( 10#${_CKPT_TO_KEEP} < 2 )); then
       echo "ERROR: _WORKLOAD=torchtitan needs _CKPT_TO_KEEP >= 2 (got '${_CKPT_TO_KEEP}')."; exit 1
     fi
-    case "${_TORCHTITAN_MODEL:-}" in
-      ""|llama3_70b|qwen3_5_397b|deepseek_v3_671b) ;;
-      *) echo "ERROR: _TORCHTITAN_MODEL must be empty, llama3_70b, qwen3_5_397b or deepseek_v3_671b (got '${_TORCHTITAN_MODEL}')."; exit 1 ;;
-    esac
-    case "${_TORCHTITAN_FLAVOR:-}" in
-      ""|70B|debugmodel|397B-A17B|397B-A17B_mm|debugmodel_moe|debugmodel_moe_mm|671B) ;;
-      *) echo "ERROR: _TORCHTITAN_FLAVOR must be empty or a flavor the TorchTitan chart supports (got '${_TORCHTITAN_FLAVOR}')."; exit 1 ;;
-    esac
     if ! [[ "${_TORCHTITAN_SEQ_LEN:-}" =~ ^([1-9][0-9]*)?$ ]]; then
       echo "ERROR: _TORCHTITAN_SEQ_LEN must be empty or a positive integer (got '${_TORCHTITAN_SEQ_LEN}')."; exit 1
     fi
     case "${_TORCHTITAN_PRESET:-}" in
       "") ;;
       qwen3_5_397b_gpu|qwen3_5_397b_tpu|deepseek_v3_671b_gpu)
-        if [ "${_TORCHTITAN_PRESET##*_}" != "${_ACCELERATOR:-cpu}" ]; then
-          echo "ERROR: _TORCHTITAN_PRESET=${_TORCHTITAN_PRESET} does not match _ACCELERATOR=${_ACCELERATOR:-cpu}."; exit 1
+        if [ "${_TORCHTITAN_PRESET##*_}" != "${ACCELERATOR}" ]; then
+          echo "ERROR: _TORCHTITAN_PRESET=${_TORCHTITAN_PRESET} does not match _ACCELERATOR=${ACCELERATOR}."; exit 1
         fi
         ;;
       *) echo "ERROR: _TORCHTITAN_PRESET must be empty, qwen3_5_397b_gpu, qwen3_5_397b_tpu or deepseek_v3_671b_gpu (got '${_TORCHTITAN_PRESET}')."; exit 1 ;;
     esac
-    if [ "${_ACCELERATOR:-cpu}" = "tpu" ] && [ "${_TORCHTITAN_MODEL:-}" = "deepseek_v3_671b" ]; then
-      echo "ERROR: _TORCHTITAN_MODEL=deepseek_v3_671b is only supported with _ACCELERATOR=gpu."; exit 1
+    TORCHTITAN_PRESET_MODEL="${_TORCHTITAN_PRESET%_*}"
+    if [ -n "${_TORCHTITAN_MODEL:-}" ] && [ -n "${TORCHTITAN_PRESET_MODEL}" ] && [ "${_TORCHTITAN_MODEL}" != "${TORCHTITAN_PRESET_MODEL}" ]; then
+      echo "ERROR: _TORCHTITAN_MODEL=${_TORCHTITAN_MODEL} does not match _TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}."; exit 1
+    fi
+    # Mirror the chart's flavor check (torchtitan.validate in _helpers.tpl). An
+    # empty flavor keeps the preset's, else the chart default 70B.
+    TORCHTITAN_MODEL_CHECK="${_TORCHTITAN_MODEL:-${TORCHTITAN_PRESET_MODEL:-llama3_70b}}"
+    case "${ACCELERATOR}:${TORCHTITAN_MODEL_CHECK}" in
+      gpu:llama3_70b|tpu:llama3_70b) TORCHTITAN_FLAVORS="70B debugmodel" ;;
+      gpu:qwen3_5_397b) TORCHTITAN_FLAVORS="397B-A17B_mm debugmodel_moe_mm" ;;
+      tpu:qwen3_5_397b) TORCHTITAN_FLAVORS="397B-A17B debugmodel_moe" ;;
+      gpu:deepseek_v3_671b) TORCHTITAN_FLAVORS="671B debugmodel" ;;
+      tpu:deepseek_v3_671b)
+        echo "ERROR: _TORCHTITAN_MODEL=deepseek_v3_671b is only supported with _ACCELERATOR=gpu."; exit 1 ;;
+      gpu:*|tpu:*)
+        echo "ERROR: _TORCHTITAN_MODEL must be empty, llama3_70b, qwen3_5_397b or deepseek_v3_671b (got '${_TORCHTITAN_MODEL}')."; exit 1 ;;
+      # Shared-cluster validation below rejects other accelerators.
+      *) TORCHTITAN_FLAVORS="" ;;
+    esac
+    TORCHTITAN_FLAVOR_CHECK="${_TORCHTITAN_FLAVOR:-}"
+    if [ -z "${TORCHTITAN_FLAVOR_CHECK}" ] && [ -z "${_TORCHTITAN_PRESET:-}" ]; then
+      TORCHTITAN_FLAVOR_CHECK="70B"
+    fi
+    if [ -n "${TORCHTITAN_FLAVORS}" ] && [ -n "${TORCHTITAN_FLAVOR_CHECK}" ] && [[ " ${TORCHTITAN_FLAVORS} " != *" ${TORCHTITAN_FLAVOR_CHECK} "* ]]; then
+      echo "ERROR: _TORCHTITAN_FLAVOR=${TORCHTITAN_FLAVOR_CHECK} is not a ${TORCHTITAN_MODEL_CHECK} flavor on _ACCELERATOR=${ACCELERATOR} (supported: ${TORCHTITAN_FLAVORS})."; exit 1
+    fi
+    # Every preset uses expert parallelism, which needs model_parallel_sharded.
+    if [ -n "${_TORCHTITAN_PRESET:-}" ] && [ "${_TRAINING_STRATEGY}" != "model_parallel_sharded" ]; then
+      echo "ERROR: _TORCHTITAN_PRESET=${_TORCHTITAN_PRESET} needs _TRAINING_STRATEGY=model_parallel_sharded (its expert parallelism is > 1, got '${_TRAINING_STRATEGY}')."; exit 1
+    fi
+    # The multimodal GPU Qwen3.5 recipes read one sample per microbatch.
+    if [ "${ACCELERATOR}:${TORCHTITAN_MODEL_CHECK}" = "gpu:qwen3_5_397b" ] && [ "${_PER_DEVICE_BATCH}" != "1" ]; then
+      echo "ERROR: _TORCHTITAN_MODEL=qwen3_5_397b on _ACCELERATOR=gpu needs _PER_DEVICE_BATCH=1 (got '${_PER_DEVICE_BATCH}')."; exit 1
+    fi
+    # The launcher stages the tokenizer only from gs://.
+    if [[ "${_MODEL_ID}" != gs://?* ]]; then
+      echo "ERROR: _WORKLOAD=torchtitan needs a gs:// _MODEL_ID with the tokenizer files (got '${_MODEL_ID}')."; exit 1
+    fi
+    if ! [[ "${_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: _WORKLOAD=torchtitan needs a positive _STEPS (got '${_STEPS}')."; exit 1
+    fi
+    # The launcher runs `git fetch --depth 1 origin <ref>`, which needs a
+    # branch, a tag or a full commit SHA.
+    TORCHTITAN_REF="${_TORCHTITAN_REF:-main}"
+    if (( ${#TORCHTITAN_REF} > 128 )) || ! [[ "${TORCHTITAN_REF}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] \
+      || [[ "${TORCHTITAN_REF}" == *..* || "${TORCHTITAN_REF}" == *//* || "${TORCHTITAN_REF}" == */ || "${TORCHTITAN_REF}" == *.lock ]]; then
+      echo "ERROR: _TORCHTITAN_REF must be a git branch, tag or full commit SHA (got '${_TORCHTITAN_REF}')."; exit 1
+    fi
+    if [[ "${TORCHTITAN_REF}" =~ ^[0-9a-f]{7,39}$ ]]; then
+      echo "ERROR: _TORCHTITAN_REF looks like an abbreviated commit SHA, use the full 40-character SHA (got '${_TORCHTITAN_REF}')."; exit 1
+    fi
+    if [ "${ACCELERATOR}" != "tpu" ] && [ "${TORCHTITAN_REF}" != "main" ]; then
+      echo "ERROR: _TORCHTITAN_REF is only supported with _ACCELERATOR=tpu (the GPU recipe installs TorchTitan from its chart's requirements.txt, got '${_TORCHTITAN_REF}')."; exit 1
     fi
     ;;
   *) echo "ERROR: _WORKLOAD must be hf-datasets-pytorch-lightning, ray-data-ray-train-pytorch, torchtitan or adk-agent (got '${_WORKLOAD}')."; exit 1 ;;
@@ -126,6 +171,9 @@ if [ "${_WORKLOAD}" != "torchtitan" ]; then
       echo "ERROR: $key is only supported when _WORKLOAD=torchtitan (got '${val}' with _WORKLOAD=${_WORKLOAD})."; exit 1
     fi
   done
+  if [ "${_TORCHTITAN_REF:-main}" != "main" ]; then
+    echo "ERROR: _TORCHTITAN_REF is only supported when _WORKLOAD=torchtitan (got '${_TORCHTITAN_REF}' with _WORKLOAD=${_WORKLOAD})."; exit 1
+  fi
 fi
 # Validate config before provisioning anything: an unsupported _BUCKET_TYPE
 # silently skips checkpoint-bucket creation, and a non-positive _CHECKPOINT_INTERVAL
@@ -213,14 +261,14 @@ for pair in "_NODES=${_NODES}" "_RANKS_PER_NODE=${_RANKS_PER_NODE}" \
   fi
 done
 # model_parallel mesh must tile the world (TP * DP == nodes * ranks_per_node);
-# fail fast before provisioning. TorchTitan's mesh also has pipeline, context
-# and replicate dimensions (from its preset), so TP * DP only has to divide the
-# world there; TorchTitan validates the full mesh at startup.
+# fail fast before provisioning. A TorchTitan preset can add pipeline, context
+# and replicate dimensions, so with a preset TP * DP only has to divide the
+# world; TorchTitan validates the full mesh at startup.
 case "${_TRAINING_STRATEGY:-ddp}" in
   model_parallel_*)
     WORLD=$(( _NODES * _RANKS_PER_NODE ))
     MESH=$(( _TENSOR_PARALLEL_SIZE * _DATA_PARALLEL_SIZE ))
-    if [ "${_WORKLOAD}" = "torchtitan" ]; then
+    if [ "${_WORKLOAD}" = "torchtitan" ] && [ -n "${_TORCHTITAN_PRESET:-}" ]; then
       if (( WORLD % MESH != 0 )); then
         echo "ERROR: _TENSOR_PARALLEL_SIZE * _DATA_PARALLEL_SIZE (${_TENSOR_PARALLEL_SIZE} * ${_DATA_PARALLEL_SIZE} = ${MESH}) must divide _NODES * _RANKS_PER_NODE (${_NODES} * ${_RANKS_PER_NODE} = ${WORLD})."
         exit 1

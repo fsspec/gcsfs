@@ -28,6 +28,10 @@
   {{- if and .Values.kueueQueue (gt (int .Values.workload.nodes) 1) (lt $ranks $gpusPerNode) -}}
     {{- fail (printf "kueueQueue with workload.nodes > 1 needs full nodes (workload.ranksPerNode=%d is below gpu.gpusPerNode=%d). Kueue topology-aware scheduling packs partial-node pods onto one host and ignores pod anti-affinity" $ranks $gpusPerNode) -}}
   {{- end -}}
+  {{- $declared := include "torchtitan.declaredDuration" . -}}
+  {{- if and $declared (not (regexMatch "^[1-9][0-9]*$" $declared)) -}}
+    {{- fail (printf "declaredDurationMinutes must be empty or a positive integer, got %q" $declared) -}}
+  {{- end -}}
 {{- end -}}
 {{- $nodeSelector := .Values.nodeSelector | default dict -}}
 {{- $zoneKey := "topology.kubernetes.io/zone" -}}
@@ -64,9 +68,9 @@
   {{- if and $prio (not (has $prio (list "medium" "low" "very-low"))) -}}
     {{- fail (printf "tpu.priority must be empty or one of medium, low, very-low (got %q)" $prio) -}}
   {{- end -}}
-  {{- $duration := int (include "torchtitan.declaredDuration" .) -}}
-  {{- if or (lt $duration 1) (gt $duration 180) -}}
-    {{- fail (printf "declaredDurationMinutes or tpu.durationMinutes must be in [1, 180] (the TPU queue limit), got %q" (include "torchtitan.declaredDuration" .)) -}}
+  {{- $declared := include "torchtitan.declaredDuration" . -}}
+  {{- if or (not (regexMatch "^[1-9][0-9]*$" $declared)) (gt (int $declared) 180) -}}
+    {{- fail (printf "declaredDurationMinutes or tpu.durationMinutes must be in [1, 180] (the TPU queue limit), got %q" $declared) -}}
   {{- end -}}
   {{- $topology := include "torchtitan.tpuTopology" . -}}
   {{- if kindIs "map" .Values.tpu.topology -}}
@@ -114,9 +118,10 @@
 {{- end -}}
 {{- end -}}
 
-{{/* Pod label declared-duration-minutes: declaredDurationMinutes, or tpu.durationMinutes on TPU. Empty omits the label. */}}
+{{/* Pod label declared-duration-minutes: declaredDurationMinutes, or tpu.durationMinutes on TPU. Empty or null omits the label. A numeric 0 (from --set) and the string "0" (from --set-string) both render "0". */}}
 {{- define "torchtitan.declaredDuration" -}}
-{{- $declared := .Values.declaredDurationMinutes | default "" | toString -}}
+{{- $raw := .Values.declaredDurationMinutes -}}
+{{- $declared := ternary "" (toString $raw) (kindIs "invalid" $raw) -}}
 {{- if and (not $declared) (eq (toString .Values.accelerator) "tpu") -}}
 {{- $declared = toString .Values.tpu.durationMinutes -}}
 {{- end -}}

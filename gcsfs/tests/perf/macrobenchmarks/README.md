@@ -302,10 +302,11 @@ defaults it to `""` for the same reason.
 
 Default Cloud Build runs (`_CLUSTER` empty) provision ephemeral CPU nodes
 (`c4-standard-192`). Setting `_CLUSTER=<project>/<location>/<cluster>` runs
-`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch` on GPUs
-(`_ACCELERATOR=gpu`), or `ray-data-ray-train-pytorch` on TPUs
-(`_ACCELERATOR=tpu`), on an existing shared cluster (see the Cloud Build
-README).
+`hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `torchtitan`
+on GPUs (`_ACCELERATOR=gpu`), or `ray-data-ray-train-pytorch` or `torchtitan`
+on TPUs (`_ACCELERATOR=tpu`), on an existing shared cluster (see the Cloud
+Build README). `torchtitan` runs only in that mode, as a fresh run without a
+seed checkpoint.
 
 - **Lightning (`hf-datasets-pytorch-lightning`)**: CPU by default
   (`accelerator=cpu`); set `accelerator=gpu` for real GPU training.
@@ -447,6 +448,25 @@ README).
     nodes (`4x4x4`, 128 TensorCores) by default, or 8 nodes (`2x4x4`) with
     `workload.nodes=8`, `workload.dataParallelSize=64` and
     `workload.precisionDtype=bfloat16`.
+  - Chart shared-cluster values (the Cloud Build pipeline sets them in
+    shared-cluster mode): `jobsetLabels` (default `{}`; extra JobSet labels),
+    `declaredDurationMinutes` (default `""`; sets the pod label
+    `declared-duration-minutes` on GPU and TPU, and on TPU falls back to
+    `tpu.durationMinutes`), `tpu.topology` (a `WxHxD` string whose chip count
+    is `workload.nodes` x `tpu.chipsPerNode`, or the default map keyed by
+    `workload.nodes`), `workload.exclusiveNode` (default `false`; when `true`,
+    labels pods `gcsfs-macrobench/exclusive-node` and keeps them off nodes that
+    run another pod with that label, in any namespace) and
+    `workload.overwriteExistingRun` (default `false`; node 0 deletes
+    `<gcsfs.ckptWritePath>/<RUN_ID>` before training, so a JobSet re-admitted
+    after a Kueue eviction starts fresh. `RUN_ID` must be one non-empty path
+    component, and `gcsfs.ckptLoadPath` must not overlap that directory).
+    The `declaredDurationMinutes` value must be a positive integer (and at
+    most 180 on TPU), whether it is passed with `--set` or `--set-string`.
+    The pipeline sets `tpu.torchtitanRef` from `_TORCHTITAN_REF`. Multi-host
+    TPU slices stay in one node pool: with `kueueQueue` the pods request
+    `kueue.x-k8s.io/podset-required-topology`, otherwise the JobSet sets
+    `alpha.jobset.sigs.k8s.io/exclusive-topology`.
 
 ## Layout
 

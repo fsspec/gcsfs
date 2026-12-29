@@ -90,6 +90,10 @@ workload:
   # 8 H200 GPUs per a3-ultragpu-8g node, or 4 tpu7x chips x 2 TensorCores per node.
   ranksPerNode: 8
   singlePodPerNode: true
+  # Label pods gcsfs-macrobench/exclusive-node and keep them off nodes that run
+  # another pod with that label (in any namespace), so concurrent macrobenchmark
+  # runs on a shared cluster never share a node.
+  exclusiveNode: false
   # /dev/shm size (in-memory emptyDir).
   shmSize: "250Gi"
   # Optional node-local cache directory mounted at /workload/cache. Empty avoids

@@ -44,6 +44,26 @@ helm install "$RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   --set workload.gradAccum="${_GRAD_ACCUM}" \
   --set workload.simulatedStepComputeSeconds="${_SIMULATED_STEP_COMPUTE_SECONDS}" \
   --set-string workload.scenario="${_SCENARIO:-}"
+if [ "${_WORKLOAD}" = "torchtitan" ]; then
+  # Record what the chart rendered (after preset and chart defaults) for the
+  # summary row: workload_name, image and global_batch_size.
+  JSONPATH='{range .spec.replicatedJobs[0].template.spec.template.spec.containers[?(@.name=="workload")]}{.image}'
+  for name in TORCHTITAN_MODEL TORCHTITAN_FLAVOR SEQ_LEN PIPELINE_PARALLEL_SIZE DP_REPLICATE_SIZE; do
+    JSONPATH+="{\"|\"}{.env[?(@.name==\"${name}\")].value}"
+  done
+  RENDERED=$(kubectl get jobset "$RUN_ID" -o jsonpath="${JSONPATH}{end}")
+  IFS='|' read -r WORKLOAD_IMAGE TORCHTITAN_MODEL_NAME TORCHTITAN_FLAVOR_NAME RENDERED_SEQ_LEN \
+    TORCHTITAN_PP_SIZE TORCHTITAN_DP_REPLICATE_SIZE <<< "${RENDERED}"
+  # The sequence length names the series only when the run sets it.
+  TORCHTITAN_SEQ_LEN_NAME=""
+  if [ -n "${_TORCHTITAN_SEQ_LEN:-}" ]; then
+    TORCHTITAN_SEQ_LEN_NAME="${RENDERED_SEQ_LEN}"
+  fi
+  for var in WORKLOAD_IMAGE TORCHTITAN_MODEL_NAME TORCHTITAN_FLAVOR_NAME TORCHTITAN_SEQ_LEN_NAME \
+    TORCHTITAN_PP_SIZE TORCHTITAN_DP_REPLICATE_SIZE; do
+    printf 'export %s=%q\n' "${var}" "${!var}" >> "${BUILD_VARS_FILE}"
+  done
+fi
 if ! wait_for_jobset "$RUN_ID" run-workload 2700 "${WORKSPACE_DIR}/start_time.txt"; then
   exit 1
 fi

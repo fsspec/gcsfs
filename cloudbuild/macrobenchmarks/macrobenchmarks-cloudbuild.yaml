@@ -105,6 +105,9 @@ substitutions:
   _TORCHTITAN_FLAVOR: ""
   _TORCHTITAN_SEQ_LEN: ""
   _TORCHTITAN_PRESET: ""
+  # google-pytorch/torchtitan branch, tag or full commit SHA the TPU recipe
+  # clones (_ACCELERATOR=tpu only).
+  _TORCHTITAN_REF: "main"
 # Each step's logic lives in scripts/<step>.sh; the step bodies below are just
 # the env wiring (Cloud Build substitutions reach the scripts as environment
 # variables) plus dependency ordering. See scripts/lib.sh.
@@ -170,6 +173,7 @@ steps:
       - "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR}"
       - "_TORCHTITAN_SEQ_LEN=${_TORCHTITAN_SEQ_LEN}"
       - "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}"
+      - "_TORCHTITAN_REF=${_TORCHTITAN_REF}"
       - "BUILD_TIMEOUT_SECONDS=86400"
     args: ["cloudbuild/macrobenchmarks/scripts/init_variables.sh"]
     waitFor: ["-"]
@@ -294,10 +298,6 @@ steps:
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
       - "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}"
-      - "_TORCHTITAN_MODEL=${_TORCHTITAN_MODEL}"
-      - "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR}"
-      - "_TORCHTITAN_SEQ_LEN=${_TORCHTITAN_SEQ_LEN}"
-      - "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}"
     args: ["cloudbuild/macrobenchmarks/scripts/seed_checkpoint.sh"]
     waitFor: ["rcu-stage", "check-cluster"]
 
@@ -371,6 +371,7 @@ steps:
       - "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR}"
       - "_TORCHTITAN_SEQ_LEN=${_TORCHTITAN_SEQ_LEN}"
       - "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}"
+      - "_TORCHTITAN_REF=${_TORCHTITAN_REF}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
     waitFor: ["rcu-prepare-reads"]
 
@@ -412,9 +413,6 @@ steps:
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
       - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
       - "_ACCELERATOR=${_ACCELERATOR}"
-      - "_TORCHTITAN_MODEL=${_TORCHTITAN_MODEL}"
-      - "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR}"
-      - "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}"
     args: ["cloudbuild/macrobenchmarks/scripts/scrape_metrics.sh"]
     waitFor: ["run-workload"]
 

@@ -198,9 +198,10 @@ Before creating the triggers, set up the following in your GCP project.
 | `_SEED_RANKS_PER_NODE` | `""` | Shared-cluster mode with seeding enabled: ranks per node for `seed-checkpoint`. `_SEED_NODES × _SEED_RANKS_PER_NODE` must equal `_NODES × _RANKS_PER_NODE`. |
 | `_SEED_TOLERATIONS` | `""` | Shared-cluster mode only: optional comma-separated `key=value` taints of the seed CPU node pool (e.g. `example.com/pool=cpu-pool`). Each pair adds an `Equal` / `NoSchedule` toleration to the seed pods only (never the measured run). |
 | `_TORCHTITAN_MODEL` | `""` | `torchtitan` only: `llama3_70b`, `qwen3_5_397b` or `deepseek_v3_671b` (GPU only). Empty keeps the preset's model, else `llama3_70b`. |
-| `_TORCHTITAN_FLAVOR` | `""` | `torchtitan` only: model flavor, such as `70B` or `debugmodel` (the chart checks it against the model and accelerator). Empty keeps the preset's or chart's flavor. |
-| `_TORCHTITAN_SEQ_LEN` | `""` | `torchtitan` only: training sequence length. Empty keeps the preset's or chart's value. |
-| `_TORCHTITAN_PRESET` | `""` | `torchtitan` only: chart model preset `values_<preset>.yaml` (`qwen3_5_397b_gpu`, `qwen3_5_397b_tpu` or `deepseek_v3_671b_gpu`). Its suffix must match `_ACCELERATOR`. |
+| `_TORCHTITAN_FLAVOR` | `""` | `torchtitan` only: model flavor, such as `70B` or `debugmodel`, checked against the model and accelerator. Empty keeps the preset's flavor, else `70B`. |
+| `_TORCHTITAN_SEQ_LEN` | `""` | `torchtitan` only: training sequence length. Empty keeps the preset's or chart's value. When set, it is part of `workload_name` (`-s<seq-len>`). |
+| `_TORCHTITAN_PRESET` | `""` | `torchtitan` only: chart model preset `values_<preset>.yaml` (`qwen3_5_397b_gpu`, `qwen3_5_397b_tpu` or `deepseek_v3_671b_gpu`). Its suffix must match `_ACCELERATOR`, a set `_TORCHTITAN_MODEL` must match its model, and it needs `_TRAINING_STRATEGY=model_parallel_sharded`. Set `_MODEL_ID` to the preset's tokenizer. |
+| `_TORCHTITAN_REF` | `main` | `torchtitan` on TPU only: `google-pytorch/torchtitan` branch, tag or full commit SHA the recipe clones. Must stay `main` on GPU and for other workloads. |
 
 ### Interaction notes
 
@@ -422,28 +423,53 @@ _RUN_SOURCE=manual
 `_WORKLOAD=torchtitan` runs the TorchTitan chart on a shared GPU or TPU
 cluster as a fresh run. Seeding and restore are not supported for it yet.
 
-* **Required settings**: `_CLUSTER`, `_DATASET_PATH`, `_SEED_CHECKPOINT=false`,
-  an empty `_CHECKPOINT_LOAD_PATH`, `_TRAINING_STRATEGY` `fsdp_sharded` or
-  `model_parallel_sharded`, and `_CKPT_TO_KEEP >= 2` (TorchTitan purges before
-  each save). The defaults `ddp` and `1` are rejected.
+* **Required settings**: `_CLUSTER`, `_DATASET_PATH`, a `gs://` `_MODEL_ID`, a
+  positive `_STEPS`, `_SEED_CHECKPOINT=false`, an empty
+  `_CHECKPOINT_LOAD_PATH`, `_TRAINING_STRATEGY` `fsdp_sharded` or
+  `model_parallel_sharded`, and `_CKPT_TO_KEEP >= 2` (TorchTitan rejects `1`
+  because it purges before each save, and the pipeline rejects `0`). The
+  defaults `ddp` and `1` are rejected.
 * **Model**: `_TORCHTITAN_MODEL`, `_TORCHTITAN_FLAVOR`, `_TORCHTITAN_SEQ_LEN`
-  and `_TORCHTITAN_PRESET` select the model. The pipeline's own substitutions
-  (`_NODES`, `_RANKS_PER_NODE`, `_MODEL_ID`, `_TRAINING_STRATEGY`,
-  `_TENSOR_PARALLEL_SIZE`, `_DATA_PARALLEL_SIZE` and `_PER_DEVICE_BATCH`)
-  override a preset's values, so set them to match it. For
-  `model_parallel_sharded`, `init-variables` only checks that
-  `_TENSOR_PARALLEL_SIZE × _DATA_PARALLEL_SIZE` divides the world size, because
-  a preset can add pipeline, context and replicate dimensions. TorchTitan
-  validates the full mesh at startup.
-* **Tokenizer**: `_MODEL_ID` is the `gs://` directory of the tokenizer files.
-  The `debugmodel` flavors need a 2048-token tokenizer such as TorchTitan's
-  `tests/assets/tokenizer`.
-* **Eviction**: the pipeline sets `workload.overwriteExistingRun=true`, so a
-  re-admitted JobSet deletes the checkpoints of its evicted attempt and trains
-  all `_STEPS` again.
-* **Results**: rows use `workload_name` `torchtitan-<model>-<flavor>-<accelerator>`
-  (for example `torchtitan-llama3_70b-debugmodel-tpu`). An empty model or
-  flavor uses the preset's, else `llama3_70b` and `70B`.
+  and `_TORCHTITAN_PRESET` select the model. `init-variables` checks the flavor
+  against the model and accelerator (the same lists as the chart), that
+  `_TORCHTITAN_MODEL` matches the preset when both are set, that a preset runs
+  with `model_parallel_sharded` (every preset uses expert parallelism), and
+  that GPU `qwen3_5_397b` (multimodal) runs with `_PER_DEVICE_BATCH=1`. The
+  pipeline's own substitutions (`_NODES`, `_RANKS_PER_NODE`, `_MODEL_ID`,
+  `_TRAINING_STRATEGY`, `_TENSOR_PARALLEL_SIZE`, `_DATA_PARALLEL_SIZE` and
+  `_PER_DEVICE_BATCH`) override a preset's values, so set them to match it.
+  For `model_parallel_sharded`, `_TENSOR_PARALLEL_SIZE × _DATA_PARALLEL_SIZE`
+  must equal the world size, or only divide it with a preset, because a preset
+  can add pipeline, context and replicate dimensions. TorchTitan validates the
+  full mesh at startup.
+* **TorchTitan version**: on TPU, the recipe clones
+  `google-pytorch/torchtitan` at `_TORCHTITAN_REF` (default `main`). Set it to
+  a branch, a tag or a full 40-character commit SHA to pin a known-good
+  commit. The GPU recipe installs TorchTitan from its chart's
+  `requirements.txt`, so `_TORCHTITAN_REF` must stay `main` on GPU.
+* **Tokenizer**: `_MODEL_ID` is the `gs://` directory of the tokenizer files,
+  and it overrides the preset's. The default is the Llama 3.1 tokenizer, so set
+  `_MODEL_ID=gs://huggingface-model-weights/Qwen3.5-397B-A17B` with the
+  `qwen3_5_397b_*` presets and
+  `_MODEL_ID=gs://huggingface-model-weights/DeepSeek-V3.1-Base` with
+  `deepseek_v3_671b_gpu` (the values in the presets). The `debugmodel` flavors
+  need a 2048-token tokenizer such as TorchTitan's `tests/assets/tokenizer`.
+* **Placement**: the pipeline sets `workload.exclusiveNode=true`, so
+  macrobenchmark pods of different runs never share a node. Multi-host TPU
+  slices stay in one node pool (Kueue's
+  `kueue.x-k8s.io/podset-required-topology` with `_KUEUE_QUEUE`, JobSet's
+  `alpha.jobset.sigs.k8s.io/exclusive-topology` without it).
+* **Eviction**: the pipeline sets `workload.overwriteExistingRun=true`, so
+  node 0 of a re-admitted JobSet deletes the checkpoints of its evicted
+  attempt and trains all `_STEPS` again.
+* **Results**: rows use `workload_name`
+  `torchtitan-<model>-<flavor>-<accelerator>`, or
+  `torchtitan-<model>-<flavor>-s<seq-len>-<accelerator>` when
+  `_TORCHTITAN_SEQ_LEN` is set (for example
+  `torchtitan-llama3_70b-debugmodel-tpu`), and record the image the chart ran.
+  `run-workload` reads these from the installed JobSet, so they include the
+  preset's and chart's defaults. `global_batch_size` counts TorchTitan's
+  pipeline microbatches and DP replicate groups as well as the DP shards.
 
 ### Queueing, timeouts, and eviction
 

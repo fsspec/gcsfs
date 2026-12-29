@@ -6,6 +6,7 @@ with stubbed gcloud/kubectl/helm/date/sleep binaries (and rendering the real
 Lightning Helm chart when the helm binary is installed).
 """
 
+import csv
 import os
 import re
 import shutil
@@ -80,6 +81,9 @@ pop_field() {
 }
 
 case "$*" in
+  "get jobset "*TORCHTITAN_FLAVOR*)
+    # $STUB_RENDERED is "<image>|<model>|<flavor>" of the installed JobSet.
+    printf '%s' "${STUB_RENDERED:-}" ;;
   "get jobset "*"{.spec.suspend}"*)
     pop_field suspend "${STUB_SUSPEND_DEFAULT:-}" || exit 1 ;;
   "get jobset "*Completed*)
@@ -2488,6 +2492,20 @@ def test_shared_args_render_torchtitan_chart_on_tpu(env):
     assert env_map["TRAINING_STRATEGY"] == "fsdp_sharded"
     assert env_map["OVERWRITE_EXISTING_RUN"] == "true"
     assert env_map["RUN_ID"].startswith("rel-test-")
+    # Shared mode keeps other macrobenchmark pods off the slice's nodes.
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+    exclusive_terms = [
+        t
+        for t in pod_spec["affinity"]["podAntiAffinity"][
+            "requiredDuringSchedulingIgnoredDuringExecution"
+        ]
+        if t.get("namespaceSelector") == {}
+    ]
+    assert exclusive_terms[0]["labelSelector"]["matchLabels"] == {
+        "gcsfs-macrobench/exclusive-node": "true"
+    }
+    # Kueue places the slice, so JobSet's own node-pool annotation is absent.
+    assert "annotations" not in jobset["metadata"]
 
 
 def test_shared_args_render_torchtitan_chart_on_gpu(env):
@@ -2539,6 +2557,9 @@ def test_torchtitan_args_add_preset_and_only_set_overrides(env):
         env,
         **{
             **TORCHTITAN_TPU_ARGS,
+            "_TRAINING_STRATEGY": "model_parallel_sharded",
+            "_TENSOR_PARALLEL_SIZE": "1",
+            "_DATA_PARALLEL_SIZE": "16",
             "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
             "_TORCHTITAN_FLAVOR": "debugmodel_moe",
             "_TORCHTITAN_SEQ_LEN": "",
@@ -2559,6 +2580,334 @@ def test_torchtitan_args_add_preset_and_only_set_overrides(env):
     assert env_map["TORCHTITAN_MODEL"] == "qwen3_5_397b"
     assert env_map["SEQ_LEN"] == "4096"
     assert env_map["EXPERT_PARALLEL_SIZE"] == "8"
+    # The rendered mesh is one TorchTitan accepts.
+    degrees = _torchtitan_degrees(env_map)
+    assert (degrees.dp_shard, degrees.ep) == (16, 8)
+
+
+# Each preset at its own size, as the pipeline must run it.
+TORCHTITAN_PRESET_RUNS = {
+    "qwen3_5_397b_tpu": dict(
+        _ACCELERATOR="tpu",
+        _NODES="16",
+        _TPU_TOPOLOGY="4x4x4",
+        _TENSOR_PARALLEL_SIZE="1",
+        _DATA_PARALLEL_SIZE="128",
+    ),
+    "qwen3_5_397b_gpu": dict(
+        _ACCELERATOR="gpu",
+        _MACHINE_TYPE="a3-ultragpu-8g",
+        _NODES="12",
+        _TENSOR_PARALLEL_SIZE="2",
+        _DATA_PARALLEL_SIZE="24",
+        _TPU_ACCELERATOR="",
+        _TPU_TOPOLOGY="",
+        _TPU_PRIORITY="",
+    ),
+    "deepseek_v3_671b_gpu": dict(
+        _ACCELERATOR="gpu",
+        _MACHINE_TYPE="a3-ultragpu-8g",
+        _NODES="16",
+        _TENSOR_PARALLEL_SIZE="1",
+        _DATA_PARALLEL_SIZE="32",
+        _TPU_ACCELERATOR="",
+        _TPU_TOPOLOGY="",
+        _TPU_PRIORITY="",
+    ),
+}
+
+
+def _torchtitan_degrees(env_map):
+    common = _torchtitan_common()
+    return common.compute_parallelism_degrees(
+        world_size=int(env_map["WORLD_SIZE"]),
+        training_strategy=env_map["TRAINING_STRATEGY"],
+        tp_size=int(env_map["TENSOR_PARALLEL_SIZE"]),
+        dp_size=int(env_map["DATA_PARALLEL_SIZE"]),
+        dp_replicate_size=int(env_map["DP_REPLICATE_SIZE"]),
+        cp_size=int(env_map["CONTEXT_PARALLEL_SIZE"]),
+        pp_size=int(env_map["PIPELINE_PARALLEL_SIZE"]),
+        ep_size=int(env_map["EXPERT_PARALLEL_SIZE"]),
+    )
+
+
+def _torchtitan_common():
+    import importlib
+    import sys
+
+    if str(TORCHTITAN_CHART) not in sys.path:
+        sys.path.insert(0, str(TORCHTITAN_CHART))
+    return importlib.import_module("torchtitan_common")
+
+
+def _render_torchtitan_preset(env, preset):
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    overrides = {
+        **TORCHTITAN_TPU_ARGS,
+        "_TRAINING_STRATEGY": "model_parallel_sharded",
+        "_TORCHTITAN_PRESET": preset,
+        "_TORCHTITAN_FLAVOR": "",
+        "_TORCHTITAN_SEQ_LEN": "",
+        "_PER_DEVICE_BATCH": "1",
+        "_GRAD_ACCUM": "1",
+        **TORCHTITAN_PRESET_RUNS[preset],
+    }
+    helm_args = _collect_helm_args("shared_workload_helm_args", env, **overrides)
+    return _torchtitan_container_env(_render_torchtitan_jobset(helm_args))
+
+
+@pytest.mark.parametrize(
+    ("preset", "model", "flavor"),
+    [
+        ("qwen3_5_397b_tpu", "qwen3_5_397b", "397B-A17B"),
+        ("qwen3_5_397b_gpu", "qwen3_5_397b", "397B-A17B_mm"),
+        ("deepseek_v3_671b_gpu", "deepseek_v3_671b", "671B"),
+    ],
+)
+def test_torchtitan_presets_render_the_model_and_flavor_run_workload_reads(
+    env, preset, model, flavor
+):
+    # run-workload reads TORCHTITAN_MODEL and TORCHTITAN_FLAVOR from the
+    # installed JobSet, so the preset's values must reach the env, and the
+    # rendered mesh must be one TorchTitan accepts.
+    container, env_map = _render_torchtitan_preset(env, preset)
+    assert (env_map["TORCHTITAN_MODEL"], env_map["TORCHTITAN_FLAVOR"]) == (
+        model,
+        flavor,
+    )
+    pinned = "torch-tpu:0.3.0-rc1@sha256:" if preset.endswith("_tpu") else "26.08-py3@"
+    assert pinned in container["image"]
+    _torchtitan_degrees(env_map)
+
+
+def test_torchtitan_without_preset_renders_the_chart_default_model(env):
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        **{**TORCHTITAN_TPU_ARGS, "_TORCHTITAN_FLAVOR": ""},
+    )
+    _, env_map = _torchtitan_container_env(_render_torchtitan_jobset(helm_args))
+    assert (env_map["TORCHTITAN_MODEL"], env_map["TORCHTITAN_FLAVOR"]) == (
+        "llama3_70b",
+        "70B",
+    )
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected"),
+    [("qwen3_5_397b_gpu", 48), ("deepseek_v3_671b_gpu", 128)],
+)
+def test_global_batch_size_matches_torchtitan_samples_per_step(
+    env, tmp_path, preset, expected
+):
+    from metrics import calculate
+
+    from .test_calculate_summary import _write_data_loading_csv, _write_step_csv
+
+    _, env_map = _render_torchtitan_preset(env, preset)
+    degrees = _torchtitan_degrees(env_map)
+    # BenchmarkMetricsMixin: rows per microbatch * grad accum * pipeline
+    # microbatches * (DP replicate * DP shard).
+    samples_per_step = (
+        int(env_map["PER_DEVICE_TRAIN_BATCH_SIZE"])
+        * int(env_map["GRADIENT_ACCUMULATION_STEPS"])
+        * degrees.pp
+        * degrees.dp_degree
+    )
+    assert samples_per_step == expected
+
+    in_dir = tmp_path / "raw"
+    _write_step_csv(in_dir)
+    _write_data_loading_csv(in_dir)
+    out_file = tmp_path / "summary.csv"
+    calculate.main(
+        [
+            "--run-id",
+            "r",
+            "--workload-name",
+            "torchtitan",
+            "--requirements",
+            "gcsfs==1.0",
+            "--in-dir",
+            str(in_dir),
+            "--out-file",
+            str(out_file),
+            "--require-data-loading-metrics",
+            "--training-strategy",
+            env_map["TRAINING_STRATEGY"],
+            "--nodes",
+            env_map["NNODES"],
+            "--ranks-per-node",
+            env_map["RANKS_PER_NODE"],
+            "--tensor-parallel-size",
+            env_map["TENSOR_PARALLEL_SIZE"],
+            "--data-parallel-size",
+            env_map["DATA_PARALLEL_SIZE"],
+            "--pipeline-parallel-size",
+            env_map["PIPELINE_PARALLEL_SIZE"],
+            "--dp-replicate-size",
+            env_map["DP_REPLICATE_SIZE"],
+            "--per-device-batch",
+            env_map["PER_DEVICE_TRAIN_BATCH_SIZE"],
+            "--grad-accum",
+            env_map["GRADIENT_ACCUMULATION_STEPS"],
+        ]
+    )
+    with open(out_file) as f:
+        assert next(csv.DictReader(f))["global_batch_size"] == str(expected)
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "expected_seq_name"),
+    [("1024", "1024"), ("", "")],
+)
+def test_run_workload_records_the_rendered_torchtitan_fields(
+    env, tmp_path, seq_len, expected_seq_name
+):
+    Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_RUN_VARS)
+    Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:True\n")
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _WORKLOAD="torchtitan",
+        _ACCELERATOR="tpu",
+        _IMAGE="",
+        _SEED_CHECKPOINT="false",
+        _WORKLOAD_TIMEOUT_SECONDS="600",
+        _TPU_ACCELERATOR="tpu7x",
+        _TPU_TOPOLOGY="2x2x1",
+        _TORCHTITAN_PRESET="qwen3_5_397b_tpu",
+        _TORCHTITAN_SEQ_LEN=seq_len,
+        _TORCHTITAN_REF="0123456789abcdef0123456789abcdef01234567",
+        STUB_RENDERED=(
+            "example.com/torch-tpu@sha256:abc|qwen3_5_397b|397B-A17B|1024|2|3"
+        ),
+        STUB_PODS=f"node-a|{_utc(1700000100)}",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (install,) = _calls(calls, "helm install")
+    assert "values_qwen3_5_397b_tpu.yaml" in install
+    assert (
+        "--set-string tpu.torchtitanRef=0123456789abcdef0123456789abcdef01234567"
+        in install
+    )
+    (read,) = _calls(calls, "kubectl get jobset buildid-test -o jsonpath={range")
+    for name in (
+        "TORCHTITAN_MODEL",
+        "TORCHTITAN_FLAVOR",
+        "SEQ_LEN",
+        "PIPELINE_PARALLEL_SIZE",
+        "DP_REPLICATE_SIZE",
+    ):
+        assert f'@.name=="{name}"' in read
+    assert _build_var(env, "WORKLOAD_IMAGE") == "example.com/torch-tpu@sha256:abc"
+    assert _build_var(env, "TORCHTITAN_MODEL_NAME") == "qwen3_5_397b"
+    assert _build_var(env, "TORCHTITAN_FLAVOR_NAME") == "397B-A17B"
+    assert _build_var(env, "TORCHTITAN_SEQ_LEN_NAME") == expected_seq_name
+    assert _build_var(env, "TORCHTITAN_PP_SIZE") == "2"
+    assert _build_var(env, "TORCHTITAN_DP_REPLICATE_SIZE") == "3"
+
+
+def test_run_workload_does_not_record_torchtitan_fields_for_other_workloads(
+    env, tmp_path
+):
+    Path(env["STUB_DATE_FILE"]).write_text("1700000000\n")
+    Path(env["BUILD_VARS_FILE"]).write_text(SHARED_RUN_VARS)
+    Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:True\n")
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _SEED_CHECKPOINT="false",
+        _WORKLOAD_TIMEOUT_SECONDS="600",
+        STUB_PODS=f"node-a|{_utc(1700000100)}",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not [c for c in calls if "TORCHTITAN_FLAVOR" in c]
+    assert _build_var(env, "TORCHTITAN_FLAVOR_NAME") is None
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "ref", "expected"),
+    [
+        ("tpu", None, "main"),
+        ("tpu", "v0.3.0", "v0.3.0"),
+        ("gpu", "main", None),
+    ],
+)
+def test_torchtitan_ref_reaches_the_tpu_chart(env, accelerator, ref, expected):
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    overrides = {**TORCHTITAN_TPU_ARGS}
+    if ref is not None:
+        overrides["_TORCHTITAN_REF"] = ref
+    if accelerator == "gpu":
+        overrides.update(TORCHTITAN_PRESET_RUNS["deepseek_v3_671b_gpu"])
+        overrides.update(_NODES="2", _TORCHTITAN_FLAVOR="70B")
+    helm_args = _collect_helm_args("shared_workload_helm_args", env, **overrides)
+    refs = [a for a in helm_args if a.startswith("tpu.torchtitanRef=")]
+    assert refs == ([f"tpu.torchtitanRef={expected}"] if expected else [])
+    _, env_map = _torchtitan_container_env(_render_torchtitan_jobset(helm_args))
+    assert env_map.get("TPU_TORCHTITAN_REF") == expected
+
+
+@pytest.mark.parametrize(
+    ("overrides", "has_exclusive_topology"),
+    [
+        # A multi-host TPU slice without Kueue relies on JobSet's annotation.
+        ({"_KUEUE_QUEUE": ""}, True),
+        ({"_KUEUE_QUEUE": "tpu-queue"}, False),
+        ({"_KUEUE_QUEUE": "", "_NODES": "1", "_TPU_TOPOLOGY": "2x2x1"}, False),
+    ],
+)
+def test_shared_args_keep_a_tpu_slice_in_one_node_pool(
+    env, overrides, has_exclusive_topology
+):
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args", env, **{**TORCHTITAN_TPU_ARGS, **overrides}
+    )
+    jobset = _render_torchtitan_jobset(helm_args)
+    annotations = jobset["metadata"].get("annotations") or {}
+    assert (
+        annotations.get("alpha.jobset.sigs.k8s.io/exclusive-topology")
+        == "cloud.google.com/gke-nodepool"
+    ) is has_exclusive_topology
+
+
+def test_shared_args_keep_a_partial_gpu_node_exclusive(env):
+    # One partial GPU node: the cross-run anti-affinity is the only thing that
+    # keeps another macrobenchmark pod off the remaining GPUs.
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    helm_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        **{
+            **TORCHTITAN_TPU_ARGS,
+            **TORCHTITAN_PRESET_RUNS["deepseek_v3_671b_gpu"],
+            "_NODES": "1",
+            "_RANKS_PER_NODE": "4",
+            "_TRAINING_STRATEGY": "fsdp_sharded",
+            "_TORCHTITAN_FLAVOR": "debugmodel",
+        },
+    )
+    jobset = _render_torchtitan_jobset(helm_args)
+    pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+    assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
+    assert pod_tmpl["spec"]["affinity"]["podAntiAffinity"][
+        "requiredDuringSchedulingIgnoredDuringExecution"
+    ] == [
+        {
+            "topologyKey": "kubernetes.io/hostname",
+            "namespaceSelector": {},
+            "labelSelector": {
+                "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"}
+            },
+        }
+    ]
+    container, _ = _torchtitan_container_env(jobset)
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 4
 
 
 @pytest.mark.parametrize(
@@ -2586,34 +2935,25 @@ def test_pipeline_wires_torchtitan_substitutions():
     pipeline = _load_pipeline()
     subs = pipeline["substitutions"]
     assert subs["_IMAGE"] == ""
+    assert subs["_TORCHTITAN_REF"] == "main"
     steps = {s["id"]: s for s in pipeline["steps"]}
-    for name, step_ids in {
-        "_TORCHTITAN_MODEL": (
-            "init-variables",
-            "seed-checkpoint",
-            "run-workload",
-            "scrape-metrics",
-        ),
-        "_TORCHTITAN_FLAVOR": (
-            "init-variables",
-            "seed-checkpoint",
-            "run-workload",
-            "scrape-metrics",
-        ),
-        "_TORCHTITAN_SEQ_LEN": ("init-variables", "seed-checkpoint", "run-workload"),
-        "_TORCHTITAN_PRESET": (
-            "init-variables",
-            "seed-checkpoint",
-            "run-workload",
-            "scrape-metrics",
-        ),
-    }.items():
-        assert subs[name] == ""
-        for step_id in step_ids:
+    for name in (
+        "_TORCHTITAN_MODEL",
+        "_TORCHTITAN_FLAVOR",
+        "_TORCHTITAN_SEQ_LEN",
+        "_TORCHTITAN_PRESET",
+        "_TORCHTITAN_REF",
+    ):
+        for step_id in ("init-variables", "run-workload"):
             assert f"{name}=${{{name}}}" in steps[step_id].get("env", []), (
                 name,
                 step_id,
             )
+        # Seeding is rejected for TorchTitan, and scrape-metrics reads what
+        # run-workload recorded from the JobSet.
+        for step_id in ("seed-checkpoint", "scrape-metrics"):
+            keys = {e.split("=", 1)[0] for e in steps[step_id]["env"]}
+            assert name not in keys, (name, step_id)
 
 
 @pytest.fixture
@@ -2648,6 +2988,14 @@ def shared_torchtitan_init_env(shared_tpu_init_env):
             "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
             "_TORCHTITAN_FLAVOR": "debugmodel_moe",
         },
+        {
+            "_TORCHTITAN_MODEL": "qwen3_5_397b",
+            "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
+            "_TORCHTITAN_FLAVOR": "",
+            "_TRAINING_STRATEGY": "model_parallel_sharded",
+            "_TENSOR_PARALLEL_SIZE": "1",
+            "_DATA_PARALLEL_SIZE": "16",
+        },
         # A preset's pipeline dimension makes TP * DP a divisor of the world.
         {
             "_ACCELERATOR": "gpu",
@@ -2659,11 +3007,25 @@ def shared_torchtitan_init_env(shared_tpu_init_env):
             "_TRAINING_STRATEGY": "model_parallel_sharded",
             "_TENSOR_PARALLEL_SIZE": "2",
             "_DATA_PARALLEL_SIZE": "24",
+            "_PER_DEVICE_BATCH": "1",
             "_TORCHTITAN_PRESET": "qwen3_5_397b_gpu",
             "_TORCHTITAN_FLAVOR": "",
         },
+        {
+            "_TORCHTITAN_REF": "0123456789abcdef0123456789abcdef01234567",
+        },
+        {"_TORCHTITAN_REF": "release/v0.3.0"},
     ],
-    ids=["tpu-debug", "keep-3", "tpu-1-node", "tpu-qwen-preset", "gpu-pp-preset"],
+    ids=[
+        "tpu-debug",
+        "keep-3",
+        "tpu-1-node",
+        "tpu-qwen-preset",
+        "tpu-qwen-preset-flavor",
+        "gpu-pp-preset",
+        "full-sha-ref",
+        "branch-ref",
+    ],
 )
 def test_init_shared_accepts_torchtitan(shared_torchtitan_init_env, overrides):
     proc, _ = _run_step("init-variables", shared_torchtitan_init_env, **overrides)
@@ -2688,7 +3050,31 @@ def test_init_shared_accepts_torchtitan(shared_torchtitan_init_env, overrides):
         ),
         ({"_CKPT_TO_KEEP": "1"}, "needs _CKPT_TO_KEEP >= 2"),
         ({"_TORCHTITAN_MODEL": "llama3_8b"}, "_TORCHTITAN_MODEL must be"),
-        ({"_TORCHTITAN_FLAVOR": "8B"}, "_TORCHTITAN_FLAVOR must be"),
+        (
+            {"_TORCHTITAN_FLAVOR": "8B"},
+            "_TORCHTITAN_FLAVOR=8B is not a llama3_70b flavor",
+        ),
+        (
+            {
+                "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
+                "_TORCHTITAN_FLAVOR": "debugmodel_moe_mm",
+            },
+            "_TORCHTITAN_FLAVOR=debugmodel_moe_mm is not a qwen3_5_397b flavor on "
+            "_ACCELERATOR=tpu (supported: 397B-A17B debugmodel_moe)",
+        ),
+        # Without a preset the chart default flavor 70B is not a Qwen flavor.
+        (
+            {"_TORCHTITAN_MODEL": "qwen3_5_397b", "_TORCHTITAN_FLAVOR": ""},
+            "_TORCHTITAN_FLAVOR=70B is not a qwen3_5_397b flavor",
+        ),
+        (
+            {
+                "_TORCHTITAN_MODEL": "llama3_70b",
+                "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
+            },
+            "_TORCHTITAN_MODEL=llama3_70b does not match "
+            "_TORCHTITAN_PRESET=qwen3_5_397b_tpu",
+        ),
         ({"_TORCHTITAN_SEQ_LEN": "0"}, "_TORCHTITAN_SEQ_LEN must be"),
         ({"_TORCHTITAN_PRESET": "llama3_70b_tpu"}, "_TORCHTITAN_PRESET must be"),
         (
@@ -2702,10 +3088,73 @@ def test_init_shared_accepts_torchtitan(shared_torchtitan_init_env, overrides):
         (
             {
                 "_TRAINING_STRATEGY": "model_parallel_sharded",
-                "_TENSOR_PARALLEL_SIZE": "3",
+                "_TENSOR_PARALLEL_SIZE": "4",
                 "_DATA_PARALLEL_SIZE": "2",
             },
+            "must equal _NODES * _RANKS_PER_NODE",
+        ),
+        (
+            {
+                "_TRAINING_STRATEGY": "model_parallel_sharded",
+                "_TENSOR_PARALLEL_SIZE": "3",
+                "_DATA_PARALLEL_SIZE": "2",
+                "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
+                "_TORCHTITAN_FLAVOR": "",
+            },
             "must divide _NODES * _RANKS_PER_NODE",
+        ),
+        # Every preset sets expert parallelism > 1.
+        (
+            {"_TORCHTITAN_PRESET": "qwen3_5_397b_tpu", "_TORCHTITAN_FLAVOR": ""},
+            "_TORCHTITAN_PRESET=qwen3_5_397b_tpu needs "
+            "_TRAINING_STRATEGY=model_parallel_sharded",
+        ),
+        (
+            {
+                "_ACCELERATOR": "gpu",
+                "_TPU_ACCELERATOR": "",
+                "_TPU_TOPOLOGY": "",
+                "_TPU_PRIORITY": "",
+                "_MACHINE_TYPE": "a3-ultragpu-8g",
+                "_NODES": "12",
+                "_TRAINING_STRATEGY": "model_parallel_sharded",
+                "_TENSOR_PARALLEL_SIZE": "2",
+                "_DATA_PARALLEL_SIZE": "24",
+                "_PER_DEVICE_BATCH": "8",
+                "_TORCHTITAN_PRESET": "qwen3_5_397b_gpu",
+                "_TORCHTITAN_FLAVOR": "",
+            },
+            "qwen3_5_397b on _ACCELERATOR=gpu needs _PER_DEVICE_BATCH=1",
+        ),
+        (
+            {
+                "_ACCELERATOR": "gpu",
+                "_TPU_ACCELERATOR": "",
+                "_TPU_TOPOLOGY": "",
+                "_TPU_PRIORITY": "",
+                "_MACHINE_TYPE": "a3-ultragpu-8g",
+                "_TORCHTITAN_MODEL": "deepseek_v3_671b",
+                "_TORCHTITAN_FLAVOR": "",
+            },
+            "_TORCHTITAN_FLAVOR=70B is not a deepseek_v3_671b flavor on "
+            "_ACCELERATOR=gpu",
+        ),
+        ({"_MODEL_ID": "meta-llama/Llama-3.1-8B"}, "needs a gs:// _MODEL_ID"),
+        ({"_MODEL_ID": "gs://"}, "needs a gs:// _MODEL_ID"),
+        ({"_STEPS": "-1"}, "needs a positive _STEPS"),
+        ({"_TORCHTITAN_REF": "dd84642e"}, "use the full 40-character SHA"),
+        ({"_TORCHTITAN_REF": "../main"}, "_TORCHTITAN_REF must be a git branch"),
+        ({"_TORCHTITAN_REF": "main; rm -rf /"}, "_TORCHTITAN_REF must be a git"),
+        (
+            {
+                "_ACCELERATOR": "gpu",
+                "_TPU_ACCELERATOR": "",
+                "_TPU_TOPOLOGY": "",
+                "_TPU_PRIORITY": "",
+                "_MACHINE_TYPE": "a3-ultragpu-8g",
+                "_TORCHTITAN_REF": "v0.3.0",
+            },
+            "_TORCHTITAN_REF is only supported with _ACCELERATOR=tpu",
         ),
         ({"_RANKS_PER_NODE": "4"}, "must equal 2 * _TPU_CHIPS_PER_NODE"),
         ({"_DATASET_PATH": ""}, "needs _DATASET_PATH and _CLUSTER"),
@@ -2747,39 +3196,16 @@ def test_init_rejects_torchtitan_substitutions_for_other_workloads(
     assert f"{name} is only supported when _WORKLOAD=torchtitan" in proc.stdout
 
 
-@pytest.mark.parametrize(
-    ("overrides", "expected_workload_name"),
-    [
-        ({}, "torchtitan-llama3_70b-70B-tpu"),
-        ({"_TORCHTITAN_FLAVOR": "debugmodel"}, "torchtitan-llama3_70b-debugmodel-tpu"),
-        (
-            {"_TORCHTITAN_PRESET": "qwen3_5_397b_tpu"},
-            "torchtitan-qwen3_5_397b-397B-A17B-tpu",
-        ),
-        (
-            {
-                "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
-                "_TORCHTITAN_FLAVOR": "debugmodel_moe",
-            },
-            "torchtitan-qwen3_5_397b-debugmodel_moe-tpu",
-        ),
-        (
-            {"_TORCHTITAN_PRESET": "qwen3_5_397b_gpu", "_ACCELERATOR": "gpu"},
-            "torchtitan-qwen3_5_397b-397B-A17B_mm-gpu",
-        ),
-        (
-            {
-                "_TORCHTITAN_MODEL": "deepseek_v3_671b",
-                "_TORCHTITAN_FLAVOR": "671B",
-                "_ACCELERATOR": "gpu",
-            },
-            "torchtitan-deepseek_v3_671b-671B-gpu",
-        ),
-    ],
-)
-def test_scrape_names_torchtitan_rows_by_model_flavor_and_accelerator(
-    env, tmp_path, overrides, expected_workload_name
-):
+def test_init_rejects_a_torchtitan_ref_for_other_workloads(shared_init_env):
+    proc, _ = _run_step("init-variables", shared_init_env, _TORCHTITAN_REF="v1")
+    assert proc.returncode == 1, proc.stdout
+    assert "_TORCHTITAN_REF is only supported when _WORKLOAD=torchtitan" in proc.stdout
+    # The default ref is fine for every workload.
+    proc, _ = _run_step("init-variables", shared_init_env, _TORCHTITAN_REF="main")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _run_torchtitan_scrape(env, tmp_path, extra_build_vars, **overrides):
     bin_dir = Path(env["PATH"].split(":", 1)[0])
     (bin_dir / "python3").write_text(
         '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
@@ -2797,20 +3223,76 @@ def test_scrape_names_torchtitan_rows_by_model_flavor_and_accelerator(
         "export CHECKPOINT_BUCKET=ckpt-bucket\n"
         "export DATASET_BUCKET=dataset-bucket\n"
         "export RESULTS_BUCKET=results-bucket\n"
-        "export REGION=us-east1\n"
+        "export REGION=us-east1\n" + extra_build_vars
     )
-
-    proc, calls = _run_step(
+    return _run_step(
         "scrape-metrics",
         env,
         **{
             "_WORKLOAD": "torchtitan",
             "_ACCELERATOR": "tpu",
+            "_IMAGE": "",
             "_STEPS": "4",
             "_CHECKPOINT_INTERVAL": "2",
             "_SEED_CHECKPOINT": "false",
             **overrides,
         },
+    )
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "model", "flavor", "seq_len", "expected_workload_name"),
+    [
+        (
+            "tpu",
+            "llama3_70b",
+            "debugmodel",
+            "",
+            "torchtitan-llama3_70b-debugmodel-tpu",
+        ),
+        (
+            "tpu",
+            "llama3_70b",
+            "debugmodel",
+            "1024",
+            "torchtitan-llama3_70b-debugmodel-s1024-tpu",
+        ),
+        (
+            "tpu",
+            "qwen3_5_397b",
+            "397B-A17B",
+            "",
+            "torchtitan-qwen3_5_397b-397B-A17B-tpu",
+        ),
+        (
+            "gpu",
+            "qwen3_5_397b",
+            "397B-A17B_mm",
+            "4096",
+            "torchtitan-qwen3_5_397b-397B-A17B_mm-s4096-gpu",
+        ),
+        (
+            "gpu",
+            "deepseek_v3_671b",
+            "671B",
+            "",
+            "torchtitan-deepseek_v3_671b-671B-gpu",
+        ),
+    ],
+)
+def test_scrape_names_torchtitan_rows_from_the_installed_jobset(
+    env, tmp_path, accelerator, model, flavor, seq_len, expected_workload_name
+):
+    proc, calls = _run_torchtitan_scrape(
+        env,
+        tmp_path,
+        "export WORKLOAD_IMAGE=example.com/tt@sha256:abc\n"
+        f"export TORCHTITAN_MODEL_NAME={model}\n"
+        f"export TORCHTITAN_FLAVOR_NAME={flavor}\n"
+        f"export TORCHTITAN_SEQ_LEN_NAME={seq_len}\n"
+        "export TORCHTITAN_PP_SIZE=4\n"
+        "export TORCHTITAN_DP_REPLICATE_SIZE=2\n",
+        _ACCELERATOR=accelerator,
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -2819,7 +3301,30 @@ def test_scrape_names_torchtitan_rows_by_model_flavor_and_accelerator(
     calculate_calls = [c for c in python_calls if "-m metrics.calculate" in c]
     assert calculate_calls
     for call in calculate_calls:
-        assert f"--workload-name {expected_workload_name}" in call
+        assert f"--workload-name {expected_workload_name} " in call
+        # The image column records the image the chart actually ran.
+        assert "--image example.com/tt@sha256:abc" in call
+        assert "--pipeline-parallel-size 4 --dp-replicate-size 2" in call
         assert "--require-data-loading-metrics --require-data-wait-metrics" in call
         assert "--min-write-datapoints 2" in call
         assert "--resume-run" not in call
+
+
+@pytest.mark.parametrize(
+    "extra_build_vars",
+    [
+        "",
+        "export TORCHTITAN_MODEL_NAME=llama3_70b\nexport TORCHTITAN_FLAVOR_NAME=\n",
+        "export TORCHTITAN_MODEL_NAME=\nexport TORCHTITAN_FLAVOR_NAME=70B\n",
+    ],
+    ids=["not-recorded", "empty-flavor", "empty-model"],
+)
+def test_scrape_fails_when_the_torchtitan_model_or_flavor_is_unknown(
+    env, tmp_path, extra_build_vars
+):
+    proc, calls = _run_torchtitan_scrape(env, tmp_path, extra_build_vars)
+
+    assert proc.returncode == 1, proc.stdout
+    assert "TorchTitan model or flavor of buildid-test is unknown" in proc.stdout
+    assert _failures(env) == ["scrape-metrics"]
+    assert not [c for c in _calls(calls, "python3") if "-m metrics" in c]

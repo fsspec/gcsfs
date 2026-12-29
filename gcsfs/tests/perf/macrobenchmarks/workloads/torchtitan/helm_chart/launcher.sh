@@ -167,30 +167,30 @@ flash_attn_requirement() {
   fi
 }
 
-# Deletes <CKPT_WRITE_PATH>/<RUN_ID> left by an earlier attempt of this install
-# (for example a Kueue eviction), so TorchTitan starts fresh instead of resuming
-# from it. Refuses when CKPT_LOAD_PATH overlaps that directory.
-clear_existing_run() {
-  TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'
+# Node 0 deletes <CKPT_WRITE_PATH>/<RUN_ID> left by an earlier attempt of this
+# install (for example a Kueue eviction) when OVERWRITE_EXISTING_RUN=true, so
+# TorchTitan starts fresh instead of resuming from it. The other nodes cannot
+# pass the static rendezvous on node 0 until its torchrun starts.
+# torchtitan_common.clear_existing_run guards the path.
+maybe_clear_existing_run() {
+  if [[ "${OVERWRITE_EXISTING_RUN:-false}" != "true" || "${NODE_RANK:-0}" != "0" || -z "${CKPT_WRITE_PATH:-}" ]]; then
+    return 0
+  fi
+  # An empty RUN_ID would make the run directory the checkpoint root itself.
+  local run_id="${RUN_ID:-}"
+  if [[ -z "${run_id//[[:space:]]/}" ]]; then
+    echo "ERROR: RUN_ID must not be empty when OVERWRITE_EXISTING_RUN=true." >&2
+    return 1
+  fi
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c '
 import os
-import sys
-
-import fsspec
-
-target = f"{os.environ['CKPT_WRITE_PATH'].rstrip('/')}/{os.environ['RUN_ID']}"
-load = os.environ.get("CKPT_LOAD_PATH", "").rstrip("/")
-if load and (
-    load == target or load.startswith(f"{target}/") or target.startswith(f"{load}/")
-):
-    sys.exit(
-        f"ERROR: OVERWRITE_EXISTING_RUN would delete {target}, which overlaps "
-        f"CKPT_LOAD_PATH {load}."
-    )
-fs, path = fsspec.core.url_to_fs(target)
-if fs.exists(path):
-    print(f"Deleting {target} from an earlier attempt.", flush=True)
-    fs.rm(path, recursive=True)
-PY
+from torchtitan_common import clear_existing_run
+clear_existing_run(
+    os.environ["CKPT_WRITE_PATH"],
+    os.environ.get("RUN_ID", ""),
+    os.environ.get("CKPT_LOAD_PATH", ""),
+)
+'
 }
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -519,11 +519,7 @@ else
   )
 fi
 
-# Node 0 clears the run directory before its torchrun starts. The other nodes
-# cannot pass the static rendezvous on node 0 until then.
-if [[ "${OVERWRITE_EXISTING_RUN:-false}" == "true" && "${NODE_RANK}" == "0" && -n "${CKPT_WRITE_PATH:-}" ]]; then
-  clear_existing_run
-fi
+maybe_clear_existing_run
 
 echo "Launching TorchTitan (${ACCELERATOR}) distributed training via torchrun..."
 echo "  NNODES=${NNODES}"

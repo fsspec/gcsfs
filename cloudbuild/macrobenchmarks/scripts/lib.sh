@@ -378,6 +378,9 @@ shared_workload_helm_args() {
     if [[ -n "${_TORCHTITAN_SEQ_LEN:-}" ]]; then
       SHARED_HELM_ARGS+=(--set-string workload.seqLen="${_TORCHTITAN_SEQ_LEN}")
     fi
+    if [[ "${acc}" == "tpu" ]]; then
+      SHARED_HELM_ARGS+=(--set-string tpu.torchtitanRef="${_TORCHTITAN_REF:-main}")
+    fi
   fi
 }
 
