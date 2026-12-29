@@ -63,10 +63,15 @@ case "${_WORKLOAD}" in
     MIN_RESTORE_DATAPOINTS=0
     ;;
   torchtitan)
-    # One series per model and accelerator. The model comes from
-    # _TORCHTITAN_MODEL, else the preset name, else the chart default.
+    # One series per model, flavor and accelerator. Empty model and flavor
+    # come from the preset (its name and modelFlavor), else the chart default.
     TORCHTITAN_MODEL_NAME="${_TORCHTITAN_MODEL:-${_TORCHTITAN_PRESET%_*}}"
-    WORKLOAD_ID="torchtitan-${TORCHTITAN_MODEL_NAME:-llama3_70b}-${ACCELERATOR}"
+    TORCHTITAN_FLAVOR_NAME="${_TORCHTITAN_FLAVOR:-}"
+    if [[ -z "${TORCHTITAN_FLAVOR_NAME}" && -n "${_TORCHTITAN_PRESET:-}" ]]; then
+      TORCHTITAN_FLAVOR_NAME=$(sed -n 's/^  modelFlavor: *"\(.*\)"$/\1/p' \
+        "../../gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_${_TORCHTITAN_PRESET}.yaml")
+    fi
+    WORKLOAD_ID="torchtitan-${TORCHTITAN_MODEL_NAME:-llama3_70b}-${TORCHTITAN_FLAVOR_NAME:-70B}-${ACCELERATOR}"
     PARSER_MODULE=metrics.parsers.hf
     PROFILE_ARGS=(--require-data-loading-metrics --require-data-wait-metrics)
     ;;

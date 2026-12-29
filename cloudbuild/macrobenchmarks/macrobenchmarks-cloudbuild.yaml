@@ -413,6 +413,7 @@ steps:
       - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
       - "_ACCELERATOR=${_ACCELERATOR}"
       - "_TORCHTITAN_MODEL=${_TORCHTITAN_MODEL}"
+      - "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR}"
       - "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}"
     args: ["cloudbuild/macrobenchmarks/scripts/scrape_metrics.sh"]
     waitFor: ["run-workload"]

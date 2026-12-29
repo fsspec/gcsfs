@@ -441,7 +441,9 @@ cluster as a fresh run. Seeding and restore are not supported for it yet.
 * **Eviction**: the pipeline sets `workload.overwriteExistingRun=true`, so a
   re-admitted JobSet deletes the checkpoints of its evicted attempt and trains
   all `_STEPS` again.
-* **Results**: rows use `workload_name` `torchtitan-<model>-<accelerator>`.
+* **Results**: rows use `workload_name` `torchtitan-<model>-<flavor>-<accelerator>`
+  (for example `torchtitan-llama3_70b-debugmodel-tpu`). An empty model or
+  flavor uses the preset's, else `llama3_70b` and `70B`.
 
 ### Queueing, timeouts, and eviction
 

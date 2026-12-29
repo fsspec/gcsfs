@@ -2594,7 +2594,12 @@ def test_pipeline_wires_torchtitan_substitutions():
             "run-workload",
             "scrape-metrics",
         ),
-        "_TORCHTITAN_FLAVOR": ("init-variables", "seed-checkpoint", "run-workload"),
+        "_TORCHTITAN_FLAVOR": (
+            "init-variables",
+            "seed-checkpoint",
+            "run-workload",
+            "scrape-metrics",
+        ),
         "_TORCHTITAN_SEQ_LEN": ("init-variables", "seed-checkpoint", "run-workload"),
         "_TORCHTITAN_PRESET": (
             "init-variables",
@@ -2745,19 +2750,34 @@ def test_init_rejects_torchtitan_substitutions_for_other_workloads(
 @pytest.mark.parametrize(
     ("overrides", "expected_workload_name"),
     [
-        ({}, "torchtitan-llama3_70b-tpu"),
-        ({"_TORCHTITAN_PRESET": "qwen3_5_397b_tpu"}, "torchtitan-qwen3_5_397b-tpu"),
+        ({}, "torchtitan-llama3_70b-70B-tpu"),
+        ({"_TORCHTITAN_FLAVOR": "debugmodel"}, "torchtitan-llama3_70b-debugmodel-tpu"),
         (
-            {"_TORCHTITAN_PRESET": "qwen3_5_397b_gpu", "_ACCELERATOR": "gpu"},
-            "torchtitan-qwen3_5_397b-gpu",
+            {"_TORCHTITAN_PRESET": "qwen3_5_397b_tpu"},
+            "torchtitan-qwen3_5_397b-397B-A17B-tpu",
         ),
         (
-            {"_TORCHTITAN_MODEL": "deepseek_v3_671b", "_ACCELERATOR": "gpu"},
-            "torchtitan-deepseek_v3_671b-gpu",
+            {
+                "_TORCHTITAN_PRESET": "qwen3_5_397b_tpu",
+                "_TORCHTITAN_FLAVOR": "debugmodel_moe",
+            },
+            "torchtitan-qwen3_5_397b-debugmodel_moe-tpu",
+        ),
+        (
+            {"_TORCHTITAN_PRESET": "qwen3_5_397b_gpu", "_ACCELERATOR": "gpu"},
+            "torchtitan-qwen3_5_397b-397B-A17B_mm-gpu",
+        ),
+        (
+            {
+                "_TORCHTITAN_MODEL": "deepseek_v3_671b",
+                "_TORCHTITAN_FLAVOR": "671B",
+                "_ACCELERATOR": "gpu",
+            },
+            "torchtitan-deepseek_v3_671b-671B-gpu",
         ),
     ],
 )
-def test_scrape_names_torchtitan_rows_by_model_and_accelerator(
+def test_scrape_names_torchtitan_rows_by_model_flavor_and_accelerator(
     env, tmp_path, overrides, expected_workload_name
 ):
     bin_dir = Path(env["PATH"].split(":", 1)[0])
