@@ -5267,6 +5267,45 @@ def test_classify_layout_error(error, serves_control_api, anonymous, expected):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_exists", [True, False])
+async def test_rm_empty_hns_bucket_recursive_without_bucket_get_permission(
+    bucket_exists,
+):
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    bucket_get_called = False
+    deleted = []
+
+    async def fake_call(method, path, *args, **kwargs):
+        nonlocal bucket_get_called
+        if method == "GET" and path == "b/{}/o":
+            return {"items": []}
+        if method == "GET" and path == "b/{}":
+            bucket_get_called = True
+            raise OSError("Forbidden: b/empty-hns-bucket")
+        if method == "DELETE" and path == "b/{}":
+            if not bucket_exists:
+                raise FileNotFoundError("No such bucket")
+            deleted.append(args[0])
+            return None
+        raise AssertionError(f"Unexpected call: {method} {path} {args}")
+
+    with (
+        mock.patch.object(fs, "_is_bucket_hns_enabled", return_value=True),
+        mock.patch.object(fs, "_find_hns_entries", return_value=[]),
+        mock.patch.object(fs, "_call", side_effect=fake_call),
+    ):
+        if bucket_exists:
+            result = await fs._rm("empty-hns-bucket//", recursive=True)
+            assert bucket_get_called
+            assert deleted == ["empty-hns-bucket"]
+            assert result == []
+        else:
+            with pytest.raises(FileNotFoundError):
+                await fs._rm("empty-hns-bucket//", recursive=True)
+            assert bucket_get_called
+
+
 @pytest.mark.parametrize(
     "error, expected",
     [
