@@ -167,7 +167,7 @@ steps:
         echo "Cleaning up leaked resources with prefix: ${_INFRA_PREFIX}"
 
         CURRENT_TIME=$$(date +%s)
-        # 10 hours, safely beyond this pipeline's 4-hour timeout.
+        # 10 hours, safely beyond this pipeline's 5-hour timeout.
         THRESHOLD=36000
 
         gcloud compute instances list --project="${PROJECT_ID}" --filter="name~'${_INFRA_PREFIX}-vm-'" --format="value(name,zone.basename(),creationTimestamp)" | while read -r name zone creation_time; do
@@ -185,8 +185,15 @@ steps:
         done
 
         TOKEN=$$(gcloud auth print-access-token 2>/dev/null || true)
+        ERR_FILE=$$(mktemp)
+        trap 'rm -f "$$ERR_FILE"' EXIT
+        CLEANUP_DEADLINE=$$(($$(date +%s) + $${CLEANUP_BUDGET_SECONDS:-300}))
         gcloud storage buckets list --project="${PROJECT_ID}" --filter="name~'${_INFRA_PREFIX}-'" --format="value(name,creation_time)" | while read -r name creation_time; do
           if [ -z "$$name" ]; then continue; fi
+          if [ "$$(date +%s)" -ge "$$CLEANUP_DEADLINE" ]; then
+            echo "Reached cleanup time budget ($${CLEANUP_BUDGET_SECONDS:-300}s); stopping leaked bucket sweep."
+            break
+          fi
           CLEAN_NAME="$${name#gs://}"
           CLEAN_NAME="$${CLEAN_NAME%/}"
           if [ "$$CLEAN_NAME" = "$${RESULTS_BUCKET}" ] || [ "$$CLEAN_NAME" = "${_INFRA_PREFIX}-run-results" ]; then continue; fi
@@ -197,21 +204,71 @@ steps:
 
           if [ $$AGE -gt $$THRESHOLD ]; then
             echo "Deleting leaked bucket: gs://$$CLEAN_NAME (Age: $$AGE seconds)"
-            # This image ships no python3: list caches with gcloud (zone<TAB>state)
-            # and pick the not-yet-disabled ones with awk.
-            for z in $$(gcloud storage buckets anywhere-caches list "gs://$$CLEAN_NAME" --format="value(zone,state)" < /dev/null \
-                | awk 'toupper($$2) != "DISABLED" && toupper($$2) != "PAUSED" {print $$1}' || true); do
-              echo "Disabling leaked anywhere-cache on gs://$$CLEAN_NAME in zone $$z"
-              curl -s -X POST -H "Authorization: Bearer $$TOKEN" -H "Content-Type: application/json" -d "{}" "https://storage.googleapis.com/storage/v1/b/$$CLEAN_NAME/anywhereCaches/$$z/disable" < /dev/null >/dev/null || true
-            done
+            # This image ships no python3: list caches with gcloud (zone/id<TAB>state).
+            # Scope cache checks to bucket types that can own each cache kind (per-PR
+            # `_MODE=ci` only creates regional, zonal, and hns buckets).
+            # GCS returns 409 on bucket delete while ANY cache record is still listed
+            # (including DISABLED), until the cache entry disappears from list.
+            HAS_ATTACHED_CACHE=false
+            CACHE_DEFER_DETAILS=""
+            if [[ "$$CLEAN_NAME" =~ ^${_INFRA_PREFIX}-rapid_cache_(cold|warm)- ]]; then
+              if ! AC_CACHES=$$(gcloud storage buckets anywhere-caches list "gs://$$CLEAN_NAME" --format="value(zone,state)" < /dev/null 2>"$$ERR_FILE"); then
+                echo "Warning: could not list anywhere-caches on gs://$$CLEAN_NAME: $$(tail -n 1 "$$ERR_FILE")"
+                AC_CACHES=""
+              fi
+              while read -r z ac_state; do
+                if [ -z "$$z" ]; then continue; fi
+                HAS_ATTACHED_CACHE=true
+                CACHE_DEFER_DETAILS="$${CACHE_DEFER_DETAILS:+$${CACHE_DEFER_DETAILS}, }anywhere-cache:$$z=$${ac_state:-unknown}"
+                ac_state_upper="$${ac_state^^}"
+                if [ "$$ac_state_upper" != "DISABLED" ] && [ "$$ac_state_upper" != "PAUSED" ]; then
+                  echo "Disabling leaked anywhere-cache on gs://$$CLEAN_NAME in zone $$z (state: $$ac_state)"
+                  if ! err=$$(curl -fsS --connect-timeout 15 --max-time 60 -X POST -H "Authorization: Bearer $$TOKEN" -H "Content-Type: application/json" -d "{}" "https://storage.googleapis.com/storage/v1/b/$$CLEAN_NAME/anywhereCaches/$$z/disable" < /dev/null 2>&1); then
+                    echo "Warning: could not disable anywhere-cache on gs://$$CLEAN_NAME in zone $$z: $$(printf '%s' "$$err" | tail -n 1)"
+                  fi
+                fi
+              done <<< "$$AC_CACHES"
+            fi
             # Rapid Cache Ultra caches (RCU runs): list ids (<bucket>/<zone><TAB>state).
-            for id in $$(gcloud alpha storage buckets rapid-caches list "gs://$$CLEAN_NAME" --project="${PROJECT_ID}" --format="value(id,state)" --quiet < /dev/null \
-                | awk 'toupper($$2) != "DISABLED" {print $$1}' || true); do
-              echo "Disabling leaked Rapid Cache Ultra cache $$id"
-              gcloud alpha storage buckets rapid-caches disable "$$id" --project="${PROJECT_ID}" --quiet < /dev/null || true
-            done
-            gcloud storage rm --recursive "gs://$$CLEAN_NAME" < /dev/null || true
-            gcloud storage buckets delete "gs://$$CLEAN_NAME" --quiet < /dev/null || true
+            if [[ "$$CLEAN_NAME" =~ ^${_INFRA_PREFIX}-(standard|hns)_rcu_(z|warm|cold)- ]]; then
+              if ! RCU_CACHES=$$(gcloud alpha storage buckets rapid-caches list "gs://$$CLEAN_NAME" --project="${PROJECT_ID}" --format="value(id,state)" --quiet < /dev/null 2>"$$ERR_FILE"); then
+                echo "Warning: could not list Rapid Cache Ultra caches on gs://$$CLEAN_NAME: $$(tail -n 1 "$$ERR_FILE")"
+                RCU_CACHES=""
+              fi
+              while read -r cache_id cache_state; do
+                if [ -z "$$cache_id" ]; then continue; fi
+                HAS_ATTACHED_CACHE=true
+                CACHE_DEFER_DETAILS="$${CACHE_DEFER_DETAILS:+$${CACHE_DEFER_DETAILS}, }rcu:$$cache_id=$${cache_state:-unknown}"
+                state_upper="$${cache_state^^}"
+                if [ "$$state_upper" != "DISABLED" ]; then
+                  echo "Disabling leaked Rapid Cache Ultra cache $$cache_id (state: $$cache_state)"
+                  if ! err=$$(gcloud alpha storage buckets rapid-caches disable "$$cache_id" --project="${PROJECT_ID}" --quiet < /dev/null 2>&1); then
+                    echo "Warning: could not disable Rapid Cache Ultra cache $$cache_id: $$(printf '%s' "$$err" | tail -n 1)"
+                  fi
+                fi
+              done <<< "$$RCU_CACHES"
+            fi
+            if [ "$$HAS_ATTACHED_CACHE" = "true" ]; then
+              # Delete objects now; defer bucket deletion while attached cache(s)
+              # remain listed (avoids guaranteed 400/409 spam).
+              gcloud storage rm --recursive "gs://$$CLEAN_NAME/**" --quiet < /dev/null >/dev/null 2>&1 || true
+              echo "Removed objects (best-effort) from gs://$$CLEAN_NAME; deferring bucket deletion while cache(s) remain listed ($$CACHE_DEFER_DETAILS)"
+            else
+              # `gcloud storage rm --recursive gs://<bucket>` deletes objects, folders,
+              # and the bucket itself on exit 0; `buckets delete` is only a fallback if
+              # `rm` fails.
+              if ! rm_err=$$(gcloud storage rm --recursive "gs://$$CLEAN_NAME" --quiet < /dev/null 2>&1); then
+                if ! del_err=$$(gcloud storage buckets delete "gs://$$CLEAN_NAME" --quiet < /dev/null 2>&1); then
+                  rm_tail=$$(printf '%s' "$$rm_err" | tail -n 1)
+                  del_tail=$$(printf '%s' "$$del_err" | tail -n 1)
+                  if [ -n "$$rm_tail" ] && [ "$$rm_tail" != "$$del_tail" ]; then
+                    echo "Warning: could not delete gs://$$CLEAN_NAME: $$del_tail (rm: $$rm_tail)"
+                  else
+                    echo "Warning: could not delete gs://$$CLEAN_NAME: $$del_tail"
+                  fi
+                fi
+              fi
+            fi
           else
             echo "Skipping bucket: gs://$$CLEAN_NAME (Age: $$AGE seconds)"
           fi
@@ -293,19 +350,8 @@ steps:
         SSH="gcloud compute ssh $$VM_NAME --project=${PROJECT_ID} --zone=$$ZONE --internal-ip --ssh-key-file=/workspace/.ssh/google_compute_engine"
 
         # --- wait for SSH ---
-        VM_READY=false
-        for i in {1..5}; do
-          if $$SSH --command="echo VM ready"; then
-            VM_READY=true
-            break
-          fi
-          echo "waiting for VM ($$i/5)"
-          sleep 15
-        done
-        if [ "$$VM_READY" != true ]; then
-          echo "VM never became reachable after 5 attempts"
-          exit 1
-        fi
+        SSH_KEY_FILE=/workspace/.ssh/google_compute_engine \
+          bash cloudbuild/wait_for_ssh.sh "$$VM_NAME" "$$ZONE" "${PROJECT_ID}"
 
         # --- copy source and the shell-quoted build environment ---
         $$SSH --command="mkdir -p ~/gcsfs"

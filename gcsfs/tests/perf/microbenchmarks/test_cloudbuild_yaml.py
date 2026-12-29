@@ -642,3 +642,73 @@ sys.exit(0)
     )
     assert leak_res.returncode == 0
     assert "rapid-caches list permission denied" in leak_res.stderr
+
+
+def test_run_benchmarks_ssh_timeout_records_failure_once(tmp_path):
+    doc = _load_cloudbuild()
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "gcloud_calls.jsonl"
+    calls_file.write_text("", encoding="utf-8")
+
+    _write_executable(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    _write_executable(
+        bin_dir / "gcloud",
+        f"""#!/usr/bin/env python3
+import fcntl
+import json
+import sys
+
+args = sys.argv[1:]
+with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.write(json.dumps(args) + "\\n")
+
+if args[:2] == ["compute", "ssh"]:
+    sys.exit(255)
+if args[:3] == ["compute", "instances", "get-serial-port-output"]:
+    print("microbench-serial-port-tail")
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    overrides = {
+        "_INFRA_PREFIX": "test-pfx",
+        "_ZONE": "us-central1-c",
+        "_BENCHMARK_TYPE": "IO",
+        "_BUCKET_TYPES": "regional",
+        "_BENCHMARK_CONFIG": "pipe:",
+    }
+    assert (
+        _run_step(doc, "init-variables", workspace_dir, bin_dir, overrides).returncode
+        == 0
+    )
+
+    res = _run_step(
+        doc,
+        "run-benchmarks",
+        workspace_dir,
+        bin_dir,
+        overrides,
+        extra_env={"SSH_MAX_ATTEMPTS": "2", "SSH_SLEEP_SECONDS": "0"},
+    )
+    assert res.returncode == 1
+    assert "Timeout waiting for SSH." in res.stdout
+    assert "microbench-serial-port-tail" in res.stderr
+    failed = (workspace_dir / "FAILED").read_text(encoding="utf-8").splitlines()
+    assert failed == ["run-benchmarks"]
+
+    calls = [
+        json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()
+    ]
+    ssh_calls = [c for c in calls if c[:2] == ["compute", "ssh"]]
+    assert len(ssh_calls) == 2
+    assert "--project=test-project-101" in ssh_calls[0]
+    assert "--ssh-flag=-oConnectTimeout=15" in ssh_calls[0]
+    assert "--ssh-flag=-oBatchMode=yes" in ssh_calls[0]
+    assert any(
+        c[:3] == ["compute", "instances", "get-serial-port-output"] for c in calls
+    )

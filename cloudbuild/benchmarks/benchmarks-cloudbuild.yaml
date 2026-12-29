@@ -290,28 +290,13 @@ steps:
         trap 'record_failure' ERR
 
         # --- Setup SSH ---
-        echo "Waiting for SSH on VM: $${VM_NAME}... (attempt 1/3)"
-        SSH_READY=false
-        for i in {1..3}; do
-          if gcloud compute ssh $$VM_NAME \
-              --project=${PROJECT_ID} \
-              --zone=${_ZONE} \
-              --internal-ip \
-              --ssh-key-file=/workspace/.ssh/google_compute_engine \
-              --command="echo VM is ready"; then
-            echo "SSH is ready."
-            SSH_READY=true
-            break
-          fi
-          echo "Waiting for VM to become available... (attempt $$((i+1))/3)"
-          sleep 15
-        done
-
-        if [ "$$SSH_READY" = false ]; then
-            echo "Timeout waiting for SSH."
-            record_failure
-            exit 1
+        if ! SSH_KEY_FILE=/workspace/.ssh/google_compute_engine \
+            bash cloudbuild/wait_for_ssh.sh "$$VM_NAME" "${_ZONE}" "${PROJECT_ID}"; then
+          echo "Timeout waiting for SSH."
+          record_failure
+          exit 1
         fi
+        echo "SSH is ready."
 
         # --- Copy source code ---
         echo "[$${VM_NAME}] Creating remote directory..."
