@@ -2001,6 +2001,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 [self._rm_file(f) for f in files], return_exceptions=True, batch_size=5
             )
 
+    def _extract_literal_bucket_paths(self, paths):
+        bucket_paths = []
+        for p in paths:
+            stripped = self._strip_protocol(p)
+            if has_magic(stripped):
+                continue
+            bucket, key, generation = self.split_path(stripped.rstrip("/"))
+            if bucket and not key and generation is None:
+                bucket_paths.append(bucket)
+        return list(dict.fromkeys(bucket_paths))
+
     async def _rm(
         self, path, recursive=False, maxdepth=None, batchsize=100, concurrency=None
     ):
@@ -2013,9 +2024,26 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         _validate_rm_concurrency(concurrency)
         if concurrency is None:
             concurrency = DEFAULT_RM_CONCURRENCY
-        paths = await self._expand_path(path, recursive=recursive, maxdepth=maxdepth)
-        files = [p for p in paths if self.split_path(p)[1]]
-        dirs = [p for p in paths if not self.split_path(p)[1]]
+        raw_paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
+        try:
+            paths = await self._expand_path(
+                raw_paths, recursive=recursive, maxdepth=maxdepth
+            )
+        except FileNotFoundError:
+            if not recursive:
+                raise
+            paths = self._extract_literal_bucket_paths(raw_paths)
+            if not paths:
+                raise
+        files = []
+        dirs = {}
+        for p in paths:
+            stripped = p.rstrip("/")
+            if self.split_path(stripped)[1]:
+                files.append(p)
+            else:
+                dirs[stripped] = None
+        dirs = list(dirs)
         exs = await self._delete_files(files, batchsize, concurrency=concurrency)
 
         # buckets
