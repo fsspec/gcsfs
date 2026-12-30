@@ -2005,12 +2005,29 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         bucket_paths = []
         for p in paths:
             stripped = self._strip_protocol(p)
-            if has_magic(stripped):
-                continue
+            if has_magic(stripped) or stripped.startswith("/"):
+                return []
             bucket, key, generation = self.split_path(stripped.rstrip("/"))
-            if bucket and not key and generation is None:
-                bucket_paths.append(bucket)
+            if not (bucket and not key and generation is None):
+                return []
+            if self.version_aware and ("#" in bucket or "generation=" in bucket):
+                return []
+            bucket_paths.append(bucket)
         return list(dict.fromkeys(bucket_paths))
+
+    async def _expand_empty_literal_buckets(self, paths):
+        candidates = self._extract_literal_bucket_paths(paths)
+        if not candidates:
+            return []
+        empty_buckets = []
+        for bucket in candidates:
+            # Verify the bucket is listable and actually empty before issuing
+            # DELETE, so missing buckets (404) or non-empty buckets are never
+            # misclassified as empty buckets lacking storage.buckets.get.
+            listing = await self._ls(bucket)
+            if not listing:
+                empty_buckets.append(bucket)
+        return empty_buckets
 
     async def _rm(
         self, path, recursive=False, maxdepth=None, batchsize=100, concurrency=None
@@ -2032,17 +2049,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         except FileNotFoundError:
             if not recursive:
                 raise
-            paths = self._extract_literal_bucket_paths(raw_paths)
+            paths = await self._expand_empty_literal_buckets(raw_paths)
             if not paths:
                 raise
         files = []
         dirs = {}
         for p in paths:
-            stripped = p.rstrip("/")
-            if self.split_path(stripped)[1]:
+            bucket, key, generation = self.split_path(p)
+            if key or generation is not None:
                 files.append(p)
-            else:
-                dirs[stripped] = None
+            elif bucket:
+                dirs[bucket] = None
         dirs = list(dirs)
         exs = await self._delete_files(files, batchsize, concurrency=concurrency)
 
