@@ -173,7 +173,7 @@ case "$*" in
       printf '%s\n' "$STUB_DIAG_PODS"
     fi ;;
   "get events "*)
-    if [[ -n "${STUB_DIAG_FAIL:-}" ]]; then
+    if [[ -n "${STUB_DIAG_FAIL:-}" || -n "${STUB_EVENTS_FAIL:-}" ]]; then
       echo "Error from server (Forbidden): events is forbidden" >&2
       exit 1
     fi
@@ -2464,15 +2464,16 @@ def test_wait_for_jobset_dumps_bounded_pod_diagnostics_before_uninstall(env):
     proc, calls = _run_lib(
         f"wait_for_jobset {jobset} run-workload",
         env,
-        STUB_DIAG_PODS=f"{jobset}-workload-0-1\n{jobset}-workload-0-0",
+        STUB_DIAG_PODS=f"{jobset}-workload-0-1\tFailed\n{jobset}-workload-0-0\tFailed",
         STUB_POD_STATUS=(
             f"Pod: {jobset}-workload-0-1 phase=Failed container=workload "
             "state={terminated:{exitCode:137,reason:OOMKilled}}"
         ),
         STUB_EVENTS=(
-            f"10s Warning OOMKilling pod/{jobset}-workload-0-1 "
-            "Memory cgroup out of memory\n"
-            "10s Warning BackOff job/other-tenant-pod Back-off restarting"
+            f"2026-12-30T10:05:00Z\tWarning\tOOMKilling\tPod/{jobset}-workload-0-1\t"
+            '"Memory cgroup out of memory"\n'
+            "2026-12-30T10:05:01Z\tWarning\tBackOff\tJob/other-tenant-pod\t"
+            '"Back-off restarting"'
         ),
         STUB_LOGS_FAIL_POD=f"{jobset}-workload-0-0",
     )
@@ -2487,19 +2488,28 @@ def test_wait_for_jobset_dumps_bounded_pod_diagnostics_before_uninstall(env):
         "--request-timeout=30s" in calls
     )
     assert any("containerStatuses" in c and "--request-timeout=30s" in c for c in calls)
-    assert any(
-        c.startswith("kubectl get events ") and "--request-timeout=30s" in c
-        for c in calls
+    pods_list_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if "{range .items[*]}{.metadata.name}" in c
+        and "{.status.phase}" in c
+        and "--request-timeout=30s" in c
     )
-    assert any(
-        "{range .items[*]}{.metadata.name}" in c and "--request-timeout=30s" in c
-        for c in calls
+    events_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c.startswith("kubectl get events ")
+        and "--field-selector type!=Normal" in c
+        and "-o go-template=" in c
+        and "--sort-by" not in c
+        and "--request-timeout=30s" in c
     )
+    assert pods_list_idx < events_idx
 
     # Sorted pod order; failing logs on pod 0 must not prevent dumping pod 1.
     log_calls = [c for c in calls if c.startswith("kubectl logs ")]
     expected_flags = (
-        "--all-containers=true --prefix=true --tail=500 "
+        "--all-containers=true --ignore-errors=true --prefix=true --tail=500 "
         "--timestamps=true --request-timeout=30s"
     )
     assert log_calls == [
@@ -2512,7 +2522,7 @@ def test_wait_for_jobset_dumps_bounded_pod_diagnostics_before_uninstall(env):
     )
     assert f"log-line-from-{jobset}-workload-0-1" in proc.stdout
     assert "OOMKilled" in proc.stdout
-    assert f"pod/{jobset}-workload-0-1 Memory cgroup out of memory" in proc.stdout
+    assert f'Pod/{jobset}-workload-0-1\t"Memory cgroup out of memory"' in proc.stdout
     assert "other-tenant-pod" not in proc.stdout
 
     # All diagnostics must complete before Helm deletes the pods.
@@ -2540,6 +2550,18 @@ def test_wait_for_jobset_redacts_secrets_from_describe_jobset(env):
             "    Value:  pg-leak-secret",
             "    Name:   authToken",
             "    Value:  camel-token-secret",
+            "    Name:   API_KEY",
+            "    Value:  top_secret_456",
+            "    Name:   api_key",
+            "    Value:  lower_api_secret",
+            "    Name:   hf_token",
+            "    Value:  lower_case_leak",
+            "    Name:   Password",
+            "    Value:  mixed_case_pass",
+            "    Name:   SSH_KEY",
+            "    Value:  ssh_secret_val",
+            "    Name:   DB_DSN",
+            "    Value:  postgres://user:pass@host/db",
             "    Name:   TOKENIZE_BATCH_SIZE",
             "    Value:  1000",
             "    Name:   MASTER_ADDR",
@@ -2562,13 +2584,6 @@ def test_wait_for_jobset_redacts_secrets_from_describe_jobset(env):
             "    Name:   MY_SECRET_KEY",
             "    Value From:",
             "      Secret Key Ref: my-k8s-secret",
-            "    API_KEY: top_secret_456",
-            "    api_key: lower_api_secret",
-            "    hf_token: lower_case_leak",
-            "    Password: mixed_case_pass",
-            "    SSH_KEY: ssh_secret_val",
-            "    DB_DSN: postgres://user:pass@host/db",
-            "    TOKENIZE_BATCH_SIZE: 1000",
             "Events:",
             "  Warning  BackOff  10s  Back-off restarting",
         ]
@@ -2600,7 +2615,6 @@ def test_wait_for_jobset_redacts_secrets_from_describe_jobset(env):
         assert leaked not in combined
     assert "<REDACTED>" in combined
     assert "Value:  1000" in combined
-    assert "TOKENIZE_BATCH_SIZE: 1000" in combined
     assert "Value:  bench-jobset-1-workload-0-0" in combined
     assert "Topology Key: kubernetes.io/hostname" in combined
     assert "Key: nvidia.com/gpu" in combined
@@ -2613,9 +2627,9 @@ def test_wait_for_jobset_uninstalls_even_when_all_diagnostics_fail(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\nexport BUILD_DEADLINE_EPOCH=20000\n"
     )
-    # Direct ERR-trap check on dump_jobset_diagnostics under set -eE.
+    # Direct ERR-trap check on dump_jobset_diagnostics under set -eEo pipefail.
     diag_proc, _ = _run_lib(
-        "set -eE\n"
+        "set -eEo pipefail\n"
         "trap 'echo ERR_TRAP_FIRED >&2' ERR\n"
         "dump_jobset_diagnostics bench-jobset-1",
         env,
@@ -2623,6 +2637,7 @@ def test_wait_for_jobset_uninstalls_even_when_all_diagnostics_fail(env):
     )
     assert diag_proc.returncode == 0, diag_proc.stdout + diag_proc.stderr
     assert "ERR_TRAP_FIRED" not in diag_proc.stderr
+    assert "Error from server (Forbidden): events is forbidden" in diag_proc.stderr
 
     Path(env["STUB_LOG"]).unlink()
     Path(env["STUB_SEQ"]).write_text("suspend:false\ncompleted:\nfailed:True\n")
@@ -2634,19 +2649,22 @@ def test_wait_for_jobset_uninstalls_even_when_all_diagnostics_fail(env):
 
     assert proc.returncode == 1
     assert _failures(env) == ["run-workload"]
+    assert "Error from server (Forbidden): events is forbidden" in proc.stderr
     assert "kubectl describe jobset bench-jobset-1 --request-timeout=30s" in calls
     assert any("-o wide --request-timeout=30s" in c for c in calls)
     assert any("containerStatuses" in c for c in calls)
-    assert any(c.startswith("kubectl get events ") for c in calls)
-    assert any("{range .items[*]}{.metadata.name}" in c for c in calls)
+    pods_idx = next(
+        i for i, c in enumerate(calls) if "{range .items[*]}{.metadata.name}" in c
+    )
+    events_idx = next(
+        i for i, c in enumerate(calls) if c.startswith("kubectl get events ")
+    )
+    assert pods_idx < events_idx
     uninstall_cmd = (
         "helm uninstall bench-jobset-1 --cascade=foreground --wait --timeout 10m"
     )
     assert uninstall_cmd in calls
-    last_diag_idx = max(
-        i for i, c in enumerate(calls) if "{range .items[*]}{.metadata.name}" in c
-    )
-    assert last_diag_idx < calls.index(uninstall_cmd)
+    assert events_idx < calls.index(uninstall_cmd)
 
 
 def test_wait_for_jobset_timeout_dumps_pod_diagnostics(env):
@@ -2655,14 +2673,206 @@ def test_wait_for_jobset_timeout_dumps_pod_diagnostics(env):
         "wait_for_jobset j run-workload",
         env,
         WORKLOAD_TIMEOUT_SECONDS="30",
-        JOBSET_DIAG_TAIL_LINES="200",
         STUB_DIAG_PODS="j-workload-0-0",
     )
 
     assert proc.returncode == 1
     assert _failures(env) == ["run-workload"]
     expected_cmd = (
-        "kubectl logs j-workload-0-0 --all-containers=true --prefix=true "
-        "--tail=200 --timestamps=true --request-timeout=30s"
+        "kubectl logs j-workload-0-0 --all-containers=true --ignore-errors=true "
+        "--prefix=true --tail=500 --timestamps=true --request-timeout=30s"
     )
     assert expected_cmd in calls
+
+
+def test_dump_jobset_diagnostics_events_sorting_scoping_and_403_stderr(env):
+    jobset = "buildid-12345678"
+    # Newer events.k8s.io/v1 entries (where lastTimestamp is null and
+    # series.lastObservedTime or eventTime carries the effective timestamp)
+    # arrive ahead of 105 older legacy events; chronological RFC 3339
+    # normalization must keep them at the tail and order fractional seconds
+    # after whole seconds.
+    older_legacy = [
+        f"2026-12-30T09:{i // 60:02d}:{i % 60:02d}Z\tWarning\tLegacyWarn\t"
+        f'Job/{jobset}-workload-0\t"legacy-event-{i:03d}"'
+        for i in range(105)
+    ]
+    events = [
+        # Empty timestamp sorts earliest and is dropped by tail -n 100.
+        f'\tWarning\tNoTimestamp\tJobSet/{jobset}\t"empty-ts-event"',
+        # Fractional microsecond event at 10:05:00.500000Z must sort AFTER
+        # whole-second 10:05:00Z.
+        f"2026-12-30T10:05:00.500000Z\tWarning\tFailedScheduling\t"
+        f'Pod/{jobset}-workload-0-0\t"v1-failed-scheduling"',
+        f"2026-12-30T10:05:00Z\tWarning\tReachedMaxRestarts\t"
+        f'JobSet/{jobset}\t"v1-reached-max-restarts"',
+        f"2026-12-30T10:06:00.123456Z\tWarning\tWaitingForQuota\t"
+        f'Workload/jobset-{jobset}-a1b2c\t"kueue-waiting-for-quota"',
+        # Non-UTC offset (+02:00) normalizes to 10:07:00Z (newest).
+        f"2026-12-30T12:07:00+02:00\tWarning\tBackoffLimitExceeded\t"
+        f'Job/{jobset}-workload-0\t"offset-newest-event"',
+        # Excluded siblings, RCU helpers, prefix collisions, and message mentions.
+        f"2026-12-30T10:08:00Z\tWarning\tBackOff\t"
+        f'JobSet/{jobset}-s\t"seed-jobset-event"',
+        f"2026-12-30T10:08:01Z\tWarning\tBackOff\t"
+        f'Pod/{jobset}-s-workload-0-0\t"seed-pod-event"',
+        f"2026-12-30T10:08:02Z\tWarning\tWaitingForQuota\t"
+        f'Workload/jobset-{jobset}-s-d3e4f\t"seed-workload-event"',
+        f"2026-12-30T10:08:03Z\tWarning\tBackOff\t"
+        f'Job/{jobset}-rcu-stage\t"rcu-job-event"',
+        f"2026-12-30T10:08:04Z\tWarning\tFailed\t"
+        f'Pod/{jobset}-rcu-stage-abcde\t"rcu-pod-event"',
+        f"2026-12-30T10:08:05Z\tWarning\tUnhealthy\t"
+        f'Pod/other-tenant-pod\t"mentions {jobset} in message"',
+        f"2026-12-30T10:08:06Z\tWarning\tFailed\t"
+        f'JobSet/{jobset}9\t"different-run-prefix"',
+        *older_legacy,
+    ]
+    proc, calls = _run_lib(
+        f"dump_jobset_diagnostics {jobset}",
+        env,
+        STUB_DIAG_PODS=f"{jobset}-workload-0-0\tFailed",
+        STUB_EVENTS="\n".join(events),
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    events_call = next(c for c in calls if c.startswith("kubectl get events "))
+    assert "--sort-by" not in events_call
+    for token in (
+        "-o go-template=",
+        ".series",
+        ".lastObservedTime",
+        ".lastTimestamp",
+        ".eventTime",
+        ".metadata",
+        ".creationTimestamp",
+        'printf "%q"',
+    ):
+        assert token in events_call, token
+
+    event_lines = [line for line in proc.stdout.splitlines() if "\tWarning\t" in line]
+    assert len(event_lines) == 100
+    assert "empty-ts-event" not in proc.stdout
+    assert "legacy-event-000" not in proc.stdout
+    assert "legacy-event-008" not in proc.stdout
+    assert "legacy-event-009" in proc.stdout
+
+    # Excluded objects must never appear.
+    for excluded in (
+        "seed-jobset-event",
+        "seed-pod-event",
+        "seed-workload-event",
+        "rcu-job-event",
+        "rcu-pod-event",
+        "other-tenant-pod",
+        "different-run-prefix",
+    ):
+        assert excluded not in proc.stdout
+
+    # Exact chronological tail order across whole-second, fractional, and offset.
+    tail_msgs = [line.split("\t")[-1] for line in event_lines[-5:]]
+    assert tail_msgs == [
+        '"legacy-event-104"',
+        '"v1-reached-max-restarts"',
+        '"v1-failed-scheduling"',
+        '"kueue-waiting-for-quota"',
+        '"offset-newest-event"',
+    ]
+
+    # Seed JobSet itself retains its own JobSet, pods, and Kueue Workload while
+    # excluding the measured JobSet and its Workload.
+    Path(env["STUB_LOG"]).unlink()
+    seed_events = "\n".join(
+        [
+            f"2026-12-30T10:08:00Z\tWarning\tFailed\t"
+            f'JobSet/{jobset}-s\t"seed-jobset-event"',
+            f"2026-12-30T10:08:01Z\tWarning\tBackOff\t"
+            f'Pod/{jobset}-s-workload-0-0\t"seed-pod-event"',
+            f"2026-12-30T10:08:02Z\tWarning\tWaitingForQuota\t"
+            f'Workload/jobset-{jobset}-s-d3e4f\t"seed-workload-event"',
+            f"2026-12-30T10:08:03Z\tWarning\tFailed\t"
+            f'JobSet/{jobset}\t"measured-jobset-event"',
+            f"2026-12-30T10:08:04Z\tWarning\tWaitingForQuota\t"
+            f'Workload/jobset-{jobset}-a1b2c\t"measured-workload-event"',
+        ]
+    )
+    seed_proc, _ = _run_lib(
+        f"dump_jobset_diagnostics {jobset}-s",
+        env,
+        STUB_DIAG_PODS=f"{jobset}-s-workload-0-0\tFailed",
+        STUB_EVENTS=seed_events,
+    )
+    assert seed_proc.returncode == 0, seed_proc.stdout + seed_proc.stderr
+    assert "seed-jobset-event" in seed_proc.stdout
+    assert "seed-pod-event" in seed_proc.stdout
+    assert "seed-workload-event" in seed_proc.stdout
+    assert "measured-jobset-event" not in seed_proc.stdout
+    assert "measured-workload-event" not in seed_proc.stdout
+
+    # HTTP 403 on `kubectl get events` must be visible on stderr while still
+    # dumping pod logs cleanly.
+    Path(env["STUB_LOG"]).unlink()
+    err_proc, _ = _run_lib(
+        f"dump_jobset_diagnostics {jobset}",
+        env,
+        STUB_DIAG_PODS=f"{jobset}-workload-0-0\tFailed",
+        STUB_EVENTS_FAIL="1",
+    )
+    assert err_proc.returncode == 0, err_proc.stdout + err_proc.stderr
+    assert "Error from server (Forbidden): events is forbidden" in err_proc.stderr
+    assert f"log-line-from-{jobset}-workload-0-0" in err_proc.stdout
+
+
+def test_dump_jobset_diagnostics_caps_pod_logs_and_prioritizes_non_succeeded(env):
+    jobset = "bench-jobset-20"
+    pod_lines = [f"{jobset}-workload-0-{i:02d}\tSucceeded" for i in range(18)]
+    pod_lines.append(f"{jobset}-workload-0-18\tPending")
+    pod_lines.append(f"{jobset}-workload-0-19\tFailed")
+
+    proc, calls = _run_lib(
+        f"dump_jobset_diagnostics {jobset}",
+        env,
+        STUB_DIAG_PODS="\n".join(pod_lines),
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log_pods = [c.split()[2] for c in calls if c.startswith("kubectl logs ")]
+    assert len(log_pods) == 16
+    assert log_pods[0] == f"{jobset}-workload-0-19"
+    assert log_pods[1] == f"{jobset}-workload-0-18"
+    assert log_pods[2:] == [f"{jobset}-workload-0-{i:02d}" for i in range(14)]
+    for skipped in range(14, 18):
+        assert f"{jobset}-workload-0-{skipped:02d}" not in log_pods
+    assert "Skipping logs for 4 remaining pod(s) (cap: 16)." in proc.stdout
+
+
+def test_dump_jobset_diagnostics_stops_pod_logs_at_time_budget(env):
+    jobset = "bench-jobset-budget"
+    pod_lines = [f"{jobset}-workload-0-{i:02d}\tFailed" for i in range(5)]
+    script = (
+        "kubectl() {\n"
+        '  if [[ "$1" == "logs" ]]; then\n'
+        "    SECONDS=$((SECONDS + 200))\n"
+        "  fi\n"
+        '  command kubectl "$@"\n'
+        "}\n"
+        f"dump_jobset_diagnostics {jobset}"
+    )
+
+    proc, calls = _run_lib(
+        script,
+        env,
+        STUB_DIAG_PODS="\n".join(pod_lines),
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log_pods = [c.split()[2] for c in calls if c.startswith("kubectl logs ")]
+    assert log_pods == [
+        f"{jobset}-workload-0-00",
+        f"{jobset}-workload-0-01",
+    ]
+    assert (
+        "Reached pod log diagnostics time budget (300s); skipping remaining pods."
+        in proc.stdout
+    )
+    assert "Skipping logs for" not in proc.stdout
