@@ -5279,13 +5279,17 @@ async def test_rm_empty_hns_bucket_recursive_without_bucket_get_permission(
     async def fake_call(method, path, *args, **kwargs):
         nonlocal bucket_get_called
         if method == "GET" and path == "b/{}/o":
+            if not bucket_exists:
+                raise FileNotFoundError("No such bucket")
             return {"items": []}
         if method == "GET" and path == "b/{}":
             bucket_get_called = True
+            if not bucket_exists:
+                raise FileNotFoundError("No such bucket")
             raise OSError("Forbidden: b/empty-hns-bucket")
         if method == "DELETE" and path == "b/{}":
             if not bucket_exists:
-                raise FileNotFoundError("No such bucket")
+               raise AssertionError("DELETE must not be called for missing bucket")
             deleted.append(args[0])
             return None
         raise AssertionError(f"Unexpected call: {method} {path} {args}")
