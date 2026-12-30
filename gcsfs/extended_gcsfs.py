@@ -2627,7 +2627,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         except FileNotFoundError:
             if not recursive:
                 raise
-            bucket_paths = self._extract_literal_bucket_paths(path)
+            bucket_paths = await self._expand_empty_literal_buckets(path)
             if not bucket_paths:
                 raise
             results = await asyncio.gather(
