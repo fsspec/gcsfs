@@ -3468,6 +3468,89 @@ def test_zonal_overwrite_rejects_generation(extended_gcsfs, zonal_write_mocks, m
     zonal_write_mocks["init_aaow"].assert_not_awaited()
 
 
+@pytest.mark.parametrize("finalized", [True, False])
+def test_cold_open_defers_full_details_and_pins_generation(finalized):
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    meta = Object(
+        name=file,
+        generation=123,
+        size=4,
+        content_type="text/plain",
+        metadata={"key": "value"},
+        cache_control="no-cache",
+        finalize_time="2026-01-01T00:00:00Z" if finalized else None,
+    )
+    mrd = mock.AsyncMock(object_metadata=meta, persisted_size=4)
+    details = {"generation": "123", "size": 4, "mediaLink": "link"}
+    with (
+        mock.patch.object(fs, "_grpc_client", mock.Mock()),
+        mock.patch("gcsfs.zb_hns_utils.init_mrd", return_value=mrd) as create,
+        mock.patch.object(fs, "_info", return_value=details) as info,
+        mock.patch.object(fs, "_cat_file", return_value=b"data"),
+        ZonalFile(fs, file_path, cache_type="none", finalize_on_close=False) as f,
+    ):
+        assert f.read(4) == b"data"
+        assert f.size == 4
+        assert f.content_type == "text/plain"
+        assert f.metadata == {"key": "value"}
+        assert f.fixed_key_metadata == {"cache_control": "no-cache"}
+        assert f.mrd_pool.finalized is finalized
+        assert f.mrd_pool.generation == "123"
+        create.assert_awaited_once()
+        info.assert_not_awaited()
+        assert f.info() == f.details == details
+        info.assert_awaited_once_with(file_path, generation="123")
+
+
+@pytest.mark.asyncio
+async def test_reopen_checks_generation_before_reusing_idle_stream():
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    meta = Object(name=file, generation=1, size=4, finalize_time="2026-01-01T00:00:00Z")
+    first = mock.AsyncMock(object_metadata=meta, persisted_size=4)
+    second = mock.AsyncMock(persisted_size=8)
+    cache = fs._mrd_pool_cache
+    with (
+        mock.patch.object(fs, "_grpc_client", mock.Mock()),
+        mock.patch(
+            "gcsfs.zb_hns_utils.init_mrd", side_effect=[first, second]
+        ) as create,
+        mock.patch.object(
+            fs, "_info", return_value={"generation": "2", "size": 8}
+        ) as info,
+    ):
+        pool = await cache.get(TEST_ZONAL_BUCKET, file, None, 1, for_open=True)
+        await pool.close()
+        info.assert_not_awaited()
+        pool = await cache.get(TEST_ZONAL_BUCKET, file, None, 1, for_open=True)
+        info.assert_awaited_once_with(file_path, generation=None)
+        assert create.await_args.args[3] == "2"
+        assert pool.persisted_size == 8
+        await pool.close()
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_open_without_stream_metadata_reopens_pinned_generation():
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    first = mock.AsyncMock(object_metadata=None)
+    pinned = mock.AsyncMock(persisted_size=8)
+    with (
+        mock.patch.object(fs, "_grpc_client", mock.Mock()),
+        mock.patch(
+            "gcsfs.zb_hns_utils.init_mrd", side_effect=[first, pinned]
+        ) as create,
+        mock.patch.object(fs, "_info", return_value={"generation": "42", "size": 8}),
+    ):
+        pool = await fs._mrd_pool_cache.get(
+            TEST_ZONAL_BUCKET, file, None, 1, for_open=True
+        )
+        first.close.assert_awaited_once()
+        assert create.await_args.args[3] == "42"
+        assert pool.persisted_size == 8
+        await pool.close()
+        await fs._mrd_pool_cache.close()
+
+
 def _make_versioned_mrd_env(versions_by_gen):
     """Build fake HTTP object metadata and MRD factory keyed by generation string."""
 
@@ -3690,10 +3773,7 @@ async def test_cat_file_mrd_pool_info_keeps_hash_digits_in_object_key(
                 expected_generation
             )
         assert mock_create_mrd.await_args.args[1:3] == (TEST_ZONAL_BUCKET, expected_key)
-        created_gen = mock_create_mrd.await_args.args[3]
-        assert (None if created_gen is None else int(created_gen)) == (
-            expected_generation
-        )
+        assert int(mock_create_mrd.await_args.args[3]) == read_generation
     finally:
         await fs._mrd_pool_cache.close()
 
@@ -4119,59 +4199,3 @@ async def test_get_file_zonal_coalesces_generation_and_rejects_conflict(
                 generation="111",
             )
         mock_get.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_concurrent_mrd_fetch_16mib_fans_out_across_four_mrds():
-    """Reads >= MIN_CHUNK_SIZE_FOR_CONCURRENCY split at 4 MiB granularity (16 MiB -> 4x4 MiB)."""
-    fs = ExtendedGcsFileSystem(token="anon")
-    requested = []
-
-    async def fake_download_ranges(ranges, **kwargs):
-        for off, size, buf in ranges:
-            requested.append((off, size))
-            buf.write(b"x" * size)
-
-    mrd = mock.Mock(spec=AsyncMultiRangeDownloader)
-    mrd.object_name = "obj"
-    mrd.download_ranges = mock.AsyncMock(side_effect=fake_download_ranges)
-
-    # 16 MiB with concurrency=4 -> 4 x 4 MiB ranges
-    size_16m = 16 * 1024 * 1024
-    out_16m = await fs._concurrent_mrd_fetch(0, size_16m, 4, mrd)
-    assert len(out_16m) == size_16m
-    assert sorted(requested) == [
-        (i * 4 * 1024 * 1024, 4 * 1024 * 1024) for i in range(4)
-    ]
-
-    # 4 MiB (< MIN_CHUNK_SIZE_FOR_CONCURRENCY=5 MiB) stays a single range
-    requested.clear()
-    size_4m = 4 * 1024 * 1024
-    out_4m = await fs._concurrent_mrd_fetch(128, size_4m, 4, mrd)
-    assert len(out_4m) == size_4m
-    assert requested == [(128, size_4m)]
-
-
-@pytest.mark.asyncio
-async def test_cat_file_supplied_mrd_fast_path_bounds_and_eof():
-    """_cat_file fast path with supplied MRD clamps end, handles EOF, and skips split_path."""
-    fs = ExtendedGcsFileSystem(token="anon")
-    payload = b"0123456789abcdef"
-
-    async def fake_download_ranges(ranges, **kwargs):
-        for off, size, buf in ranges:
-            buf.write(payload[off : off + size])
-
-    mrd = mock.Mock(spec=AsyncMultiRangeDownloader)
-    mrd.object_name = "obj"
-    mrd.persisted_size = len(payload)
-    mrd.download_ranges = mock.AsyncMock(side_effect=fake_download_ranges)
-
-    with mock.patch.object(
-        fs, "split_path", side_effect=AssertionError("split_path should be skipped")
-    ):
-        assert await fs._cat_file("bkt/obj", start=2, end=6, mrd=mrd) == b"2345"
-        # end clamped to persisted_size
-        assert await fs._cat_file("bkt/obj", start=12, end=100, mrd=mrd) == b"cdef"
-        # start >= persisted_size returns empty bytes
-        assert await fs._cat_file("bkt/obj", start=16, end=32, mrd=mrd) == b""

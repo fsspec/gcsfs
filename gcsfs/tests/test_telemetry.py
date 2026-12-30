@@ -2352,8 +2352,11 @@ def zonal_fs_harness(monkeypatch):
         "_get_control_plane_client",
         fake_get_control_plane_client,
     )
+    # This harness exercises HTTP metadata headers on the older SDK path.
     monkeypatch.setattr(
-        zb_hns_utils.AsyncMultiRangeDownloader, "create_mrd", fake_create_mrd
+        zb_hns_utils,
+        "AsyncMultiRangeDownloader",
+        types.SimpleNamespace(create_mrd=fake_create_mrd),
     )
     # Writes with a content type open through from_blob, others through the
     # constructor.

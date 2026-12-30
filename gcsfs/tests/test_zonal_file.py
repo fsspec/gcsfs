@@ -401,6 +401,7 @@ def test_zonal_file_generation_kwarg_handling(mock_gcsfs):
         pool_size=mock.ANY,
         cache_type=mock.ANY,
         cache_source=mock.ANY,
+        for_open=True,
     )
     zf.close()
 
@@ -420,6 +421,7 @@ def test_zonal_file_generation_path_handling(mock_gcsfs):
         pool_size=mock.ANY,
         cache_type=mock.ANY,
         cache_source=mock.ANY,
+        for_open=True,
     )
     zf.close()
 
@@ -3178,7 +3180,6 @@ async def test_zonal_file_open_shares_idle_queue(init_mrd_mock):
 @pytest.mark.asyncio
 async def test_mrd_pool_cache_sets_pool_details():
     fs = mock.Mock()
-    fs._get_grpc_client = mock.AsyncMock()
     fs._info = mock.AsyncMock(
         return_value={
             "generation": "123",
@@ -3191,15 +3192,9 @@ async def test_mrd_pool_cache_sets_pool_details():
 
     cache = MRDPoolCache(fs)
 
-    with (
-        mock.patch(
-            "gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock
-        ) as mock_init_mrd,
-        mock.patch("gcsfs.zb_hns_utils.MRDPool") as mock_pool,
-    ):
-        mock_init_mrd.return_value = mock.AsyncMock(persisted_size=100)
+    with mock.patch("gcsfs.zb_hns_utils.MRDPool") as mock_pool:
+        # Prevent actually calling mrd_pool.initialize() which would fail on a mock
         mock_pool.return_value.initialize = mock.AsyncMock()
-        mock_pool.return_value._finalized_size.return_value = 100
         pool = await cache.get("bucket", "key", generation=None, pool_size=1)
 
     assert pool.details == {

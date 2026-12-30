@@ -2934,6 +2934,7 @@ def _defer_close(file):
 
 class GCSFile(fsspec.spec.AbstractBufferedFile):
     _close_deferred = False
+    _open_metadata = None
 
     def __del__(self):
         """Defer finalizer cleanup so it never waits on the I/O loop."""
@@ -3144,7 +3145,9 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
                 self.mode = self.mode.replace("a", "w")
 
             if "r" in self.mode:
-                det = self.details
+                # Stream metadata is enough to initialize the file, but lacks
+                # JSON-only fields such as mediaLink. Load those on demand.
+                det = self._open_metadata or self.details
             else:
                 det = {}
             self.content_type = (
@@ -3237,7 +3240,8 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
     @property
     def details(self):
         if self._details is None:
-            self._details = self.fs.info(self.path, generation=self.generation)
+            generation = (self._open_metadata or {}).get("generation", self.generation)
+            self._details = self.fs.info(self.path, generation=generation)
         return self._details
 
     def info(self):
