@@ -16,9 +16,10 @@ Unreleased
   written since the last flush or the writer already reports all bytes as
   persisted.
 * ``ZonalFile`` now records the first abort cause and chains it from subsequent
-  ``write()``, ``commit()``, and closed or force ``flush()`` calls (raising
-  ``OSError`` on an open aborted stream and refusing to finalize it in
-  ``commit()``, or ``ValueError`` with the abort cause once closed).
+  ``write()``, ``commit()``, and closed or force ``flush()`` calls: on an open
+  aborted stream, ``OSError`` replaces ``ValueError`` for ``write()`` and
+  ``flush(force=True)`` and replaces finalizing in ``commit()``; once closed,
+  those calls still raise ``ValueError`` chained to the abort cause.
 * ``get()`` / ``get_file()`` on Zonal/RCU buckets with ``consistency="crc32c"``
   now validates grown unfinalized downloads, and downloads whose metadata omits
   ``crc32c``, against the MRD stream's ``crc32c`` when
