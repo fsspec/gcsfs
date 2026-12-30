@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import collections
 import concurrent.futures
 import contextlib
@@ -8,13 +9,18 @@ import functools
 import inspect
 import logging
 import os
+import struct
 import sys
 import threading
 import weakref
 from io import BytesIO
 
 from fsspec.asyn import FSTimeoutError
-from google.api_core.exceptions import FailedPrecondition, NotFound
+from google.api_core.exceptions import (
+    FailedPrecondition,
+    GoogleAPICallError,
+    NotFound,
+)
 from google.cloud.storage import Blob, Bucket
 from google.cloud.storage.asyncio.async_appendable_object_writer import (
     _DEFAULT_FLUSH_INTERVAL_BYTES,
@@ -134,6 +140,157 @@ def _download_ranges_kwargs(mrd_type):
     return {"accepts_memoryview": True} if supported else {}
 
 
+class _SingleRangeBuffer:
+    """Lightweight zero-copy sink for single-range MRD reads.
+
+    When a range arrives in a single gRPC chunk (all reads <= 2 MiB), returns
+    the bytes object directly without BytesIO reallocation or lock overhead,
+    while enforcing the same expected-size bounds as DirectMemmoveBuffer.
+    """
+
+    __slots__ = ("_expected_size", "_total_bytes", "_first", "_chunks")
+
+    def __init__(self, expected_size: int):
+        self._expected_size = expected_size
+        self._total_bytes = 0
+        self._first = None
+        self._chunks = None
+
+    def write(self, data):
+        if not data:
+            return 0
+        size = len(data)
+        if self._total_bytes + size > self._expected_size:
+            raise BufferError(
+                f"Attempted to write {size} bytes at offset {self._total_bytes}. "
+                f"Max capacity is {self._expected_size} bytes."
+            )
+        chunk = data if isinstance(data, bytes) else bytes(data)
+        if self._first is None:
+            self._first = chunk
+        elif self._chunks is None:
+            self._chunks = [self._first, chunk]
+        else:
+            self._chunks.append(chunk)
+        self._total_bytes += size
+        return size
+
+    def getvalue(self) -> bytes:
+        if self._total_bytes < self._expected_size:
+            raise BufferError(
+                f"Expected {self._expected_size} bytes, "
+                f"but only received {self._total_bytes} bytes."
+            )
+        if self._chunks is not None:
+            return b"".join(self._chunks)
+        return self._first if self._first is not None else b""
+
+
+def _extract_read_handle(mrd):
+    """Return a valid BidiReadHandle from an opened MRD, or ``None``."""
+    handle = getattr(mrd, "read_handle", None)
+    if handle is None:
+        return None
+    raw = getattr(handle, "handle", None)
+    if isinstance(raw, (bytes, bytearray)) and raw:
+        return handle
+    return None
+
+
+def _mrd_object_metadata_to_details(bucket_name, object_name, mrd):
+    """Convert BidiReadObjectResponse.metadata on an opened MRD into a gcsfs details dict.
+
+    Returns ``None`` when the MRD does not expose a real ``google.storage.v2.Object``
+    metadata message (for example, test mocks or older ``google-cloud-storage`` releases).
+    """
+    meta = getattr(mrd, "object_metadata", None)
+    if meta is None or not isinstance(getattr(meta, "name", None), str):
+        read_obj_str = getattr(mrd, "read_obj_str", None)
+        meta = (
+            getattr(read_obj_str, "object_metadata", None)
+            if read_obj_str is not None
+            else None
+        )
+    if meta is None or not isinstance(getattr(meta, "name", None), str):
+        return None
+
+    size = getattr(mrd, "persisted_size", None)
+    if not isinstance(size, int):
+        raw_size = getattr(meta, "size", 0)
+        size = int(raw_size) if isinstance(raw_size, (int, str)) else 0
+
+    gen = getattr(mrd, "generation", None)
+    if not isinstance(gen, (int, str)):
+        gen = getattr(meta, "generation", None)
+
+    details = {
+        "bucket": bucket_name,
+        "name": f"{bucket_name}/{object_name}",
+        "size": int(size),
+        "type": "file",
+    }
+    if isinstance(gen, (int, str)):
+        details["generation"] = str(gen)
+
+    metagen = getattr(meta, "metageneration", None)
+    if isinstance(metagen, (int, str)):
+        details["metageneration"] = str(metagen)
+
+    for proto_attr, json_key in (
+        ("content_type", "contentType"),
+        ("storage_class", "storageClass"),
+        ("etag", "etag"),
+        ("kms_key", "kmsKeyName"),
+    ):
+        val = getattr(meta, proto_attr, None)
+        if isinstance(val, str) and val:
+            details[json_key] = val
+
+    component_count = getattr(meta, "component_count", None)
+    if isinstance(component_count, int) and component_count > 0:
+        details["componentCount"] = component_count
+
+    create_time = getattr(meta, "create_time", None)
+    if isinstance(create_time, datetime.datetime):
+        details["ctime"] = create_time
+        details["timeCreated"] = create_time.isoformat()
+
+    update_time = getattr(meta, "update_time", None)
+    if isinstance(update_time, datetime.datetime):
+        details["mtime"] = update_time
+        details["updated"] = update_time.isoformat()
+
+    finalize_time = getattr(meta, "finalize_time", None)
+    if isinstance(finalize_time, datetime.datetime) and finalize_time.timestamp() > 0:
+        details["timeFinalized"] = finalize_time.isoformat()
+    elif getattr(mrd, "is_finalized", False) is True:
+        details["timeFinalized"] = True
+
+    custom_meta = getattr(meta, "metadata", None)
+    if custom_meta and hasattr(custom_meta, "items"):
+        details["metadata"] = dict(custom_meta)
+
+    for proto_attr, json_key in SUPPORTED_FIXED_KEY_METADATA.items():
+        val = getattr(meta, proto_attr, None)
+        if isinstance(val, datetime.datetime):
+            details[json_key] = val.isoformat()
+        elif isinstance(val, str) and val:
+            details[json_key] = val
+
+    checksums = getattr(meta, "checksums", None)
+    if checksums is not None:
+        crc32c_val = getattr(checksums, "crc32c", None)
+        if isinstance(crc32c_val, int) and not isinstance(crc32c_val, bool):
+            details["crc32c"] = base64.b64encode(
+                struct.pack(">I", crc32c_val & 0xFFFFFFFF)
+            ).decode("ascii")
+        md5_val = getattr(checksums, "md5_hash", None)
+        if isinstance(md5_val, (bytes, bytearray)) and md5_val:
+            details["md5Hash"] = base64.b64encode(md5_val).decode("ascii")
+
+    return details
+
+
 async def init_mrd(
     grpc_client,
     bucket_name,
@@ -141,6 +298,7 @@ async def init_mrd(
     generation=None,
     cache_type=None,
     cache_source=None,
+    read_handle=None,
 ):
     """
     Creates the AsyncMultiRangeDownloader using an existing client.
@@ -162,6 +320,8 @@ async def init_mrd(
     kwargs = {}
     if metadata:
         kwargs["metadata"] = metadata
+    if read_handle is not None:
+        kwargs["read_handle"] = read_handle
 
     try:
         return await AsyncMultiRangeDownloader.create_mrd(
@@ -1000,6 +1160,9 @@ class MRDPool:
         # _is_stale). close() closes them; closing them in get_mrd() would need
         # an await, and a cancellation there leaks them.
         self._stale_mrds = []
+        # BidiReadHandle captured from the first stream; passed when opening
+        # secondary streams on pool scale-up so GCS can skip metadata lookup.
+        self._read_handle = None
 
     def _mark_inflight(self, mrd):
         """Record one more holder of `mrd`. Called under self._lock while the MRD
@@ -1031,14 +1194,41 @@ class MRDPool:
 
     async def _create_mrd(self):
         await self.gcsfs._get_grpc_client()
-        mrd = await init_mrd(
-            self.gcsfs.grpc_client,
-            self.bucket_name,
-            self.object_name,
-            self.generation,
-            cache_type=self.cache_type,
-            cache_source=self.cache_source,
-        )
+        read_handle = self._read_handle
+        if read_handle is not None:
+            try:
+                mrd = await init_mrd(
+                    self.gcsfs.grpc_client,
+                    self.bucket_name,
+                    self.object_name,
+                    self.generation,
+                    cache_type=self.cache_type,
+                    cache_source=self.cache_source,
+                    read_handle=read_handle,
+                )
+            except GoogleAPICallError:
+                # If a cached read_handle was rejected or expired, drop it and
+                # retry once without read_handle.
+                self._read_handle = None
+                mrd = await init_mrd(
+                    self.gcsfs.grpc_client,
+                    self.bucket_name,
+                    self.object_name,
+                    self.generation,
+                    cache_type=self.cache_type,
+                    cache_source=self.cache_source,
+                )
+        else:
+            mrd = await init_mrd(
+                self.gcsfs.grpc_client,
+                self.bucket_name,
+                self.object_name,
+                self.generation,
+                cache_type=self.cache_type,
+                cache_source=self.cache_source,
+            )
+        if self._read_handle is None:
+            self._read_handle = _extract_read_handle(mrd)
         return mrd
 
     def _finalized_size(self):
@@ -1097,10 +1287,44 @@ class MRDPool:
                 self._all_mrds.append(mrd)
                 if mrd.persisted_size is not None:
                     self.persisted_size = mrd.persisted_size
+                if self._read_handle is None:
+                    self._read_handle = _extract_read_handle(mrd)
                 self._free_mrds.put_nowait(mrd)
                 self._active_count += 1
 
             self._initialized = True
+
+    def _seed_initial_mrd(self, mrd):
+        """Seed the pool with an already-opened first MRD (skipping initialize RPC)."""
+        self._all_mrds.append(mrd)
+        if getattr(mrd, "persisted_size", None) is not None:
+            self.persisted_size = mrd.persisted_size
+        self._read_handle = _extract_read_handle(mrd)
+        self._free_mrds.put_nowait(mrd)
+        self._active_count = 1
+        self._initialized = True
+
+    def _try_acquire_fast(self):
+        """Lock-free checkout of an idle MRD on the event-loop thread.
+
+        Safe without ``self._cond`` because all mutations are synchronous
+        (no ``await`` points) on the single-threaded asyncio event loop.
+        Returns ``None`` when no idle MRD is available or the pool is closed,
+        signaling the caller to fall back to ``get_mrd()``.
+        """
+        if not self._closed and not self._free_mrds.empty():
+            mrd = self._free_mrds.get_nowait()
+            self._mark_inflight(mrd)
+            return mrd
+        return None
+
+    async def _release_fast(self, mrd):
+        """Release an MRD obtained from ``_try_acquire_fast``."""
+        if self._release_inflight(mrd):
+            if self._closed:
+                await close_mrd(mrd)
+            else:
+                self._free_mrds.put_nowait(mrd)
 
     @contextlib.asynccontextmanager
     async def get_mrd(self):
@@ -1379,11 +1603,113 @@ class MRDPoolCache:
             raise RuntimeError("ExtendedGcsFileSystem has been garbage collected.")
 
         path = f"{bucket_name}/{object_name}"
-        if fs.version_aware and generation is not None:
-            # _info re-splits the path: keep a key ending in "#<digits>" intact
-            # by making the generation the final selector.
-            path = f"{path}#{generation}"
-        info = await fs._info(path, generation=generation)
+        has_cached_mrd = any(
+            k[0] == bucket_name and k[1] == object_name and bool(q)
+            for k, q in self._mrd_queues.items()
+        )
+        parent_cached = None
+        if hasattr(fs, "_ls_from_cache") and hasattr(fs, "_parent"):
+            try:
+                parent_cached = fs._ls_from_cache(fs._parent(path))
+            except FileNotFoundError:
+                if generation is None:
+                    raise
+        info = None
+        if isinstance(parent_cached, list):
+            for entry in parent_cached:
+                if (
+                    entry["name"].rstrip("/") == path
+                    and entry.get("type", "file") == "file"
+                    and (
+                        generation is None
+                        or (
+                            entry.get("generation") is not None
+                            and str(entry.get("generation")) == str(generation)
+                        )
+                    )
+                ):
+                    info = entry
+                    break
+
+        # Fast cold-open path: when no idle MRD is cached for this object and
+        # dircache missed, open the BidiReadObject stream directly over gRPC
+        # and derive metadata (generation, size, finalized, contentType, etc.)
+        # from BidiReadObjectResponse.metadata instead of paying a separate
+        # Regional HTTP JSON _info() round-trip first.
+        if info is None and not has_cached_mrd:
+            await fs._get_grpc_client()
+            mrd = await init_mrd(
+                fs.grpc_client,
+                bucket_name,
+                object_name,
+                generation,
+                cache_type=cache_type,
+                cache_source=cache_source,
+            )
+            try:
+                details = _mrd_object_metadata_to_details(bucket_name, object_name, mrd)
+                if details is not None:
+                    mrd_gen = getattr(mrd, "generation", None)
+                    resolved_gen = (
+                        generation
+                        if generation is not None
+                        else (
+                            mrd_gen
+                            if isinstance(mrd_gen, (int, str))
+                            else details.get("generation")
+                        )
+                    )
+                    finalized = (
+                        getattr(mrd, "is_finalized", False) is True
+                        or details.get("timeFinalized") is not None
+                    )
+                else:
+                    # Fallback for mocks / older SDK releases where object_metadata
+                    # is not exposed on the MRD: resolve metadata via _info() while
+                    # still reusing the already-opened MRD.
+                    info_path = path
+                    if fs.version_aware and generation is not None:
+                        info_path = f"{path}#{generation}"
+                    details = await fs._info(info_path, generation=generation)
+                    resolved_gen = (
+                        generation
+                        if generation is not None
+                        else details.get("generation")
+                    )
+                    finalized = details.get("timeFinalized") is not None
+
+                cache_gen = str(resolved_gen) if resolved_gen is not None else None
+                key = (bucket_name, object_name, cache_gen, cache_type)
+                mrd_pool = MRDPool(
+                    fs,
+                    bucket_name,
+                    object_name,
+                    resolved_gen,
+                    finalized,
+                    pool_size,
+                    cache=self,
+                    cache_type=cache_type,
+                    cache_source=cache_source,
+                )
+                mrd_pool.details = details
+                finalized_size = mrd_pool._finalized_size()
+                if finalized_size is not None:
+                    mrd_pool.persisted_size = finalized_size
+                mrd_pool._seed_initial_mrd(mrd)
+                self._incref(key)
+                return mrd_pool
+            except BaseException:
+                await close_mrd(mrd)
+                raise
+
+        if info is None:
+            info_path = path
+            if fs.version_aware and generation is not None:
+                # _info re-splits the path: keep a key ending in "#<digits>" intact
+                # by making the generation the final selector.
+                info_path = f"{path}#{generation}"
+            info = await fs._info(info_path, generation=generation)
+
         if generation is None:
             generation = info.get("generation")
         cache_gen = str(generation) if generation is not None else None

@@ -1316,7 +1316,45 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
     async def _concurrent_mrd_fetch(self, offset, length, concurrency, mrd_or_pool):
         """Helper to handle concurrent chunk downloads cleanly."""
-        ranges = split_range(length, concurrency, self.MIN_CHUNK_SIZE_FOR_CONCURRENCY)
+        # Once above MIN_CHUNK_SIZE_FOR_CONCURRENCY, use 4 MiB split granularity
+        # so 16 MiB reads fan out across all 4 MRDs in the default pool.
+        split_unit = (
+            min(self.MIN_CHUNK_SIZE_FOR_CONCURRENCY, 4 * 1024 * 1024)
+            if length >= self.MIN_CHUNK_SIZE_FOR_CONCURRENCY
+            else self.MIN_CHUNK_SIZE_FOR_CONCURRENCY
+        )
+        ranges = split_range(length, concurrency, split_unit)
+        if len(ranges) == 1:
+            rel_off, actual_size = ranges[0]
+            part_offset = offset + rel_off
+            buf = zb_hns_utils._SingleRangeBuffer(actual_size)
+            if type(mrd_or_pool) is MRDPool:
+                m_client = mrd_or_pool._try_acquire_fast()
+                if m_client is not None:
+                    try:
+                        if logger.isEnabledFor(logging.DEBUG):
+                            logger.debug(
+                                f"mrd path: {m_client.object_name} | "
+                                f"Requested range: [({part_offset}, {actual_size})]"
+                            )
+                        await m_client.download_ranges(
+                            [(part_offset, actual_size, buf)],
+                            **zb_hns_utils._download_ranges_kwargs(type(m_client)),
+                        )
+                    finally:
+                        await mrd_or_pool._release_fast(m_client)
+                    return buf.getvalue()
+            async with _get_mrd_from_pool_or_mrd(mrd_or_pool) as m_client:
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        f"mrd path: {m_client.object_name} | "
+                        f"Requested range: [({part_offset}, {actual_size})]"
+                    )
+                await m_client.download_ranges(
+                    [(part_offset, actual_size, buf)],
+                    **zb_hns_utils._download_ranges_kwargs(type(m_client)),
+                )
+            return buf.getvalue()
 
         tasks = []
         views = []
@@ -1402,6 +1440,32 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             bytes: The content of the file or file range.
         """
         concurrency = kwargs.pop("concurrency", 1)
+
+        # Fast path when an MRD/MRDPool is already supplied (e.g. ZonalFile._fetch_range)
+        # with explicit non-negative [start, end) bounds and a known persisted_size:
+        # skips split_path, _resolve_cache_config, _get_mrd_size, and limit resolution.
+        if (
+            mrd is not None
+            and start is not None
+            and start >= 0
+            and end is not None
+            and end > start
+        ):
+            persisted_size = getattr(mrd, "persisted_size", None)
+            if isinstance(persisted_size, int):
+                if start >= persisted_size:
+                    return b""
+                eff_end = end if end <= persisted_size else persisted_size
+                length = eff_end - start
+                if length <= 0:
+                    return b""
+                return await self._concurrent_mrd_fetch(
+                    start,
+                    length,
+                    concurrency,
+                    mrd,
+                )
+
         pool_created_here = False
 
         bucket, object_name, path_generation = self.split_path(path)
@@ -1443,7 +1507,11 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             gen_kwargs = (
                 {"generation": effective_gen} if effective_gen is not None else {}
             )
-            file_size = await _get_mrd_size(mrd)
+            file_size = (
+                mrd.persisted_size
+                if isinstance(getattr(mrd, "persisted_size", None), int)
+                else await _get_mrd_size(mrd)
+            )
             if file_size is None:
                 logger.warning(
                     f"AsyncMultiRangeDownloader (MRD) for {path} has no 'persisted_size'. "

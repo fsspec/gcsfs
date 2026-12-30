@@ -2886,3 +2886,306 @@ async def test_init_aaow_attaches_features_metadata(
         mock_writer_cls.assert_called_once()
         mock_writer_cls.from_blob.assert_not_called()
     writer.open.assert_awaited_once_with(**kwargs)
+
+
+def test_single_range_buffer_zero_copy_and_bounds():
+    """_SingleRangeBuffer returns single-chunk bytes directly and enforces bounds."""
+    payload = b"hello world"
+    buf = zb_hns_utils._SingleRangeBuffer(len(payload))
+    assert buf.write(b"") == 0
+    assert buf.write(payload) == len(payload)
+    out = buf.getvalue()
+    assert out is payload
+
+    # memoryview input and multi-chunk assembly
+    mv_buf = zb_hns_utils._SingleRangeBuffer(10)
+    assert mv_buf.write(memoryview(b"abcde")) == 5
+    assert mv_buf.write(b"fghij") == 5
+    assert mv_buf.getvalue() == b"abcdefghij"
+
+    # Empty read
+    empty_buf = zb_hns_utils._SingleRangeBuffer(0)
+    assert empty_buf.getvalue() == b""
+
+    # Overflow raises BufferError
+    over_buf = zb_hns_utils._SingleRangeBuffer(4)
+    over_buf.write(b"ab")
+    with pytest.raises(BufferError, match="Max capacity is 4 bytes"):
+        over_buf.write(b"cde")
+
+    # Short read raises BufferError
+    short_buf = zb_hns_utils._SingleRangeBuffer(8)
+    short_buf.write(b"abc")
+    with pytest.raises(
+        BufferError, match="Expected 8 bytes, but only received 3 bytes"
+    ):
+        short_buf.getvalue()
+
+
+def test_mrd_object_metadata_to_details_full_and_missing():
+    """Convert protobuf-like Object metadata on an MRD into gcsfs details."""
+    import base64
+    import datetime
+    import struct
+    from types import SimpleNamespace
+
+    ts_create = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+    ts_update = datetime.datetime(2026, 1, 2, 3, 5, 5, tzinfo=datetime.timezone.utc)
+    ts_final = datetime.datetime(2026, 1, 2, 3, 6, 5, tzinfo=datetime.timezone.utc)
+    md5_raw = b"\x01\x02\x03\x04" * 4
+    crc_int = 0x12345678
+
+    meta = SimpleNamespace(
+        name="dir/obj.bin",
+        size=4096,
+        generation=999,
+        metageneration=2,
+        content_type="application/octet-stream",
+        storage_class="RAPID",
+        etag="etag-1",
+        kms_key="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        component_count=3,
+        create_time=ts_create,
+        update_time=ts_update,
+        finalize_time=ts_final,
+        metadata={"k": "v"},
+        cache_control="no-cache",
+        content_encoding="gzip",
+        checksums=SimpleNamespace(crc32c=crc_int, md5_hash=md5_raw),
+    )
+    mrd = SimpleNamespace(
+        object_metadata=meta,
+        persisted_size=4096,
+        generation=999,
+        is_finalized=True,
+    )
+
+    details = zb_hns_utils._mrd_object_metadata_to_details("bkt", "dir/obj.bin", mrd)
+    assert details == {
+        "bucket": "bkt",
+        "name": "bkt/dir/obj.bin",
+        "size": 4096,
+        "type": "file",
+        "generation": "999",
+        "metageneration": "2",
+        "contentType": "application/octet-stream",
+        "storageClass": "RAPID",
+        "etag": "etag-1",
+        "kmsKeyName": "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        "componentCount": 3,
+        "ctime": ts_create,
+        "timeCreated": ts_create.isoformat(),
+        "mtime": ts_update,
+        "updated": ts_update.isoformat(),
+        "timeFinalized": ts_final.isoformat(),
+        "metadata": {"k": "v"},
+        "cacheControl": "no-cache",
+        "contentEncoding": "gzip",
+        "crc32c": base64.b64encode(struct.pack(">I", crc_int)).decode("ascii"),
+        "md5Hash": base64.b64encode(md5_raw).decode("ascii"),
+    }
+
+    # Missing or mocked metadata returns None cleanly.
+    assert zb_hns_utils._mrd_object_metadata_to_details("bkt", "o", mock.Mock()) is None
+    assert (
+        zb_hns_utils._mrd_object_metadata_to_details(
+            "bkt", "o", SimpleNamespace(object_metadata=None, read_obj_str=None)
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_cache_cold_open_skips_info_with_object_metadata(monkeypatch):
+    """Cold open derives metadata from BidiReadObjectResponse and skips fs._info()."""
+    import datetime
+    from types import SimpleNamespace
+
+    fs = mock.Mock()
+    fs.version_aware = False
+    fs.grpc_client = mock.Mock()
+    fs._get_grpc_client = mock.AsyncMock()
+    fs._info = mock.AsyncMock(side_effect=AssertionError("_info should not be called"))
+    fs._ls_from_cache = mock.Mock(return_value=None)
+    fs._parent = mock.Mock(return_value="bkt")
+
+    handle = SimpleNamespace(handle=b"read-handle-bytes")
+    meta = SimpleNamespace(
+        name="obj.bin",
+        size=2048,
+        generation=42,
+        metageneration=1,
+        storage_class="RAPID",
+        finalize_time=datetime.datetime(
+            2026, 1, 1, 0, 0, 1, tzinfo=datetime.timezone.utc
+        ),
+    )
+    fake_mrd = mock.AsyncMock()
+    fake_mrd.persisted_size = 2048
+    fake_mrd.generation = 42
+    fake_mrd.is_finalized = True
+    fake_mrd.object_metadata = meta
+    fake_mrd.read_handle = handle
+
+    monkeypatch.setattr(zb_hns_utils, "init_mrd", mock.AsyncMock(return_value=fake_mrd))
+
+    cache = MRDPoolCache(fs, max_idle_pools=4)
+    pool = await cache.get("bkt", "obj.bin", generation=None, pool_size=2)
+    try:
+        fs._info.assert_not_awaited()
+        assert pool.generation == 42
+        assert pool.persisted_size == 2048
+        assert pool.finalized is True
+        assert pool._read_handle is handle
+        assert pool.details["size"] == 2048
+        assert pool.details["generation"] == "42"
+        assert pool._active_count == 1
+    finally:
+        await pool.close()
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_cache_cold_open_fallback_closes_mrd_on_info_error(monkeypatch):
+    """If object_metadata is absent and fallback _info() raises, close the opened MRD."""
+    fs = mock.Mock()
+    fs.version_aware = False
+    fs.grpc_client = mock.Mock()
+    fs._get_grpc_client = mock.AsyncMock()
+    fs._info = mock.AsyncMock(side_effect=RuntimeError("info boom"))
+    fs._ls_from_cache = mock.Mock(return_value=None)
+    fs._parent = mock.Mock(return_value="bkt")
+
+    fake_mrd = mock.AsyncMock()
+    fake_mrd.object_metadata = None
+    fake_mrd.read_obj_str = None
+    monkeypatch.setattr(zb_hns_utils, "init_mrd", mock.AsyncMock(return_value=fake_mrd))
+
+    cache = MRDPoolCache(fs, max_idle_pools=4)
+    with pytest.raises(RuntimeError, match="info boom"):
+        await cache.get("bkt", "obj.bin", generation=None, pool_size=2)
+
+    fake_mrd.close.assert_awaited_once()
+    assert not cache._refcounts
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_cache_cold_open_not_found_skips_info(monkeypatch):
+    """Cold open propagates FileNotFoundError from init_mrd without calling _info."""
+    fs = mock.Mock()
+    fs.version_aware = False
+    fs.grpc_client = mock.Mock()
+    fs._get_grpc_client = mock.AsyncMock()
+    fs._info = mock.AsyncMock(side_effect=AssertionError("_info should not be called"))
+    fs._ls_from_cache = mock.Mock(return_value=None)
+    fs._parent = mock.Mock(return_value="bkt")
+
+    monkeypatch.setattr(
+        zb_hns_utils,
+        "init_mrd",
+        mock.AsyncMock(side_effect=FileNotFoundError("bkt/missing")),
+    )
+
+    cache = MRDPoolCache(fs, max_idle_pools=4)
+    with pytest.raises(FileNotFoundError):
+        await cache.get("bkt", "missing", generation=None, pool_size=1)
+
+    fs._info.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_cache_reuses_idle_mrd_via_info(monkeypatch):
+    """When an idle MRD is already cached, get() validates generation via _info and reuses it."""
+    fs = mock.Mock()
+    fs.version_aware = False
+    fs.grpc_client = mock.Mock()
+    fs._get_grpc_client = mock.AsyncMock()
+    fs._info = mock.AsyncMock(
+        return_value={"size": 100, "generation": "7", "timeFinalized": "2026-01-01"}
+    )
+    fs._ls_from_cache = mock.Mock(return_value=None)
+    fs._parent = mock.Mock(return_value="bkt")
+
+    cached_mrd = mock.AsyncMock()
+    cached_mrd.persisted_size = 100
+    cached_mrd.is_stream_open = mock.Mock(return_value=True)
+
+    mock_init = mock.AsyncMock(side_effect=AssertionError("should reuse cached MRD"))
+    monkeypatch.setattr(zb_hns_utils, "init_mrd", mock_init)
+
+    cache = MRDPoolCache(fs, max_idle_pools=4)
+    cache._mrd_queues[("bkt", "obj", "7", None)] = collections.deque([cached_mrd])
+
+    pool = await cache.get("bkt", "obj", generation=None, pool_size=1)
+    try:
+        fs._info.assert_awaited_once()
+        mock_init.assert_not_awaited()
+        assert pool._all_mrds == [cached_mrd]
+    finally:
+        await pool.close()
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_create_mrd_forwards_read_handle_and_retries(monkeypatch):
+    """_create_mrd forwards cached read_handle and retries once without it on API error."""
+    from types import SimpleNamespace
+
+    from google.api_core.exceptions import GoogleAPICallError
+
+    fs = mock.Mock()
+    fs.grpc_client = mock.Mock()
+    fs._get_grpc_client = mock.AsyncMock()
+
+    stale_handle = SimpleNamespace(handle=b"stale-handle")
+    fresh_handle = SimpleNamespace(handle=b"fresh-handle")
+    mrd_ok = mock.AsyncMock()
+    mrd_ok.read_handle = fresh_handle
+
+    calls = []
+
+    async def fake_init_mrd(*args, **kwargs):
+        calls.append(kwargs.get("read_handle"))
+        if kwargs.get("read_handle") is stale_handle:
+            raise GoogleAPICallError("expired handle")
+        return mrd_ok
+
+    monkeypatch.setattr(zb_hns_utils, "init_mrd", fake_init_mrd)
+
+    pool = MRDPool(fs, "bkt", "obj", "1", True, 2)
+    pool._read_handle = stale_handle
+
+    res = await pool._create_mrd()
+    assert res is mrd_ok
+    assert calls == [stale_handle, None]
+    assert pool._read_handle is fresh_handle
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_fast_acquire_release_and_close_inflight():
+    """_try_acquire_fast/_release_fast handle idle reuse, empty queue, and close-while-inflight."""
+    fs = mock.Mock()
+    pool = MRDPool(fs, "bkt", "obj", "1", True, 1)
+
+    mrd = mock.AsyncMock()
+    mrd.persisted_size = 512
+    mrd.read_handle = None
+    pool._seed_initial_mrd(mrd)
+
+    acquired = pool._try_acquire_fast()
+    assert acquired is mrd
+    # Queue is now empty -> fast path returns None
+    assert pool._try_acquire_fast() is None
+
+    await pool._release_fast(acquired)
+    assert pool._free_mrds.qsize() == 1
+
+    # Acquire again, then close pool while MRD is in flight -> _release_fast closes it
+    acquired2 = pool._try_acquire_fast()
+    assert acquired2 is mrd
+    await pool.close()
+    assert pool._try_acquire_fast() is None
+    mrd.close.assert_not_awaited()
+
+    await pool._release_fast(acquired2)
+    mrd.close.assert_awaited_once()

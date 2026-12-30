@@ -3690,7 +3690,10 @@ async def test_cat_file_mrd_pool_info_keeps_hash_digits_in_object_key(
                 expected_generation
             )
         assert mock_create_mrd.await_args.args[1:3] == (TEST_ZONAL_BUCKET, expected_key)
-        assert int(mock_create_mrd.await_args.args[3]) == read_generation
+        created_gen = mock_create_mrd.await_args.args[3]
+        assert (None if created_gen is None else int(created_gen)) == (
+            expected_generation
+        )
     finally:
         await fs._mrd_pool_cache.close()
 
@@ -4116,3 +4119,59 @@ async def test_get_file_zonal_coalesces_generation_and_rejects_conflict(
                 generation="111",
             )
         mock_get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_mrd_fetch_16mib_fans_out_across_four_mrds():
+    """Reads >= MIN_CHUNK_SIZE_FOR_CONCURRENCY split at 4 MiB granularity (16 MiB -> 4x4 MiB)."""
+    fs = ExtendedGcsFileSystem(token="anon")
+    requested = []
+
+    async def fake_download_ranges(ranges, **kwargs):
+        for off, size, buf in ranges:
+            requested.append((off, size))
+            buf.write(b"x" * size)
+
+    mrd = mock.Mock(spec=AsyncMultiRangeDownloader)
+    mrd.object_name = "obj"
+    mrd.download_ranges = mock.AsyncMock(side_effect=fake_download_ranges)
+
+    # 16 MiB with concurrency=4 -> 4 x 4 MiB ranges
+    size_16m = 16 * 1024 * 1024
+    out_16m = await fs._concurrent_mrd_fetch(0, size_16m, 4, mrd)
+    assert len(out_16m) == size_16m
+    assert sorted(requested) == [
+        (i * 4 * 1024 * 1024, 4 * 1024 * 1024) for i in range(4)
+    ]
+
+    # 4 MiB (< MIN_CHUNK_SIZE_FOR_CONCURRENCY=5 MiB) stays a single range
+    requested.clear()
+    size_4m = 4 * 1024 * 1024
+    out_4m = await fs._concurrent_mrd_fetch(128, size_4m, 4, mrd)
+    assert len(out_4m) == size_4m
+    assert requested == [(128, size_4m)]
+
+
+@pytest.mark.asyncio
+async def test_cat_file_supplied_mrd_fast_path_bounds_and_eof():
+    """_cat_file fast path with supplied MRD clamps end, handles EOF, and skips split_path."""
+    fs = ExtendedGcsFileSystem(token="anon")
+    payload = b"0123456789abcdef"
+
+    async def fake_download_ranges(ranges, **kwargs):
+        for off, size, buf in ranges:
+            buf.write(payload[off : off + size])
+
+    mrd = mock.Mock(spec=AsyncMultiRangeDownloader)
+    mrd.object_name = "obj"
+    mrd.persisted_size = len(payload)
+    mrd.download_ranges = mock.AsyncMock(side_effect=fake_download_ranges)
+
+    with mock.patch.object(
+        fs, "split_path", side_effect=AssertionError("split_path should be skipped")
+    ):
+        assert await fs._cat_file("bkt/obj", start=2, end=6, mrd=mrd) == b"2345"
+        # end clamped to persisted_size
+        assert await fs._cat_file("bkt/obj", start=12, end=100, mrd=mrd) == b"cdef"
+        # start >= persisted_size returns empty bytes
+        assert await fs._cat_file("bkt/obj", start=16, end=32, mrd=mrd) == b""
