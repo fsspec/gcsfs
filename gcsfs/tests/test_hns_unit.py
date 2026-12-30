@@ -5289,7 +5289,7 @@ async def test_rm_empty_hns_bucket_recursive_without_bucket_get_permission(
             raise OSError("Forbidden: b/empty-hns-bucket")
         if method == "DELETE" and path == "b/{}":
             if not bucket_exists:
-               raise AssertionError("DELETE must not be called for missing bucket")
+                raise AssertionError("DELETE must not be called for missing bucket")
             deleted.append(args[0])
             return None
         raise AssertionError(f"Unexpected call: {method} {path} {args}")
