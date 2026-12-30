@@ -451,23 +451,21 @@ def test_launch_spec_validates_fields(kwargs):
 
 
 def test_pin_single_host_tpu_slicebuilder_sets_non_ephemeral_ports(monkeypatch):
-    seen_exclude: list[tuple[int, ...]] = []
-
-    def fake_addresses(nproc_per_node, *, exclude=()):
-        seen_exclude.append(tuple(exclude))
-        return ",".join(f"localhost:{22100 + i}" for i in range(nproc_per_node))
-
-    monkeypatch.setattr(ports, "tpu_single_host_slicebuilder_addresses", fake_addresses)
+    monkeypatch.setattr(
+        ports,
+        "pick_non_ephemeral_ports",
+        lambda n: [22100 + i for i in range(n)],
+    )
 
     env: dict[str, str] = {}
-    pin_single_host_tpu_slicebuilder(env, 2, exclude=(29500,))
+    pin_single_host_tpu_slicebuilder(env, 2)
     assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:22100,localhost:22101"
-    assert seen_exclude == [(29500,)]
 
     # Empty or whitespace-only values are treated as unset.
-    whitespace_env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "   "}
-    pin_single_host_tpu_slicebuilder(whitespace_env, 1)
-    assert whitespace_env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:22100"
+    for blank in ("", "   "):
+        blank_env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": blank}
+        pin_single_host_tpu_slicebuilder(blank_env, 1)
+        assert blank_env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:22100"
 
 
 def test_pin_single_host_tpu_slicebuilder_preserves_existing_without_probing(
@@ -475,7 +473,7 @@ def test_pin_single_host_tpu_slicebuilder_preserves_existing_without_probing(
 ):
     monkeypatch.setattr(
         ports,
-        "tpu_single_host_slicebuilder_addresses",
+        "pick_non_ephemeral_ports",
         lambda *_args, **_kwargs: pytest.fail("must not probe when already set"),
     )
     env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:23000,localhost:23001"}
@@ -483,11 +481,15 @@ def test_pin_single_host_tpu_slicebuilder_preserves_existing_without_probing(
     assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:23000,localhost:23001"
 
 
+@pytest.mark.parametrize("initial", [None, "", "   "])
 def test_pin_single_host_tpu_slicebuilder_warns_and_falls_back_on_exhaustion(
-    monkeypatch, caplog
+    monkeypatch, caplog, initial
 ):
-    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (1024, 65535))
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (10000, 65535))
     env: dict[str, str] = {}
+    if initial is not None:
+        env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = initial
     with caplog.at_level(logging.WARNING):
         pin_single_host_tpu_slicebuilder(env, 4)
 

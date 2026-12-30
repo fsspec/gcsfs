@@ -226,7 +226,8 @@ def test_wait_for_rcu_layout_probes_rapid_write_and_retries_501(
     assert attempts == 3
     assert clock.sleeps == [10, 10]
     assert storage_layout_rpc.closed == 1
-    assert invalidated.count("rcu-bkt") == 2
+    assert storage_layout_rpc.calls == ["rcu-bkt"] * 3
+    assert invalidated.count("rcu-bkt") == 3
 
 
 def test_wait_for_rcu_layout_probe_times_out_on_persistent_501(
@@ -275,8 +276,6 @@ def test_wait_for_rcu_layout_skips_probe_for_warm_and_cold(
 
 
 def test_probe_rapid_write_opens_finalized_root_object_and_cleans_up(caplog):
-    from gcsfs.extended_gcsfs import RapidCacheUltraDisabledError
-
     events = []
 
     class _FakeFile:
@@ -290,16 +289,9 @@ def test_probe_rapid_write_opens_finalized_root_object_and_cleans_up(caplog):
             events.append(("write", data))
 
     class _FakeFS:
-        def __init__(self, *, grpc_write=True, open_err=None, rm_err=None):
-            self.grpc_write = grpc_write
+        def __init__(self, *, open_err=None, rm_err=None):
             self.open_err = open_err
             self.rm_err = rm_err
-
-        def _sync_lookup_bucket_layout(self, bucket):
-            return layouts.STANDARD_RCU if self.grpc_write else layouts.STANDARD
-
-        def _uses_grpc_write_path(self, layout):
-            return layout.is_rcu
 
         def open(self, path, mode, *, finalize_on_close=False):
             events.append(("open", path, mode, finalize_on_close))
@@ -319,12 +311,6 @@ def test_probe_rapid_write_opens_finalized_root_object_and_cleans_up(caplog):
     assert events[0][2:] == ("wb", True)
     assert events[1] == ("write", b"x")
     assert events[2] == ("rm", events[0][1])
-
-    # Non-gRPC write path must fail before open() so HTTP fallback never passes.
-    events.clear()
-    with pytest.raises(RapidCacheUltraDisabledError):
-        rcu._probe_rapid_write(_FakeFS(grpc_write=False), "rcu-bkt")
-    assert events == []
 
     # FileNotFoundError during cleanup after failed open is suppressed quietly.
     caplog.clear()
@@ -456,6 +442,108 @@ def test_wait_for_rcu_layout_real_open_never_falls_back_to_http_after_rcu_flap(
     assert len(removed) == 2
     assert all(p.startswith("rcu-bkt/.rcu-ready-probe-") for p in removed)
     assert clock.sleeps == [10, 10]
+    assert closed == 1
+
+
+def test_wait_for_rcu_layout_notfound_recheck_and_rm_standard_cache_recovers_without_extra_sleep(
+    monkeypatch,
+):
+    from google.api_core.exceptions import MethodNotImplemented, NotFound
+
+    from gcsfs import extended_gcsfs, zb_hns_utils
+
+    # Sequence of GetStorageLayout responses:
+    # 1. Initial poll -> STANDARD_RCU (enters probe)
+    # 2. _rcu_disabled_after_error re-check after 501 -> NotFound (pops layout cache,
+    #    re-raises MethodNotImplemented)
+    # 3. Cleanup fs.rm runs real ExtendedGcsFileSystem._rm -> _is_bucket_hns_enabled
+    #    looks up layout and caches non-RCU STANDARD
+    # 4. Next loop iteration invalidates the stale STANDARD cache -> STANDARD_RCU
+    #    (recovers on the first retry with zero extra 10 s delay and no HTTP fallback)
+    layout_responses = iter(
+        (
+            layouts.STANDARD_RCU,
+            NotFound("bucket gone"),
+            layouts.STANDARD,
+            layouts.STANDARD_RCU,
+        )
+    )
+    layout_calls = []
+    aaow_calls = []
+    http_rm_calls = []
+    closed = 0
+
+    async def fake_get_bucket_layout(self, bucket):
+        layout_calls.append(bucket)
+        resp = next(layout_responses)
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+    async def fake_get_grpc_client(self):
+        self._grpc_client = object()
+        return self._grpc_client
+
+    async def fake_close_resources(self):
+        nonlocal closed
+        closed += 1
+
+    async def fake_parent_rm(self, path, **kwargs):
+        http_rm_calls.append(path)
+
+    class _FakeAAOW:
+        def __init__(self, bucket, key):
+            self.bucket_name = bucket
+            self.object_name = key
+            self._is_stream_open = True
+
+        async def append(self, data):
+            pass
+
+        async def flush(self):
+            pass
+
+        async def close(self, *, finalize_on_close=False):
+            self._is_stream_open = False
+
+    async def fake_init_aaow(
+        grpc_client, bucket, key, generation, flush_interval_bytes, **kwargs
+    ):
+        aaow_calls.append((bucket, key, kwargs.get("storage_class")))
+        if len(aaow_calls) == 1:
+            raise MethodNotImplemented("501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED")
+        return _FakeAAOW(bucket, key)
+
+    monkeypatch.setattr(
+        ExtendedGcsFileSystem, "_get_bucket_layout", fake_get_bucket_layout
+    )
+    monkeypatch.setattr(ExtendedGcsFileSystem, "_get_grpc_client", fake_get_grpc_client)
+    monkeypatch.setattr(ExtendedGcsFileSystem, "_close_resources", fake_close_resources)
+    # Keep ExtendedGcsFileSystem._rm real so it triggers _is_bucket_hns_enabled;
+    # fake only the parent HTTP _rm.
+    monkeypatch.setattr(gcsfs.core.GCSFileSystem, "_rm", fake_parent_rm)
+    monkeypatch.setattr(zb_hns_utils, "init_aaow", fake_init_aaow)
+    monkeypatch.setattr(
+        extended_gcsfs,
+        "GCSFile",
+        lambda *_args, **_kwargs: pytest.fail(
+            "RCU probe must never fall back to HTTP GCSFile"
+        ),
+    )
+
+    clock = _Clock()
+    rcu.wait_for_rcu_layout(
+        "rcu-bkt", "standard_rcu_z", "proj", sleep=clock.sleep, clock=clock
+    )
+
+    assert layout_calls == ["rcu-bkt"] * 4
+    assert len(aaow_calls) == 2
+    assert all(
+        bkt == "rcu-bkt" and storage_class == "RAPID"
+        for bkt, _key, storage_class in aaow_calls
+    )
+    assert len(http_rm_calls) == 2
+    assert clock.sleeps == [10]
     assert closed == 1
 
 

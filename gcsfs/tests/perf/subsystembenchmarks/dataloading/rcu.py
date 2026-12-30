@@ -87,20 +87,19 @@ def _close(fs):
         logging.warning("could not close the gcsfs HTTP session: %s", exc)
 
 
+# TODO: Drop _probe_rapid_write and the *_rcu_z write-readiness probe in
+# wait_for_rcu_layout once GetStorageLayout only reports a RUNNING Rapid Cache
+# Ultra cache after the data plane accepts gRPC appendable writes without 501
+# propagation lag.
 def _probe_rapid_write(fs, bucket):
-    """Verify RAPID appendable writes work on ``bucket`` without HTTP fallback.
+    """Verify RAPID appendable writes work on ``bucket``.
 
-    Checks that ``fs`` routes writes for ``bucket`` through the gRPC appendable
-    path before opening so a flapped non-RCU layout can never pass the probe via
-    HTTP ``GCSFile``. Cleanup errors are logged rather than raised so they cannot
-    mask a write error or fail an otherwise ready bucket.
+    Callers must refresh and verify an active RCU layout on ``fs`` (with
+    ``rcu_rapid_write=True``) immediately before calling so ``fs.open`` routes
+    through ``ZonalFile`` rather than HTTP ``GCSFile``. Cleanup errors are
+    logged rather than raised so they cannot mask a write error or fail an
+    otherwise ready bucket.
     """
-    from gcsfs.extended_gcsfs import RapidCacheUltraDisabledError
-
-    if not fs._uses_grpc_write_path(fs._sync_lookup_bucket_layout(bucket)):
-        raise RapidCacheUltraDisabledError(
-            f"bucket {bucket!r} is not on the gRPC RAPID write path"
-        )
     probe_path = f"{bucket}/.rcu-ready-probe-{uuid.uuid4().hex}"
     try:
         with fs.open(probe_path, "wb", finalize_on_close=True) as f:
@@ -127,8 +126,8 @@ def wait_for_rcu_layout(
     checks the bucket's namespace matches the type (HNS for ``hns_rcu_*``), and for
     ``*_rcu_z`` probes a small RAPID write to absorb control-to-data-plane 501
     propagation lag. The 600 s deadline is shared across layout polling and write
-    probing; if a probe sees ``RapidCacheUltraDisabledError``, the loop returns to
-    layout polling before probing again so writes never fall back to HTTP.
+    probing; each retry invalidates and re-checks the bucket layout before probing
+    so writes never fall back to HTTP.
 
     Raises:
         TimeoutError: If the bucket does not report a running RCU cache (or, for
@@ -147,32 +146,28 @@ def wait_for_rcu_layout(
     )
     try:
         deadline = clock() + 600
-        layout = None
         while True:
-            if layout is None or not layout.is_rcu:
-                fs.invalidate_storage_layout_cache(bucket)
-                layout = fs._sync_lookup_bucket_layout(bucket)
-                if not layout.is_rcu:
-                    if clock() >= deadline:
-                        raise TimeoutError(
-                            f"bucket {bucket!r} reported no running Rapid Cache Ultra cache "
-                            f"after 600 s (last layout: {layout})"
-                        )
-                    sleep(10)
-                    continue
-                if layout.is_hierarchical != want_hns:
-                    raise ValueError(
-                        f"{bucket_type} needs an {'HNS' if want_hns else 'flat'} RCU bucket, "
-                        f"but {bucket!r} is {'HNS' if layout.is_hierarchical else 'flat'}"
+            fs.invalidate_storage_layout_cache(bucket)
+            layout = fs._sync_lookup_bucket_layout(bucket)
+            if not layout.is_rcu:
+                if clock() >= deadline:
+                    raise TimeoutError(
+                        f"bucket {bucket!r} reported no running Rapid Cache Ultra cache "
+                        f"after 600 s (last layout: {layout})"
                     )
+                sleep(10)
+                continue
+            if layout.is_hierarchical != want_hns:
+                raise ValueError(
+                    f"{bucket_type} needs an {'HNS' if want_hns else 'flat'} RCU bucket, "
+                    f"but {bucket!r} is {'HNS' if layout.is_hierarchical else 'flat'}"
+                )
             if not is_rcu_z:
                 return
             try:
                 _probe_rapid_write(fs, bucket)
                 return
             except (MethodNotImplemented, RapidCacheUltraDisabledError) as exc:
-                if isinstance(exc, RapidCacheUltraDisabledError):
-                    layout = None
                 if clock() >= deadline:
                     raise TimeoutError(
                         f"bucket {bucket!r} RAPID writes not ready after 600 s "

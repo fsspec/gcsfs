@@ -37,6 +37,9 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.read import 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.write import (  # noqa: E402
     driver as write_driver,
 )
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import (  # noqa: E402
+    assert_non_ephemeral_slicebuilder_addresses,
+)
 
 
 def _make_params(
@@ -497,18 +500,7 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
     ]
     assert len(pre_pinned_slicebuilder) == 1
     pinned = pre_pinned_slicebuilder[0]
-    assert pinned is not None
-    pinned_addrs = pinned.split(",")
-    assert len(pinned_addrs) == 4
-    pinned_ports: set[int] = set()
-    for addr in pinned_addrs:
-        host, port_str = addr.rsplit(":", 1)
-        port = int(port_str)
-        assert host == "localhost"
-        assert not (32768 <= port <= 60999)
-        assert port != 29555
-        pinned_ports.add(port)
-    assert len(pinned_ports) == 4
+    assert_non_ephemeral_slicebuilder_addresses(pinned, 4, exclude=(29555,))
 
     assert len(actor_envs) == 4
     for rank, env in enumerate(actor_envs):

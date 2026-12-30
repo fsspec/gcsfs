@@ -32,6 +32,9 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import (  # 
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.tests._worker_entries import (  # noqa: E402
     write_spec,
 )
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import (  # noqa: E402
+    assert_non_ephemeral_slicebuilder_addresses,
+)
 
 FAKE_GPU = torch.device("meta")
 _FEATURES = dict(seq_len=2, feature_column_count=6, projected_feature_count=3)
@@ -965,19 +968,10 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
     ]
     assert len(pre_pinned_slicebuilder) == 1
     pinned, master_port_str = pre_pinned_slicebuilder[0]
-    assert pinned is not None
     assert master_port_str is not None
-    pinned_addrs = pinned.split(",")
-    assert len(pinned_addrs) == 4
-    pinned_ports: set[int] = set()
-    for addr in pinned_addrs:
-        host, port_str = addr.rsplit(":", 1)
-        port = int(port_str)
-        assert host == "localhost"
-        assert not (32768 <= port <= 60999)
-        assert port != int(master_port_str)
-        pinned_ports.add(port)
-    assert len(pinned_ports) == 4
+    assert_non_ephemeral_slicebuilder_addresses(
+        pinned, 4, exclude=(int(master_port_str),)
+    )
     assert run_slicebuilder == [pinned]
     assert json.loads(result_file.read_text()) == {
         "durations": [1.1, 1.2],
@@ -1049,12 +1043,11 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
         port = int(env_at_run["MASTER_PORT"])
         assert 1 <= port <= 65535
         assert env_at_run.get("TORCH_TPU_TOPOLOGY") == "2x2"
-        addrs = env_at_run["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
-        assert len(addrs) == world_size
-        sb_ports = {int(a.rsplit(":", 1)[1]) for a in addrs}
-        assert len(sb_ports) == world_size
-        assert all(a.startswith("localhost:") for a in addrs)
-        assert all(not (32768 <= p <= 60999) and p != port for p in sb_ports)
+        assert_non_ephemeral_slicebuilder_addresses(
+            env_at_run.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"),
+            world_size,
+            exclude=(port,),
+        )
         assert env_at_run.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS") == "1"
         assert tpu_calls == [{"nnodes": 1, "nproc_per_node": world_size}]
     else:

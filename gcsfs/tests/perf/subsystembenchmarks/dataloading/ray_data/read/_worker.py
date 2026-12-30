@@ -79,9 +79,7 @@ def _configure_post_ray_tpu_env(world_size: int) -> None:
     )
     # child_env keeps _RAY_NOSET_TPU_ENV, set before Ray started.
     _apply_env(child_env.child_env(spec))
-    child_env.pin_single_host_tpu_slicebuilder(
-        os.environ, world_size, exclude=(master_port,)
-    )
+    child_env.pin_single_host_tpu_slicebuilder(os.environ, world_size)
 
     from torch.tpu import distributed as tpu_distributed
 

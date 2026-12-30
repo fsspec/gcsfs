@@ -21,7 +21,10 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     nodes,
     placement,
 )
-from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import (
+    assert_non_ephemeral_slicebuilder_addresses,
+    fake_device,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -448,16 +451,7 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
 
     assert recorded["nnodes"] == 1
     assert recorded["nproc_per_node"] == 4
-    addrs = recorded["slicebuilder_before"].split(",")
-    assert len(addrs) == 4
-    seen_ports: set[int] = set()
-    for addr in addrs:
-        host, port_str = addr.rsplit(":", 1)
-        port = int(port_str)
-        assert host == "localhost"
-        assert not (32768 <= port <= 60999)
-        seen_ports.add(port)
-    assert len(seen_ports) == 4
+    assert_non_ephemeral_slicebuilder_addresses(recorded["slicebuilder_before"], 4)
     assert recorded["execv"] == (
         sys.executable,
         [

@@ -16,27 +16,18 @@ PORT_BLOCK_SIZE = 16
 
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 _EPHEMERAL_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
-_UNPRIVILEGED_PORT_START = 1024
-_MAX_PORT_EXCLUSIVE = 65536
-# Candidate non-ephemeral bands for single-host TPU SliceBuilder gRPC servers,
-# searched in order (each clipped to stay strictly outside ip_local_port_range):
-# 1. Primary (22000-28999): above Ray's worker range (10002-19999) and run-ci.sh's
+# Disjoint non-ephemeral candidate bands (half-open [lo, hi)), searched in order
+# after subtracting Linux's ip_local_port_range:
+# 1. (22000, 29000): above Ray's worker range (10002-19999) and run-ci.sh's
 #    PORT_BLOCK_START blocks (21000+), below torchrun rendezvous/master ports
 #    (29400-29599) and Linux's default ephemeral range (32768-60999).
-# 2. High fallback (max(61000, eph_hi + 1)-65535): above Linux's ephemeral range.
-# 3. Post-rendezvous fallback (29600-32767): above torchrun's default rdzv block.
-# 4. Pre-primary fallback (20000-21999): above Ray workers; may overlap sibling
-#    run-ci.sh CI blocks (only the current process's GCSFS_SUBSYSTEM_PORT_BASE
-#    block is excluded) if all higher bands are exhausted.
-# 5. Low unprivileged fallback (1024-10001): below Ray workers, for hosts tuned
-#    with a lowered ip_local_port_range start (e.g. 10000-65535).
-_NON_EPHEMERAL_PRIMARY_START = 22000
-_NON_EPHEMERAL_PRIMARY_END = 29000
-_NON_EPHEMERAL_HIGH_START = 61000
-_NON_EPHEMERAL_POST_RDZV_START = 29600
-_NON_EPHEMERAL_POST_RDZV_END = 32768
-_NON_EPHEMERAL_PRE_PRIMARY_START = 20000
-_NON_EPHEMERAL_LOW_END = 10002
+# 2. (61000, 65536): above Linux's default ephemeral range.
+# 3. (29600, 32768): above torchrun's default rendezvous block.
+_NON_EPHEMERAL_BANDS = (
+    (22000, 29000),
+    (61000, 65536),
+    (29600, 32768),
+)
 _IPV6_UNSUPPORTED_ERRNOS = frozenset(
     {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL}
 )
@@ -96,13 +87,11 @@ def pick_non_ephemeral_ports(count: int, *, exclude: Collection[int] = ()) -> li
     Excludes ``exclude`` and the current process's ``GCSFS_SUBSYSTEM_PORT_BASE`` block.
 
     Raises:
-        ValueError: If ``count`` is negative.
+        ValueError: If ``count`` is less than 1.
         RuntimeError: If fewer than ``count`` free non-ephemeral ports are available.
     """
-    if count < 0:
-        raise ValueError(f"count must be non-negative, got {count}")
-    if count == 0:
-        return []
+    if count < 1:
+        raise ValueError(f"count must be >= 1, got {count}")
 
     eph_lo, eph_hi = _read_ephemeral_port_range()
     excluded = set(exclude)
@@ -111,55 +100,30 @@ def pick_non_ephemeral_ports(count: int, *, exclude: Collection[int] = ()) -> li
         base_int = int(base)
         excluded.update(range(base_int, base_int + PORT_BLOCK_SIZE))
 
-    # Disjoint bands clipped to lie strictly outside [eph_lo, eph_hi].
-    bands = [
-        range(_NON_EPHEMERAL_PRIMARY_START, min(eph_lo, _NON_EPHEMERAL_PRIMARY_END)),
-        range(max(_NON_EPHEMERAL_HIGH_START, eph_hi + 1), _MAX_PORT_EXCLUSIVE),
-        range(
-            _NON_EPHEMERAL_POST_RDZV_START,
-            min(eph_lo, _NON_EPHEMERAL_POST_RDZV_END),
-        ),
-        range(
-            _NON_EPHEMERAL_PRE_PRIMARY_START,
-            min(eph_lo, _NON_EPHEMERAL_PRIMARY_START),
-        ),
-        range(_UNPRIVILEGED_PORT_START, min(eph_lo, _NON_EPHEMERAL_LOW_END)),
-    ]
-
     picked: list[int] = []
-    for band in bands:
-        n = len(band)
-        if n == 0:
-            continue
-        start = random.randrange(n)
-        for offset in range(n):
-            port = band[(start + offset) % n]
-            if port in excluded:
+    for lo, hi in _NON_EPHEMERAL_BANDS:
+        for sub_lo, sub_hi in (
+            (lo, min(hi, eph_lo)),
+            (max(lo, eph_hi + 1), hi),
+        ):
+            band = range(sub_lo, sub_hi)
+            n = len(band)
+            if n == 0:
                 continue
-            if _port_is_free_all_stacks(port):
-                picked.append(port)
-                if len(picked) == count:
-                    return picked
+            start = random.randrange(n)
+            for offset in range(n):
+                port = band[(start + offset) % n]
+                if port in excluded:
+                    continue
+                if _port_is_free_all_stacks(port):
+                    picked.append(port)
+                    if len(picked) == count:
+                        return picked
 
     raise RuntimeError(
         f"could only find {len(picked)}/{count} free non-ephemeral ports "
         f"(ephemeral range: [{eph_lo}, {eph_hi}])"
     )
-
-
-def tpu_single_host_slicebuilder_addresses(
-    nproc_per_node: int, *, exclude: Collection[int] = ()
-) -> str:
-    """Return ``TORCH_TPU_SLICEBUILDER_ADDRESSES`` with non-ephemeral localhost ports.
-
-    Raises:
-        ValueError: If ``nproc_per_node`` is less than 1.
-        RuntimeError: If fewer than ``nproc_per_node`` free non-ephemeral ports exist.
-    """
-    if nproc_per_node < 1:
-        raise ValueError(f"nproc_per_node must be >= 1, got {nproc_per_node}")
-    free_ports = pick_non_ephemeral_ports(nproc_per_node, exclude=exclude)
-    return ",".join(f"localhost:{p}" for p in free_ports)
 
 
 def find_free_port() -> int:

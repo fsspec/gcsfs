@@ -83,9 +83,9 @@ def test_dist_reexports_port_helpers():
 
 def test_read_ephemeral_port_range_parses_proc_and_falls_back(tmp_path, monkeypatch):
     proc_file = tmp_path / "ip_local_port_range"
-    proc_file.write_text("32768\t60999\n")
+    proc_file.write_text("49152\t65535\n")
     monkeypatch.setattr(ports, "_EPHEMERAL_RANGE_PATH", str(proc_file))
-    assert ports._read_ephemeral_port_range() == (32768, 60999)
+    assert ports._read_ephemeral_port_range() == (49152, 65535)
 
     proc_file.write_text("invalid")
     assert ports._read_ephemeral_port_range() == (32768, 60999)
@@ -128,36 +128,44 @@ def test_pick_non_ephemeral_ports_falls_back_above_ephemeral_range(monkeypatch):
     assert all(65501 <= p <= 65535 for p in picked)
 
 
-def test_pick_non_ephemeral_ports_falls_back_below_ray_range_when_widened(monkeypatch):
+def test_pick_non_ephemeral_ports_subtracts_ephemeral_range_symmetrically(monkeypatch):
     monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
-    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (10000, 65535))
+    monkeypatch.setattr(ports, "_port_is_free_all_stacks", lambda _p: True)
+    monkeypatch.setattr(ports.random, "randrange", lambda _n: 0)
+
+    # Ephemeral range entirely below the primary band leaves 22000-28999 intact.
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (10000, 20000))
+    assert ports.pick_non_ephemeral_ports(4) == [22000, 22001, 22002, 22003]
+
+    # Ephemeral range overlapping the lower part of the primary band keeps its tail.
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (22000, 28990))
+    assert ports.pick_non_ephemeral_ports(4) == [28991, 28992, 28993, 28994]
+
+
+def test_pick_non_ephemeral_ports_raises_when_ephemeral_range_covers_bands(monkeypatch):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
     monkeypatch.setattr(ports, "_port_is_free_all_stacks", lambda _p: True)
 
-    picked = ports.pick_non_ephemeral_ports(4)
-
-    assert len(picked) == 4
-    assert len(set(picked)) == 4
-    assert all(1024 <= p < 10000 for p in picked)
-
-    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (1024, 65535))
-    with pytest.raises(RuntimeError, match="non-ephemeral ports"):
-        ports.pick_non_ephemeral_ports(4)
+    # Must not dip below 22000 (which overlaps Ray workers, CI blocks, and
+    # TPU_RUNTIME_METRICS_PORTS 8431-8438); callers fall back cleanly instead.
+    for eph_range in ((10000, 65535), (1024, 65535)):
+        monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda r=eph_range: r)
+        with pytest.raises(RuntimeError, match="non-ephemeral ports"):
+            ports.pick_non_ephemeral_ports(4)
 
 
 def test_pick_non_ephemeral_ports_raises_when_exhausted(monkeypatch):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
     monkeypatch.setattr(ports, "_port_is_free_all_stacks", lambda _p: False)
     with pytest.raises(RuntimeError, match="non-ephemeral ports"):
         ports.pick_non_ephemeral_ports(2)
 
 
-def test_pick_non_ephemeral_ports_and_addresses_validate_count():
-    assert ports.pick_non_ephemeral_ports(0) == []
-    with pytest.raises(ValueError, match="non-negative"):
+def test_pick_non_ephemeral_ports_validates_count():
+    with pytest.raises(ValueError, match=">= 1"):
+        ports.pick_non_ephemeral_ports(0)
+    with pytest.raises(ValueError, match=">= 1"):
         ports.pick_non_ephemeral_ports(-1)
-    with pytest.raises(ValueError, match=">= 1"):
-        ports.tpu_single_host_slicebuilder_addresses(0)
-    with pytest.raises(ValueError, match=">= 1"):
-        ports.tpu_single_host_slicebuilder_addresses(-2)
 
 
 def test_port_is_free_all_stacks_tolerates_ipv4_only_hosts(monkeypatch):
@@ -229,9 +237,8 @@ def test_port_is_free_all_stacks_detects_real_ipv6_only_listener():
         assert ports._port_is_free_all_stacks(port) is False
 
 
-def test_pick_non_ephemeral_ports_prefers_post_rdzv_band_before_pre_primary(
-    monkeypatch,
-):
+def test_pick_non_ephemeral_ports_falls_back_to_post_rdzv_band(monkeypatch):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
     monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (32768, 60999))
     monkeypatch.setattr(ports.random, "randrange", lambda _n: 0)
     monkeypatch.setattr(
@@ -241,14 +248,6 @@ def test_pick_non_ephemeral_ports_prefers_post_rdzv_band_before_pre_primary(
     )
     assert ports.pick_non_ephemeral_ports(2) == [29600, 29601]
 
-
-def test_tpu_single_host_slicebuilder_addresses_formats_localhost_list(monkeypatch):
-    monkeypatch.setattr(
-        ports,
-        "pick_non_ephemeral_ports",
-        lambda n, exclude=(): [22010 + i for i in range(n)],
-    )
-    assert (
-        ports.tpu_single_host_slicebuilder_addresses(3)
-        == "localhost:22010,localhost:22011,localhost:22012"
-    )
+    monkeypatch.setattr(ports, "_port_is_free_all_stacks", lambda port: port < 22000)
+    with pytest.raises(RuntimeError, match="non-ephemeral ports"):
+        ports.pick_non_ephemeral_ports(2)
