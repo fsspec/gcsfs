@@ -2210,6 +2210,26 @@ def test_mv_file_fallback(gcs):
         mock_super_mv_file.assert_awaited_once_with(path1, path2)
 
 
+@pytest.mark.parametrize(
+    "path1,path2,recursive",
+    [
+        ("gs://{}/file1", "{}/file1", False),
+        ("{}/dir/file1", "{}/dir/", False),
+        ("{}/dir/", "{}/dir", True),
+    ],
+)
+def test_mv_onto_itself_keeps_object(gcs, path1, path2, recursive):
+    names = [TEST_BUCKET + "/file1", TEST_BUCKET + "/dir/file1"]
+    for name in names:
+        gcs.pipe(name, b"data")
+
+    gcs.mv(path1.format(TEST_BUCKET), path2.format(TEST_BUCKET), recursive=recursive)
+
+    gcs.invalidate_cache()
+    for name in names:
+        assert gcs.cat(name) == b"data"
+
+
 def test_mv_file_raises_filenotfound_from_moveto(gcs):
     path1 = TEST_BUCKET + "/file1.txt"
     path2 = TEST_BUCKET + "/file2.txt"

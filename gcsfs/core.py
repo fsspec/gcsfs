@@ -1825,6 +1825,11 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         if generation2:
             raise ValueError("Cannot move to specific object generation")
 
+        if (src_bucket, src_key) == (dest_bucket, dest_key) and not generation1:
+            # The moveTo API rejects this, and the copy/delete fallback would then
+            # copy the object onto itself and delete it.
+            return
+
         if src_bucket == dest_bucket and src_key and dest_key:
             try:
                 out = await self._call(
