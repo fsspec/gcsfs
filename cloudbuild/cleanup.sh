@@ -15,6 +15,10 @@ BACKGROUND_PIDS=()
 # Background deletes run at most this many at a time. Starting all ~45 at once
 # runs the e2-medium Cloud Build worker (4 GB) out of memory.
 MAX_PARALLEL_JOBS="${MAX_PARALLEL_JOBS:-8}"
+if ! (LC_ALL=C; [[ "${MAX_PARALLEL_JOBS}" =~ ^[1-9][0-9]*$ ]]); then
+    echo "ERROR: MAX_PARALLEL_JOBS must be a positive integer (got '${MAX_PARALLEL_JOBS}')" >&2
+    exit 1
+fi
 BACKGROUND_FAILED=0
 
 worker_count() {
@@ -62,6 +66,10 @@ wait_for_free_slot() {
         if ! wait -n -p pid "${BACKGROUND_PIDS[@]}"; then
             echo "A background job failed!"
             BACKGROUND_FAILED=1
+            if [[ -z "${pid}" ]]; then
+                BACKGROUND_PIDS=()
+                break
+            fi
         fi
         remaining=()
         for p in "${BACKGROUND_PIDS[@]}"; do

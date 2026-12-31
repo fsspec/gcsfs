@@ -291,3 +291,75 @@ def test_cleanup_reports_only_failing_bucket_in_mixed_batch(cleanup_env):
     assert len(error_lines) == 1
     assert "gs://gcsfs-test-zonal-deadbeef-gw0" in error_lines[0]
     assert "HTTPError 403: AccessDenied." in error_lines[0]
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "0",
+        "-1",
+        "abc",
+        "08",
+        " ",
+        " 1",
+        "1 ",
+        "\t1",
+        "1\n",
+        pytest.param("\u0662", id="non-ascii-digit"),
+    ],
+)
+def test_cleanup_rejects_invalid_max_parallel_jobs(cleanup_env, bad_value):
+    overrides = {"MAX_PARALLEL_JOBS": bad_value}
+    if not bad_value.isascii():
+        overrides["LC_ALL"] = "en_US.UTF-8"
+    proc, calls = _run_cleanup(cleanup_env, **overrides)
+
+    assert proc.returncode != 0
+    assert "MAX_PARALLEL_JOBS must be a positive integer" in proc.stderr
+    assert calls == []
+
+
+@pytest.mark.skipif(not HAS_BASH_51, reason="cleanup.sh requires Bash 5.1+")
+@pytest.mark.parametrize(
+    "good_value",
+    [pytest.param("", id="empty-uses-default"), pytest.param("1", id="one")],
+)
+def test_cleanup_accepts_empty_and_positive_max_parallel_jobs(cleanup_env, good_value):
+    proc, calls = _run_cleanup(cleanup_env, MAX_PARALLEL_JOBS=good_value)
+
+    assert proc.returncode == 0, proc.stderr
+    assert "MAX_PARALLEL_JOBS must be a positive integer" not in proc.stderr
+    assert any(c.startswith("gcloud storage rm ") for c in calls)
+
+
+@pytest.mark.skipif(not HAS_BASH_51, reason="cleanup.sh requires Bash 5.1+")
+@pytest.mark.parametrize(
+    ("max_jobs", "pids"),
+    [("0", "()"), ("1", "(999999999)")],
+    ids=["zero-limit", "unknown-pid"],
+)
+def test_cleanup_wait_for_free_slot_breaks_when_wait_returns_no_pid(max_jobs, pids):
+    fn_def = subprocess.run(
+        ["sed", "-n", "/^wait_for_free_slot()/,/^}/p", str(CLEANUP_SCRIPT)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    ).stdout
+    assert "wait_for_free_slot" in fn_def
+    script = (
+        f"set -e\n{fn_def}\n"
+        f"MAX_PARALLEL_JOBS={max_jobs}\n"
+        f"BACKGROUND_PIDS={pids}\n"
+        "BACKGROUND_FAILED=0\n"
+        "wait_for_free_slot\n"
+        'printf "failed=%s count=%s\\n" "$BACKGROUND_FAILED" "${#BACKGROUND_PIDS[@]}"\n'
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "failed=1 count=0" in proc.stdout
