@@ -51,8 +51,8 @@ def gcs_du(storage_client, gs_path: str):
 def _hf_num_rows(local_dir: str, filename: str) -> int:
     """Row count of one local shard, format inferred from its extension.
 
-    Delegates to ``datasets`` to stay format-agnostic (parquet, arrow, json,
-    csv, webdataset, ...); streaming avoids caching the decoded shard to disk.
+    Delegates to ``datasets`` to stay format-agnostic (arrow, json, csv,
+    webdataset, ...); streaming avoids caching the decoded shard to disk.
     """
     # Force offline: local packaged builders need no Hub access, and a
     # sandboxed metrics step must never block on a Hub round-trip.
@@ -67,15 +67,32 @@ def _hf_num_rows(local_dir: str, filename: str) -> int:
         streaming=True,
         cache_dir=local_dir,
     )
+    # Skip image/audio/video decoding when counting rows. ``datasets`` still
+    # calls ``Feature.encode_example`` on streaming rows, so image WebDataset
+    # shards still require ``Pillow`` (pinned in requirements.txt) and audio
+    # WebDataset shards still require ``torchcodec`` (not installed). Guard on
+    # known features because streaming csv/json/txt leave them unset and
+    # IterableDataset.decode(False) raises ValueError on unknown features.
+    if ds.features:
+        ds = ds.decode(False)
     return sum(1 for _ in ds)
 
 
+def _shard_num_rows(local_dir: str, filename: str) -> int:
+    """Read Parquet row counts from footer metadata; use ``datasets`` otherwise."""
+    if filename.lower().endswith(".parquet"):
+        import pyarrow.parquet as pq
+
+        return pq.read_metadata(os.path.join(local_dir, filename)).num_rows
+    return _hf_num_rows(local_dir, filename)
+
+
 def _download_and_count(blob) -> int:
-    """Download one shard to a temp dir and count its rows via ``datasets``."""
+    """Download one shard to a temp dir and count its rows."""
     with tempfile.TemporaryDirectory() as d:
         name = blob.name.rsplit("/", 1)[-1]
         blob.download_to_filename(os.path.join(d, name))
-        return _hf_num_rows(d, name)
+        return _shard_num_rows(d, name)
 
 
 def _largest_shard(blobs):
