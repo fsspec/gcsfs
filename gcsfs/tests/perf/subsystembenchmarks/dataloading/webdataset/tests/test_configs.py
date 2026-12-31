@@ -39,6 +39,14 @@ def test_no_case_starves_a_split():
         assert case.file_count >= case.split_count, f"{case.name} starves splits"
 
 
+def test_split_count_uses_active_world_size():
+    baseline = _baseline()
+    assert baseline.split_by_node and baseline.world_size == 8
+    assert baseline.split_count == 8 * max(baseline.num_workers, 1)
+    baseline.split_by_node = False
+    assert baseline.split_count == max(baseline.num_workers, 1)
+
+
 def test_read_concurrency_is_only_swept_where_it_can_take_effect():
     """Read concurrency requires buffer >= 2 * 5 MiB chunk threshold to take effect."""
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset import gcsfs_opener
@@ -182,13 +190,26 @@ def test_shard_shuffle_off_is_distinguishable_from_a_full_shuffle():
         ("jpeg_quality", 0, "jpeg_quality must be >="),
         ("jpeg_quality", 96, "jpeg_quality must be <="),
         ("pixel_budget", 783, "pixel_budget must be >="),
-        ("file_count", 31, "must be >= world_size"),
+        ("file_count", 31, "must be >= active ranks"),
         # Invalid enum values.
+        ("bucket_type", "bogus", "bucket_type must be one of"),
         ("fmt", "image_zip", "fmt must be one of"),
         ("gcs_read_mode", "bogus", "gcs_read_mode must be one of"),
         ("image_encoding", "webp", "image_encoding must be one of"),
         ("sample_shape", "triples", "sample_shape must be one of"),
         ("access", "random", "access must be one of"),
+        # Booleans rejected on integer fields.
+        ("pixel_budget", True, "pixel_budget must be an int"),
+        ("jpeg_quality", True, "jpeg_quality must be an int"),
+        ("shuffle_buffer_size", True, "shuffle_buffer_size must be an int"),
+        ("gcs_read_concurrency", True, "gcs_read_concurrency must be an int"),
+        ("read_buffer_bytes", False, "read_buffer_bytes must be an int"),
+        # Non-booleans rejected on boolean fields.
+        ("shard_shuffle", "true", "shard_shuffle must be a bool"),
+        ("shard_shuffle", 1, "shard_shuffle must be a bool"),
+        ("resampled", 0, "resampled must be a bool"),
+        ("decode", "false", "decode must be a bool"),
+        ("cache_dir_enabled", None, "cache_dir_enabled must be a bool"),
     ],
 )
 def test_validate_case_rejects_invalid_values(field, value, match):
@@ -215,14 +236,22 @@ def test_buffer_tags_separate_sub_mib_sizes():
 
     assert parameters._buffer_tag(32 * 2**20) == "buf32m"
     assert parameters._buffer_tag(1 << 20) == "buf1m"
+    assert parameters._buffer_tag(512 << 10) == "buf512k"
     assert parameters._buffer_tag(512 << 10) != parameters._buffer_tag(256 << 10)
+    assert parameters._buffer_tag(1536) == "buf1536b"
+    assert parameters._buffer_tag(500) == "buf500b"
 
 
 def test_sequential_case_carries_no_shard_shuffle_token():
-    """Sequential access disables shuffling and omits the noshsh ID token."""
+    """Sequential access disables shuffling and omits noshsh and sb ID tokens."""
     seq = next(c for c in _cases() if c.sweep_axis == "access")
     seq.shard_shuffle = False
+    seq.shuffle_buffer_size = 5000
     assert "noshsh" not in seq.benchmark_name()
+    assert "sb5000" not in seq.benchmark_name()
+    shuffled = _baseline()
+    shuffled.shuffle_buffer_size = 5000
+    assert "sb5000" in shuffled.benchmark_name()
 
 
 def test_exactly_one_case_decodes_inside_the_timed_loop():

@@ -7,6 +7,8 @@ import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks._common.config_loader import (
     OneFactorConfigurator,
+    describe_case,
+    require_int_min,
 )
 
 
@@ -176,6 +178,33 @@ def test_unknown_sweep_axis_is_rejected(tmp_path, monkeypatch):
         ValueError, match=r"unknown sweep axis.*workers.*baseline.*color"
     ):
         _configurator(tmp_path).generate_cases()
+
+
+def test_describe_case_formats_name_or_falls_back_to_sweep_axis():
+    p = _P("c", "b", "fake", "baseline", "red", 2)
+    assert describe_case(p) == "'case-red-2'"
+
+    class _BrokenP(_P):
+        def benchmark_name(self):
+            raise KeyError("bad")
+
+    broken = _BrokenP("c", "b", "fake", "bad_axis", "red", 2)
+    assert describe_case(broken) == "on sweep_axis 'bad_axis'"
+
+
+def test_require_int_min_validates_type_and_bound():
+    p = _P("c", "b", "fake", "baseline", "red", 2)
+    assert require_int_min(p, "size", 2, "custom") is None
+
+    with pytest.raises(ValueError, match=r"size must be >= 3, got 2 for case custom"):
+        require_int_min(p, "size", 3, "custom")
+
+    for bad in (True, False, 2.0, "2", None):
+        p_bad = _P("c", "b", "fake", "baseline", "red", bad)
+        with pytest.raises(
+            ValueError, match=r"size must be an int \(not bool\).*for case custom"
+        ):
+            require_int_min(p_bad, "size", 0, "custom")
 
 
 def test_config_defaults_to_configs_yaml(tmp_path, monkeypatch):

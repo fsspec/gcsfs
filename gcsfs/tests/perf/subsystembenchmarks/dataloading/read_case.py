@@ -71,10 +71,10 @@ def run_read_case(benchmark, monitor, params, driver, *, bucket_ctx=None):
         rcu.assert_storage_class(prefix, params.bucket_type)
         rapid_cache.warm_if_needed(prefix, params.bucket_type)
         rcu.warm_if_needed(prefix, params.bucket_type)
-        run_params = (
-            dataclasses.replace(params, rounds=1)
-            if params.bucket_type == "rapid_cache_cold"
-            else params
+        run_params = dataclasses.replace(
+            params,
+            rounds=1 if params.bucket_type == "rapid_cache_cold" else params.rounds,
+            world_size=params.max_world_size(),
         )
 
         expected_rows = manifest["sample_count"]
@@ -83,6 +83,15 @@ def run_read_case(benchmark, monitor, params, driver, *, bucket_ctx=None):
             result = driver.run_read(prefix, run_params, manifest)
         window_end = time.time()
 
+        if (
+            len(result.rows_per_epoch) != run_params.rounds
+            or len(result.durations) != run_params.rounds
+        ):
+            raise ValueError(
+                f"round count mismatch: expected {run_params.rounds} rounds, got "
+                f"{len(result.rows_per_epoch)} row counts and "
+                f"{len(result.durations)} durations"
+            )
         for rows in result.rows_per_epoch:
             if rows != expected_rows:
                 raise ValueError(

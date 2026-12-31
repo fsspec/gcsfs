@@ -12,6 +12,41 @@ import yaml
 
 CONFIG_ENV = "GCSFS_SUBSYSTEM_CONFIG"
 
+BUCKET = {
+    "regional": "reg",
+    "zonal": "zon",
+    "hns": "hns",
+    "rapid_cache_cold": "rccold",
+    "rapid_cache_warm": "rcwarm",
+    "standard_rcu_z": "rcuz",
+    "standard_rcu_warm": "rcuwarm",
+    "standard_rcu_cold": "rcucold",
+    "hns_rcu_z": "hnsrcuz",
+    "hns_rcu_warm": "hnsrcuwarm",
+    "hns_rcu_cold": "hnsrcucold",
+}
+
+
+def describe_case(p):
+    """Describe a case even if its benchmark name cannot be constructed."""
+    try:
+        return repr(p.benchmark_name())
+    except Exception:
+        return f"on sweep_axis {p.sweep_axis!r}"
+
+
+def require_int_min(p, field: str, minimum: int, case_desc: str) -> None:
+    """Validate that ``getattr(p, field)`` is a non-bool int >= ``minimum``."""
+    value = getattr(p, field)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"{field} must be an int (not bool), got {value!r} for case {case_desc}"
+        )
+    if value < minimum:
+        raise ValueError(
+            f"{field} must be >= {minimum}, got {value!r} for case {case_desc}"
+        )
+
 
 def group_config_path(group_dir: str) -> str:
     """Return the selected config YAML path under ``group_dir``."""

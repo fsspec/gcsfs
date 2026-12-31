@@ -72,12 +72,52 @@ def test_macrobenchmark_baseline_present():
 
 
 def test_shuffle_buffer_size_is_published_with_webdataset_semantics():
-    """Verify shuffle_buffer_size is 0 when access is sequential."""
+    """Verify shuffle columns reflect sequential vs shuffled access."""
     shuffled = next(c for c in _cases() if c.sweep_axis == "baseline")
     sequential = next(c for c in _cases() if c.access == "sequential")
 
     assert shuffled.extra_columns()["shuffle_buffer_size"] == 10000
+    assert shuffled.extra_columns()["shuffle_max_buffer_input_shards"] == 10
     assert sequential.extra_columns()["shuffle_buffer_size"] == 0
+    assert sequential.extra_columns()["shuffle_max_buffer_input_shards"] is None
+
+
+def test_parquet_row_group_size_is_none_for_non_parquet_formats():
+    cases = _cases()
+    jsonl_cases = [c for c in cases if c.fmt == "pretok_jsonl"]
+    parquet_cases = [c for c in cases if c.fmt.endswith("_parquet")]
+
+    assert jsonl_cases and parquet_cases
+    assert all(
+        c.extra_columns()["parquet_row_group_size_rows"] is None for c in jsonl_cases
+    )
+    assert all(
+        c.extra_columns()["parquet_row_group_size_rows"] == c.row_group_size
+        for c in parquet_cases
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        # Smoke check that OneFactorReadConfigurator.validate_case runs.
+        ("bucket_type", "bogus", "bucket_type must be one of"),
+        ("seq_len", 0, "seq_len must be >= 1"),
+        ("row_group_size", 0, "row_group_size must be >= 1"),
+        ("shuffle_buffer_size", 0, "shuffle_buffer_size must be >= 1"),
+        ("max_buffer_input_shards", -1, "max_buffer_input_shards must be >= 0"),
+        ("seq_len", True, "seq_len must be an int"),
+        ("row_group_size", True, "row_group_size must be an int"),
+        ("shuffle_buffer_size", True, "shuffle_buffer_size must be an int"),
+        ("max_buffer_input_shards", False, "max_buffer_input_shards must be an int"),
+    ],
+)
+def test_validate_case_rejects_invalid_values(field, value, match):
+    configurator = HuggingFaceReadConfigurator(CONFIG)
+    case = next(c for c in configurator.generate_cases() if c.sweep_axis == "baseline")
+    setattr(case, field, value)
+    with pytest.raises(ValueError, match=match):
+        configurator.validate_case(case)
 
 
 def test_bucket_type_uniform_from_run_env(monkeypatch):

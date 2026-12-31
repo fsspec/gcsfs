@@ -12,10 +12,12 @@ _GCS_MODE_TAGS = {"readahead_32mb": "ra32m", "whole_object": "whole"}
 
 
 def _buffer_tag(read_buffer_bytes):
-    """Formats read buffer size into an ID tag (e.g. buf32m or buf512k)."""
+    """Formats read buffer size into an ID tag (e.g. buf32m, buf512k, or buf500b)."""
     if read_buffer_bytes % 2**20 == 0:
         return f"buf{read_buffer_bytes // 2**20}m"
-    return f"buf{read_buffer_bytes // 2**10}k"
+    if read_buffer_bytes % 2**10 == 0:
+        return f"buf{read_buffer_bytes // 2**10}k"
+    return f"buf{read_buffer_bytes}b"
 
 
 @dataclass
@@ -42,8 +44,8 @@ class WebDatasetReadParameters(ReadParameters):
 
     @property
     def split_count(self):
-        """Total shard consumer splits: world_size * max(num_workers, 1)."""
-        return self.world_size * max(self.num_workers, 1)
+        """Total shard consumer splits: active ranks * max(num_workers, 1)."""
+        return self.max_world_size() * max(self.num_workers, 1)
 
     @property
     def shards_per_split(self):
@@ -114,7 +116,7 @@ class WebDatasetReadParameters(ReadParameters):
         # Only tag disabled shard shuffle if sample shuffle is active.
         if self.sample_shuffle_enabled and not self.shard_shuffle:
             tokens.append("noshsh")
-        if self.shuffle_buffer_size != 1000:
+        if self.sample_shuffle_enabled and self.shuffle_buffer_size != 1000:
             tokens.append(f"sb{self.shuffle_buffer_size}")
         if self.resampled:
             tokens.append("resamp")

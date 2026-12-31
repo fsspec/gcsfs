@@ -50,11 +50,15 @@ class HFReadParameters(ReadParameters):
     def extra_columns(self):
         return {
             "persistent_data_loader_workers_enabled": self.num_workers > 0,
-            "shuffle_max_buffer_input_shards": self.max_buffer_input_shards,
+            "shuffle_max_buffer_input_shards": (
+                self.max_buffer_input_shards if self.access == "shuffled" else None
+            ),
             # 0 represents no shuffling for sequential access.
             "shuffle_buffer_size": (
                 self.shuffle_buffer_size if self.access == "shuffled" else 0
             ),
             "sample_sequence_length_tokens": self.seq_len,
-            "parquet_row_group_size_rows": self.row_group_size,
+            "parquet_row_group_size_rows": (
+                self.row_group_size if self.fmt.endswith("_parquet") else None
+            ),
         }

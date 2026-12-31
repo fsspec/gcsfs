@@ -8,22 +8,11 @@ import dataclasses
 import os
 
 from gcsfs.tests.perf.subsystembenchmarks._common.config_loader import (
+    BUCKET,
     OneFactorConfigurator,
+    describe_case,
+    require_int_min,
 )
-
-_BUCKET = {
-    "regional": "reg",
-    "zonal": "zon",
-    "hns": "hns",
-    "rapid_cache_cold": "rccold",
-    "rapid_cache_warm": "rcwarm",
-    "standard_rcu_z": "rcuz",
-    "standard_rcu_warm": "rcuwarm",
-    "standard_rcu_cold": "rcucold",
-    "hns_rcu_z": "hnsrcuz",
-    "hns_rcu_warm": "hnsrcuwarm",
-    "hns_rcu_cold": "hnsrcucold",
-}
 
 # Traversal patterns published in the read_access_pattern column.
 ACCESS_PATTERNS = ("sequential", "shuffled")
@@ -106,7 +95,7 @@ class ReadParameters:
             div = "div" if self.file_count % self.world_size == 0 else "indiv"
             parts.append(f"splitws{self.world_size}{div}")
         parts += self._id_extra_tokens()
-        parts.append(_BUCKET[self.bucket_type])
+        parts.append(BUCKET[self.bucket_type])
         if self.prefetch_factor != 2:
             parts.append(f"pf{self.prefetch_factor}")
         return "-".join(parts)
@@ -126,8 +115,34 @@ class OneFactorReadConfigurator(OneFactorConfigurator):
         )
 
     def validate_case(self, p):
-        if p.rounds < 1:
-            # Prevent drivers from failing on empty round loops (rounds must be >= 1).
+        case_desc = describe_case(p)
+        if not isinstance(p.bucket_type, str) or p.bucket_type not in BUCKET:
             raise ValueError(
-                f"rounds must be >= 1, got {p.rounds!r} for case {p.benchmark_name()!r}"
+                f"bucket_type must be one of {tuple(BUCKET)}, got {p.bucket_type!r} "
+                f"for case {case_desc}"
+            )
+        if p.FMT_TAGS and (not isinstance(p.fmt, str) or p.fmt not in p.FMT_TAGS):
+            raise ValueError(
+                f"fmt must be one of {tuple(p.FMT_TAGS)}, got {p.fmt!r} "
+                f"for case {case_desc}"
+            )
+        for field, minimum in (
+            ("rounds", 1),
+            ("file_count", 1),
+            ("rows_per_file", 1),
+            ("world_size", 1),
+            ("batch_size", 1),
+            ("num_workers", 0),
+            ("prefetch_factor", 1),
+        ):
+            require_int_min(p, field, minimum, case_desc)
+        if not isinstance(p.access, str) or p.access not in ACCESS_PATTERNS:
+            raise ValueError(
+                f"access must be one of {ACCESS_PATTERNS}, got {p.access!r} "
+                f"for case {case_desc}"
+            )
+        if not isinstance(p.split_by_node, bool):
+            raise ValueError(
+                f"split_by_node must be a bool, got {p.split_by_node!r} "
+                f"for case {case_desc}"
             )
