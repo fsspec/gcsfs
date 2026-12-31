@@ -1,5 +1,12 @@
+"""Shared LLaMA tensor-parallel plan helper.
+
+Kept free of top-level ``torch`` imports so non-torch tooling and tests can
+import this module directly.
+"""
+
+
 def apply_llama_tp(model, tp_mesh) -> None:
-    """Applies tensor parallelism to a LLaMA model: shards embed_tokens, lm_head, and decoder layers.
+    """Apply tensor parallelism to a LLaMA model's embeddings, head, and layers.
 
     Top-level modules that are absent (e.g. on a pipeline stage) are skipped.
     """

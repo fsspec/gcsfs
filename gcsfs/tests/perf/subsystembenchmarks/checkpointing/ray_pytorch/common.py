@@ -19,6 +19,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 
+from gcsfs.tests.perf._common.llama import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     child_env,
@@ -26,7 +27,6 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
 )
 from gcsfs.tests.perf.subsystembenchmarks._common.ports import find_free_port
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import cpu_main_path
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing._llama_tp import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
     MODEL_CACHE_DIR_ENV,
     cache_root,

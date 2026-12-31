@@ -369,7 +369,6 @@ subsystembenchmarks/
 │   ├── driver.py           # checkpoint-driver interface
 │   ├── configurator.py     # config loading for checkpoint groups
 │   ├── _dist.py            # CPU mp.spawn helpers, distributed env setup, round reduction
-│   ├── _llama_tp.py        # shared LLaMA tensor-parallel plan
 │   ├── model_staging.py    # lazy, locked, atomic GCS model weight staging
 │   ├── pytorch/            # shared DCP library (_worker, layout, model, parallelize, planners, reference, state, read/, write/)
 │   ├── pytorch_save/       # runnable DCP save group
@@ -382,4 +381,5 @@ subsystembenchmarks/
 
 Each runnable group directory has `configs.yaml`, `configs.py`,
 `requirements.txt`, and benchmark tests (`pytorch_{save,load,reshard}` share
-`parameters.py` and `read/`/`write/` drivers under `checkpointing/pytorch/`).
+`parameters.py` and `read/`/`write/` drivers under `checkpointing/pytorch/`,
+and the LLaMA tensor-parallel plan lives in `../_common/llama.py`).

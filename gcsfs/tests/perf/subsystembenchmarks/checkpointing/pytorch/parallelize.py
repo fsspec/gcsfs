@@ -3,7 +3,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import Shard
 
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing._llama_tp import apply_llama_tp
+from gcsfs.tests.perf._common.llama import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.layout import (
     STRATEGY_MESH_DIMS,
     Layout,
