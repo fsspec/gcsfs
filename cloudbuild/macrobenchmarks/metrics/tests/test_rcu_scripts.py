@@ -258,6 +258,7 @@ def init_env(env):
         "_SIMULATED_STEP_COMPUTE_SECONDS": "0.0",
         "_NODES": "2",
         "_RANKS_PER_NODE": "4",
+        "_STEPS": "100",
         "_CHECKPOINT_INTERVAL": "25",
         "_CKPT_TO_KEEP": "1",
         "_PER_DEVICE_BATCH": "8",

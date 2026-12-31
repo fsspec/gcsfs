@@ -12,13 +12,18 @@ source "$(dirname "$0")/lib.sh"
 trap 'record_failure scrape-metrics' ERR
 skip_if_failed
 source "${BUILD_VARS_FILE}" || { record_failure scrape-metrics; exit 1; }
-python3 -m pip install --quiet --no-cache-dir --disable-pip-version-check --root-user-action=ignore -r cloudbuild/macrobenchmarks/metrics/requirements.txt
+if ! retry python3 -m pip install --quiet --no-cache-dir --disable-pip-version-check --root-user-action=ignore -r cloudbuild/macrobenchmarks/metrics/requirements.txt; then
+  echo "ERROR: failed to install macrobenchmark metrics requirements after 3 attempts." >&2
+  record_failure scrape-metrics
+  exit 1
+fi
 START_TIME=$(cat "${WORKSPACE_DIR}/start_time.txt")
 END_TIME=$(cat "${WORKSPACE_DIR}/end_time.txt")
+LOG_END_TIME=$(date -u -d "${END_TIME} + 60 seconds" +%Y-%m-%dT%H:%M:%SZ)
 RAW_DIR="${WORKSPACE_DIR}/raw_metrics"
 cd cloudbuild/macrobenchmarks
-DATE_DIR=$(date +%Y%m%d)
-TS_DIR=$(date +%Y%m%d-%H%M%S)
+DATE_DIR=$(date -u +%Y%m%d)
+TS_DIR=$(date -u +%Y%m%d-%H%M%S)
 SUMMARY="${WORKSPACE_DIR}/${TS_DIR}.csv"
 MIN_WRITE_DATAPOINTS=$((${_STEPS} / ${_CHECKPOINT_INTERVAL}))
 if [ "$MIN_WRITE_DATAPOINTS" -lt 1 ]; then
@@ -89,7 +94,7 @@ fi
 run_calculate() {
   python3 -m metrics.calculate \
       --run-id "$RUN_ID" --workload-name "$WORKLOAD_ID" \
-      --requirements "${_REQUIREMENTS}" --in-dir "$RAW_DIR" --out-file "$1" \
+      --requirements "$(redact_urls "${_REQUIREMENTS}")" --in-dir "$RAW_DIR" --out-file "$1" \
       --expected-steps "${_STEPS}" \
       --min-write-datapoints "$MIN_WRITE_DATAPOINTS" \
       --min-restore-datapoints "$MIN_RESTORE_DATAPOINTS" \
@@ -136,19 +141,25 @@ for ((attempt = 1; attempt <= SCRAPE_MAX_ATTEMPTS; attempt++)); do
   if ! python3 -m "${PARSER_MODULE}" \
       --run-id "$RUN_ID" --project "$LOGS_PROJECT" \
       "${PARSER_SCOPE_ARGS[@]}" \
-      --start-time "$START_TIME" --end-time "$END_TIME" \
+      --start-time "$START_TIME" --end-time "$LOG_END_TIME" \
       --checkpoint-location "gs://$CHECKPOINT_BUCKET/checkpoints" \
       --out-dir "$RAW_DIR"; then
-    echo "Scrape failed (transient?); waiting before retry..."
-    sleep "$SCRAPE_RETRY_SLEEP_SECONDS"
+    if (( attempt < SCRAPE_MAX_ATTEMPTS )); then
+      echo "Scrape failed (transient?); waiting before retry..."
+      sleep "$SCRAPE_RETRY_SLEEP_SECONDS"
+    else
+      echo "Scrape failed on final attempt."
+    fi
     continue
   fi
   if run_calculate "$SUMMARY"; then
     SCRAPE_OK=true
     break
   fi
-  echo "Required metrics incomplete; waiting for Cloud Logging ingestion..."
-  sleep "$SCRAPE_RETRY_SLEEP_SECONDS"
+  if (( attempt < SCRAPE_MAX_ATTEMPTS )); then
+    echo "Required metrics incomplete; waiting for Cloud Logging ingestion..."
+    sleep "$SCRAPE_RETRY_SLEEP_SECONDS"
+  fi
 done
 if [ "$SCRAPE_OK" != "true" ]; then
   echo "Metrics still incomplete after retries."

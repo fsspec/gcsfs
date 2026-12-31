@@ -36,14 +36,14 @@ helm install "$RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   "${SHARED_HELM_ARGS[@]}" \
   "${PARALLEL_UPLOAD_ARGS[@]}" \
   --set gcsfs.ckptWritePath="gs://$CHECKPOINT_BUCKET/checkpoints" \
-  --set-string gcsfs.ckptLoadPath="${EFFECTIVE_LOAD_PATH}" \
+  --set-literal gcsfs.ckptLoadPath="${EFFECTIVE_LOAD_PATH}" \
   --set workload.steps="${_STEPS}" \
   --set workload.ckptWriterInterval="${_CHECKPOINT_INTERVAL}" \
   --set workload.ckptToKeep="${_CKPT_TO_KEEP}" \
   --set workload.perDeviceBatch="${_PER_DEVICE_BATCH}" \
   --set workload.gradAccum="${_GRAD_ACCUM}" \
   --set workload.simulatedStepComputeSeconds="${_SIMULATED_STEP_COMPUTE_SECONDS}" \
-  --set-string workload.scenario="${_SCENARIO:-}"
+  --set-literal workload.scenario="${_SCENARIO:-}"
 if ! wait_for_jobset "$RUN_ID" run-workload 2700 "${WORKSPACE_DIR}/start_time.txt"; then
   exit 1
 fi
