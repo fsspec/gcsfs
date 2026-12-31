@@ -11,6 +11,7 @@ from torch.multiprocessing.spawn import ProcessRaisedException
 
 pytest.importorskip("transformers")
 
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (  # noqa: E402
     ResourceSnapshot,
 )
@@ -469,9 +470,9 @@ def test_torchrun_setup_checks_both_layouts_and_runs_save_source(
     worker_calls = []
     monkeypatch.setattr(driver, "prepare", lambda p, *layouts: prepared.append(layouts))
     monkeypatch.setattr(
-        common,
-        "run_worker",
-        lambda op, prefix, p, **kw: worker_calls.append(
+        _dist,
+        "run_torchrun_worker",
+        lambda module, op, prefix, p, **kw: worker_calls.append(
             (op, kw["world_size"], kw["rdzv_id"])
         ),
     )

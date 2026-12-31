@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import functools
 import json
 import os
@@ -14,7 +13,7 @@ import fsspec
 import torch
 import torch.distributed as dist
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     cpu_main_path,
@@ -23,9 +22,9 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import CheckpointDriver
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
-    _stage_model_locked,
     model_lock,
     stage_model,
+    stage_model_locked,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (
     build,
@@ -121,9 +120,17 @@ def write_stats(stats_dir: str, rank: int, stats: dict) -> None:
         json.dump(stats, f)
 
 
+def _rank_sort_key(name: str) -> tuple[int, int, str]:
+    if name.startswith("rank") and name.endswith(".json"):
+        stem = name[len("rank") : -len(".json")]
+        if stem.isdigit():
+            return (0, int(stem), name)
+    return (1, 0, name)
+
+
 def read_stats(stats_dir: str) -> list[dict]:
     stats = []
-    for name in sorted(os.listdir(stats_dir)):
+    for name in sorted(os.listdir(stats_dir), key=_rank_sort_key):
         with open(os.path.join(stats_dir, name)) as f:
             stats.append(json.load(f))
     return stats
@@ -151,32 +158,6 @@ def spawn_with_stats(prefix, params, target_fn, world_size, weights):
         if ranks is not None:
             ranks.close()
         raise
-
-
-def run_worker(
-    op: str,
-    prefix: str,
-    params,
-    *,
-    world_size: int,
-    rdzv_id: str,
-    node_group: NodeGroup | None = None,
-    expect_result: bool = False,
-) -> dict | None:
-    """Launch ``_worker.py`` via torchrun; return its result on the leader node."""
-    return launcher.run_json_worker(
-        functools.partial(
-            launcher.run_torchrun,
-            world_size=world_size,
-            rdzv_id=rdzv_id,
-            node_group=node_group,
-        ),
-        WORKER_MODULE,
-        ["--op", op],
-        {"prefix": prefix, "params": dataclasses.asdict(params)},
-        # Global rank 0, which writes the result, runs on the leader node.
-        expect_result=expect_result and (node_group is None or node_group.is_leader),
-    )
 
 
 class DCPDriver(CheckpointDriver):
@@ -210,7 +191,7 @@ class DCPDriver(CheckpointDriver):
             meta_model = build_model(model_id)
             for layout in set(layouts):
                 check_model_layout(meta_model, layout)
-            _stage_model_locked(model_id)
+            stage_model_locked(model_id)
             ensure_canonical_weights(model_id)
 
     def is_checkpoint_file(self, path: str) -> bool:

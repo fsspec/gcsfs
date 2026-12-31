@@ -3,6 +3,7 @@ import os
 import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks._common import placement
+from gcsfs.tests.perf.subsystembenchmarks._common.cli import CASE_TIMEOUT_SECONDS
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.huggingface_datasets import (
     configs,
 )
@@ -19,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 CASES = configs.HuggingFaceReadConfigurator(configs.__file__).generate_cases()
 
 
+@pytest.mark.timeout(CASE_TIMEOUT_SECONDS)
 @pytest.mark.parametrize("params", placement.select(CASES))
 def test_read(benchmark, params, monitor):
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.huggingface_datasets.read.driver import (

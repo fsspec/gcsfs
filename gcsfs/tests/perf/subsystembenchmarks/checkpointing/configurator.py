@@ -20,9 +20,10 @@ _BUCKET = {
     "hns_rcu_warm": "hnsrcuwarm",
     "hns_rcu_cold": "hnsrcucold",
 }
-_STRATEGY = {
-    # pytorch_lightning and ray_pytorch: fsdp_* is FSDP1 (FSDPStrategy),
-    # model_parallel_* is FSDP2 + TP (ModelParallelStrategy).
+STRATEGY = {
+    # pytorch_lightning: fsdp_* is FSDP1 (FSDPStrategy), model_parallel_* is
+    # FSDP2 + TP (ModelParallelStrategy). ray_pytorch: both use FSDP2
+    # (fully_shard), plus apply_llama_tp for model_parallel_* when TP > 1.
     "single": "sgl",
     "ddp": "ddp",
     "fsdp_sharded": "fsdp-shd",
@@ -46,7 +47,7 @@ _STRATEGY = {
 _RUN_LEVEL_KEYS = ("bucket_type", "parallel_upload")
 
 
-def _model_id_slug(model_id: str) -> str:
+def model_id_slug(model_id: str) -> str:
     name = os.path.basename(model_id.rstrip("/"))
     return name.lower().replace("-", "_").replace(".", "_")
 
@@ -54,6 +55,29 @@ def _model_id_slug(model_id: str) -> str:
 def parallel_upload_switch():
     """The run's parallel upload switch (set by run.py): "true", "false" or None."""
     return os.environ.get("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD") or None
+
+
+def bucket_prefix_mark():
+    """Return the pytest skipif mark guarding live-GCS checkpoint benchmarks."""
+    import pytest
+
+    return pytest.mark.skipif(
+        not os.environ.get("GCSFS_SUBSYSTEM_BUCKET_PREFIX"),
+        reason=(
+            "the checkpoint benchmarks create a bucket per case; "
+            "CI-only (run.py exports the prefix)"
+        ),
+    )
+
+
+def select_cases(configurator_cls, config_file, scenario=None):
+    """Generate and placement-select checkpoint cases, optionally filtered by scenario."""
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    cases = configurator_cls(config_file).generate_cases()
+    if scenario is not None:
+        cases = [c for c in cases if c.scenario == scenario]
+    return placement.select(cases)
 
 
 @dataclasses.dataclass
@@ -68,7 +92,7 @@ class CheckpointParameters:
     framework: str
 
     model_id: str
-    strategy: str  # a key of _STRATEGY
+    strategy: str  # a key of STRATEGY
     world_size: int = 1
     tensor_parallel_size: int = 1
     data_parallel_size: int = 1
@@ -108,8 +132,8 @@ class CheckpointParameters:
         op = "load" if "read" in self.scenario else "save"
         parts = [
             op,
-            _model_id_slug(self.model_id),
-            _STRATEGY[self.strategy],
+            model_id_slug(self.model_id),
+            STRATEGY[self.strategy],
         ]
 
         # Encode setup topology if it differs from load topology (cross_size axis)
@@ -155,8 +179,9 @@ class OneFactorCheckpointConfigurator(OneFactorConfigurator):
             rounds=common_config.get("rounds", 1),
             scenario=scenario["scenario"],
             bucket_type=os.environ.get("GCSFS_SUBSYSTEM_BUCKET_TYPE", "regional"),
-            model_id=os.environ.get(
-                "GCSFS_SUBSYSTEM_MODEL_ID", common_config.get("model_id")
+            model_id=(
+                os.environ.get("GCSFS_SUBSYSTEM_MODEL_ID")
+                or common_config.get("model_id")
             ),
             parallel_upload=(
                 parallel_upload_switch() == "true" and "write" in scenario["scenario"]

@@ -8,11 +8,14 @@ from collections.abc import Iterator, Mapping, Sequence
 import torch
 from safetensors.torch import safe_open, save_file
 from torch.distributed.tensor import DTensor
+
+# TODO: switch to a public PyTorch DTensor API once one exposes local shape and
+# global offset from (shape, device_mesh, placements).
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from transformers import AutoModelForCausalLM
 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
-    _ensure_open_file_limit,
+    ensure_open_file_limit,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
     cache_root,
@@ -267,7 +270,7 @@ def load_weights(model_id: str) -> MmapWeightStore:
 
 def load_shared_weights(model_id: str) -> dict[str, torch.Tensor]:
     """Main's CPU loader: the full state dict in shared memory for ``mp.spawn`` ranks."""
-    _ensure_open_file_limit()
+    ensure_open_file_limit()
     model = AutoModelForCausalLM.from_pretrained(
         model_dir(model_id), dtype=torch.bfloat16, local_files_only=True
     )

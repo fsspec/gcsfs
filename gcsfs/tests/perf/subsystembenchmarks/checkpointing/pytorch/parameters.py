@@ -5,7 +5,7 @@ from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
     _BUCKET,
     CheckpointParameters,
-    _model_id_slug,
+    model_id_slug,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.layout import (
     STRATEGY_MESH_DIMS,
@@ -19,8 +19,9 @@ __all__ = ["STRATEGY_MESH_DIMS", "PyTorchCheckpointParameters"]
 class PyTorchCheckpointParameters(CheckpointParameters):
     """Parameters for a native PyTorch checkpoint benchmark case."""
 
-    # DCP cases wider than one node run across `ceil(world_size / devices_per_node)`
-    # nodes with --nodes; other groups are single-node only.
+    # DCP cases wider than one node run across `max_world_size() // devices_per_node`
+    # nodes with --nodes (must divide evenly, and timed `world_size` must too
+    # when wider than one node); other groups are single-node only.
     MULTI_NODE = True
 
     data_parallel_replicate_size: int = 1
@@ -88,7 +89,7 @@ class PyTorchCheckpointParameters(CheckpointParameters):
         source = self.source_layout()
         parts = [
             op,
-            _model_id_slug(self.model_id),
+            model_id_slug(self.model_id),
             target.token(),
         ]
         if source != target:

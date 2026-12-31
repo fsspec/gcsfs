@@ -13,7 +13,9 @@ from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, nodes, por
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     MAX_RANKS,
-    _normalize_local_results,
+    MIN_OPEN_FILES,
+    ensure_open_file_limit,
+    normalize_local_results,
     reduce_durations,
     run_split,
     setup_distributed_env,
@@ -230,8 +232,8 @@ def test_normalize_local_results_rebases_monotonic_clocks():
         [(50000.0, 50005.9), (50020.2, 50022.8)],
     ]
 
-    norm0 = _normalize_local_results(node0, rounds=2)
-    norm1 = _normalize_local_results(node1, rounds=2)
+    norm0 = normalize_local_results(node0, rounds=2)
+    norm1 = normalize_local_results(node1, rounds=2)
 
     assert norm0[0][0] == pytest.approx((0.2, 5.5))
     assert norm0[1][0] == pytest.approx((0.0, 5.8))
@@ -242,8 +244,8 @@ def test_normalize_local_results_rebases_monotonic_clocks():
     assert durations == pytest.approx([6.2, 3.0])
 
     # Empty / None results handled cleanly
-    assert _normalize_local_results([], rounds=2) == []
-    assert _normalize_local_results([None, None], rounds=2) == [None, None]
+    assert normalize_local_results([], rounds=2) == []
+    assert normalize_local_results([None, None], rounds=2) == [None, None]
     assert reduce_durations([None, None], world_size=2, rounds=2) == []
 
 
@@ -549,3 +551,108 @@ def test_spawn_split_raises_soft_nofile_limit_for_shared_tensors(tmp_path):
         assert new_soft > 1024
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (old_soft, old_hard))
+
+
+def test_ensure_open_file_limit_preserves_rlim_infinity(monkeypatch):
+    import resource
+
+    set_calls: list[tuple] = []
+    monkeypatch.setattr(
+        resource,
+        "setrlimit",
+        lambda res, lim: set_calls.append((res, lim)),
+    )
+
+    # RLIM_INFINITY (-1 on Linux) must not be downgraded to MIN_OPEN_FILES.
+    monkeypatch.setattr(
+        resource,
+        "getrlimit",
+        lambda res: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+    )
+    ensure_open_file_limit()
+    assert set_calls == []
+
+    # Low finite soft limit with unlimited hard limit is raised to MIN_OPEN_FILES.
+    monkeypatch.setattr(
+        resource,
+        "getrlimit",
+        lambda res: (1024, resource.RLIM_INFINITY),
+    )
+    ensure_open_file_limit()
+    assert set_calls == [
+        (resource.RLIMIT_NOFILE, (MIN_OPEN_FILES, resource.RLIM_INFINITY))
+    ]
+
+    # Already sufficient finite soft limit is untouched.
+    set_calls.clear()
+    monkeypatch.setattr(
+        resource,
+        "getrlimit",
+        lambda res: (MIN_OPEN_FILES, resource.RLIM_INFINITY),
+    )
+    ensure_open_file_limit()
+    assert set_calls == []
+
+
+def test_spawn_split_drains_queued_results_when_ranks_exit_after_get_timeout(
+    monkeypatch,
+):
+    import queue as queue_mod
+    import types
+
+    managers = []
+    contexts = []
+
+    class _RaceQueue:
+        def __init__(self, items):
+            self._items = list(items)
+
+        def get(self, timeout=None):
+            raise queue_mod.Empty
+
+        def get_nowait(self):
+            if not self._items:
+                raise queue_mod.Empty
+            return self._items.pop(0)
+
+    class _FakeManager:
+        def __init__(self, items):
+            self.q = _RaceQueue(items)
+            self.shutdown_calls = 0
+            managers.append(self)
+
+        def Queue(self):
+            return self.q
+
+        def shutdown(self):
+            self.shutdown_calls += 1
+
+    class _FakeContext:
+        def __init__(self):
+            self.join_timeouts = []
+            contexts.append(self)
+
+        def join(self, timeout=None):
+            self.join_timeouts.append(timeout)
+            return True
+
+    queued = [[(0.0, 1.0)], [(0.0, 2.0)]]
+    monkeypatch.setattr(_dist, "ensure_open_file_limit", lambda: None)
+    monkeypatch.setattr(_dist, "find_free_port", lambda: 29501)
+    monkeypatch.setattr(
+        torch.multiprocessing,
+        "get_context",
+        lambda _m: types.SimpleNamespace(Manager=lambda: _FakeManager(queued)),
+    )
+    monkeypatch.setattr(torch.multiprocessing, "spawn", lambda *a, **kw: _FakeContext())
+    params = types.SimpleNamespace(world_size=2, rounds=1)
+    spawned = spawn_split("prefix", params, lambda *a: None)
+    assert spawned.durations == [2.0]
+    assert managers[-1].shutdown_calls == 0
+    assert contexts[-1].join_timeouts == [0]
+
+    queued = [[(0.0, 1.0)]]
+    with pytest.raises(RuntimeError, match="ranks exited without reporting results"):
+        spawn_split("prefix", params, lambda *a: None)
+    assert managers[-1].shutdown_calls == 1
+    assert contexts[-1].join_timeouts == [0]

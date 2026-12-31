@@ -5,6 +5,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
 from gcsfs.tests.perf.subsystembenchmarks._common import nodes
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     cpu_main_path,
     run_split,
@@ -130,7 +131,8 @@ class PyTorchCheckpointWriteDriver(DCPDriver):
         world_size = params.target_layout().world_size
 
         def _verify() -> None:
-            common.run_worker(
+            _dist.run_torchrun_worker(
+                common.WORKER_MODULE,
                 "verify_saved",
                 step_prefix(prefix, params.rounds - 1),
                 params,
@@ -139,7 +141,8 @@ class PyTorchCheckpointWriteDriver(DCPDriver):
                 node_group=node_group,
             )
 
-        data = common.run_worker(
+        data = _dist.run_torchrun_worker(
+            common.WORKER_MODULE,
             "save",
             prefix,
             params,

@@ -18,6 +18,7 @@ from torch.distributed.checkpoint.metadata import (  # noqa: E402
 from torch.multiprocessing.spawn import ProcessRaisedException  # noqa: E402
 
 from gcsfs.tests.perf.subsystembenchmarks._common import launcher  # noqa: E402
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (  # noqa: E402
     ResourceSnapshot,
 )
@@ -66,10 +67,10 @@ def test_save_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes, p
     driver = PyTorchCheckpointWriteDriver()
 
     captured_bytes_written = []
-    orig_run_worker = common.run_worker
+    orig_run_worker = _dist.run_torchrun_worker
 
-    def _spy_run_worker(op, *args, **kwargs):
-        data = orig_run_worker(op, *args, **kwargs)
+    def _spy_run_worker(module, op, *args, **kwargs):
+        data = orig_run_worker(module, op, *args, **kwargs)
         if op == "save" and data is not None:
             captured_bytes_written.extend(s["bytes_written"] for s in data["stats"])
         return data
@@ -81,7 +82,7 @@ def test_save_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes, p
         captured_bytes_written.extend(s["bytes_written"] for s in stats)
         return stats
 
-    monkeypatch.setattr(common, "run_worker", _spy_run_worker)
+    monkeypatch.setattr(_dist, "run_torchrun_worker", _spy_run_worker)
     monkeypatch.setattr(common, "read_stats", _spy_read_stats)
 
     driver.setup(prefix, params)
