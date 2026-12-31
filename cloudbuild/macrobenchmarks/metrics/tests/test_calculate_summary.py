@@ -247,10 +247,9 @@ def _write_data_loading_csv(in_dir, time="12.5", percent="4.2"):
                 "epoch_idx",
                 "accelerator_blocked_time",
                 "accelerator_blocked_percent",
-                "update_timestamp",
             ]
         )
-        w.writerow(["r", -1, time, percent, ""])
+        w.writerow(["r", -1, time, percent])
 
 
 def _write_dataset_build_csv(in_dir):
@@ -453,10 +452,9 @@ def _write_restore_csv(in_dir):
                 "start_time",
                 "end_time",
                 "global_rank",
-                "local_rank",
             ]
         )
-        w.writerow([0, "gs://b/ckpt", 10.0, 18.0, 0, ""])
+        w.writerow([0, "gs://b/ckpt", 10.0, 18.0, 0])
 
 
 def _write_system_metrics_csv(in_dir):
@@ -1169,10 +1167,9 @@ def _write_write_duration_csv(in_dir, step=25, start=0.0, end=10.0):
                 "start_time",
                 "end_time",
                 "global_rank",
-                "local_rank",
             ]
         )
-        w.writerow([step, "gs://b/ckpt", start, end, 0, ""])
+        w.writerow([step, "gs://b/ckpt", start, end, 0])
 
 
 def _write_checkpoint_size_csv(in_dir, step=25, size=1000):
@@ -1420,3 +1417,67 @@ def test_main_writes_complete_strict_ray_summary(tmp_path):
         row = next(reader)
     assert row["accelerator_blocked_time"] == "3.0"
     assert row["accelerator_blocked_percent"] == "30.0"
+
+
+def test_write_summary_is_atomic_and_cleans_up_temp_file_on_error(
+    tmp_path, monkeypatch
+):
+    out_file = tmp_path / "nested" / "summary.csv"
+    calculate._write_summary(str(out_file), {"run_id": "first"})
+    original = out_file.read_text()
+    assert list(out_file.parent.iterdir()) == [out_file]
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(calculate.csv.DictWriter, "writerow", _boom)
+    with pytest.raises(OSError, match="disk full"):
+        calculate._write_summary(str(out_file), {"run_id": "second"})
+    assert out_file.read_text() == original
+    assert list(out_file.parent.iterdir()) == [out_file]
+
+
+def test_redact_urls_in_summary_and_artifact_rows():
+    raw_reqs = " ".join(
+        [
+            "gcsfs @ https://u:p@ss@host/b/gcsfs.whl?X-Goog-Signature=sig&a=1#sha256=deadbeef",
+            "git+https://tok@github.com/fsspec/gcsfs.git@v2026.9.0",
+            "https://example.com/pkg.whl#sha256=abcd",
+            "https://example.com/path?sig=secret&email=a@b",
+            "https://example.com/path#frag@v1",
+            "fsspec>=2026.2.0",
+        ]
+    )
+    expected = " ".join(
+        [
+            "gcsfs @ https://***@host/b/gcsfs.whl?...#sha256=deadbeef",
+            "git+https://***@github.com/fsspec/gcsfs.git@v2026.9.0",
+            "https://example.com/pkg.whl#sha256=abcd",
+            "https://example.com/path?...",
+            "https://example.com/path#frag@v1",
+            "fsspec>=2026.2.0",
+        ]
+    )
+    summary_row = calculate.build_summary_row(
+        run_id="r",
+        workload_name="hf-pytorch-lightning-cpu",
+        requirements=raw_reqs,
+        step_rows=[],
+        write_rows=[],
+        restore_rows=[],
+        delete_rows=[],
+        dl_rows=[],
+    )
+    artifact_row = calculate.build_artifact_summary_row(
+        run_id="r",
+        workload_name="adk-iterative-workspace",
+        requirements=raw_reqs,
+        op_rows=[],
+        probe_rows=[],
+        workload_rows=[],
+        system_rows=[],
+        dimensions={},
+    )
+    assert summary_row["requirements"] == expected
+    assert artifact_row["requirements"] == expected
+    assert calculate._redact_urls(expected) == expected

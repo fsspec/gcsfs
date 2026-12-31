@@ -6,14 +6,21 @@ deduplicates them into the raw tables ``calculate.py`` aggregates with
 ``--require-artifact-metrics``.
 """
 
-import argparse
-import math
+from __future__ import annotations
+
+import functools
 import re
 from dataclasses import dataclass, field
 from typing import Iterable, List
 
 from metrics import raw_store, schema
-from metrics.parsers.common import LogEntry, iter_log_entries
+from metrics.parsers import common
+from metrics.parsers.common import (
+    LogEntry,
+    MetricEventError,
+    require_finite_nonnegative,
+    run_parser_cli,
+)
 
 OP_PATTERN = re.compile(
     r"Artifact Op : Seq: ([a-z]+:[1-9][0-9]*) : Op: (\w+) : "
@@ -38,10 +45,6 @@ METRIC_PREFIXES = (
 )
 
 
-class MetricEventError(ValueError):
-    """An artifact metric record violates the driver/parser contract."""
-
-
 @dataclass
 class ParsedArtifactMetrics:
     artifact_op_metrics: List[schema.ArtifactOpMetrics] = field(default_factory=list)
@@ -51,16 +54,6 @@ class ParsedArtifactMetrics:
     artifact_workload_metrics: List[schema.ArtifactWorkloadMetrics] = field(
         default_factory=list
     )
-
-
-def _finite_nonnegative(raw: str, field_name: str) -> float:
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise MetricEventError(f"invalid {field_name}: {raw!r}") from exc
-    if not math.isfinite(value) or value < 0:
-        raise MetricEventError(f"non-finite or negative {field_name}: {raw!r}")
-    return value
 
 
 def parse_entries(entries: Iterable[LogEntry]) -> ParsedArtifactMetrics:
@@ -79,7 +72,7 @@ def parse_entries(entries: Iterable[LogEntry]) -> ParsedArtifactMetrics:
             record = schema.ArtifactOpMetrics(
                 seq=seq,
                 op=op,
-                latency_ms=_finite_nonnegative(latency_ms, "latency_ms"),
+                latency_ms=require_finite_nonnegative(latency_ms, "latency_ms"),
                 bytes=int(size),
                 ok=1 if ok == "true" else 0,
             )
@@ -96,7 +89,7 @@ def parse_entries(entries: Iterable[LogEntry]) -> ParsedArtifactMetrics:
             op, requests = match.groups()
             record = schema.ArtifactProbeMetrics(
                 op=op,
-                requests_per_op=_finite_nonnegative(requests, "requests_per_op"),
+                requests_per_op=require_finite_nonnegative(requests, "requests_per_op"),
             )
             existing = seen_probes.get(op)
             if existing is not None:
@@ -123,11 +116,11 @@ def parse_entries(entries: Iterable[LogEntry]) -> ParsedArtifactMetrics:
             record = schema.ArtifactWorkloadMetrics(
                 window_start=window_start,
                 window_end=window_end,
-                total_s=_finite_nonnegative(total, "total_s"),
+                total_s=require_finite_nonnegative(total, "total_s"),
                 cold_first_op_ms=(
                     None
                     if cold == "N/A"
-                    else _finite_nonnegative(cold, "cold_first_op_ms")
+                    else require_finite_nonnegative(cold, "cold_first_op_ms")
                 ),
                 sessions=int(sessions),
                 turns=int(turns),
@@ -147,49 +140,24 @@ def parse_entries(entries: Iterable[LogEntry]) -> ParsedArtifactMetrics:
     return parsed
 
 
-def build_filter(*, project: str, run_id: str, start_time: str, end_time: str) -> str:
-    """Cloud Logging filter for the artifact lines of every pod in the release."""
-    metric_candidates = " OR ".join(
-        f'textPayload:"{prefix}"' for prefix in METRIC_PREFIXES
-    )
-    return (
-        'resource.type="k8s_container" '
-        f'resource.labels.project_id="{project}" '
-        f'resource.labels.pod_name:"{run_id}-workload-" '
-        "severity>=DEFAULT "
-        f'timestamp>="{start_time}" '
-        f'timestamp<="{end_time}" '
-        f"AND ({metric_candidates})"
-    )
+build_filter = functools.partial(
+    common.build_filter,
+    pod_suffix="-workload-",
+    payload_clause=" OR ".join(f'textPayload:"{prefix}"' for prefix in METRIC_PREFIXES),
+)
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(
-        description="Scrape artifact benchmark metrics from Cloud Logging into raw CSVs."
+    run_parser_cli(
+        description=(
+            "Scrape artifact benchmark metrics from Cloud Logging into raw CSVs."
+        ),
+        build_filter_fn=build_filter,
+        parse_fn=lambda entries, _args: parse_entries(entries),
+        write_fn=raw_store.write_artifact_metrics,
+        require_checkpoint_location=False,
+        argv=argv,
     )
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument("--project", required=True)
-    parser.add_argument("--start-time", required=True, help="RFC3339")
-    parser.add_argument("--end-time", required=True, help="RFC3339")
-    # Accepted so scrape_metrics.sh calls every parser the same way.
-    parser.add_argument("--checkpoint-location")
-    parser.add_argument("--out-dir", required=True)
-    args = parser.parse_args(argv)
-
-    from google.cloud.logging_v2.services.logging_service_v2 import (
-        LoggingServiceV2Client,
-    )
-
-    client = LoggingServiceV2Client()
-    filter_string = build_filter(
-        project=args.project,
-        run_id=args.run_id,
-        start_time=args.start_time,
-        end_time=args.end_time,
-    )
-    parsed = parse_entries(iter_log_entries(client, args.project, filter_string))
-    raw_store.write_artifact_metrics(parsed, args.out_dir)
-    print(f"Wrote {len(parsed.artifact_op_metrics)} artifact op rows to {args.out_dir}")
 
 
 if __name__ == "__main__":

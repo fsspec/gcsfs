@@ -15,16 +15,55 @@ class _FakeStorage:
                 yield SimpleNamespace(name=name, size=size)
 
 
-def test_gcs_du_sums_under_prefix():
+def test_split_gs_path_handles_gs_gcs_and_bare():
+    assert sizes.split_gs_path("gs://b/run/step-1") == ("b", "run/step-1")
+    assert sizes.split_gs_path("gcs://b/run/step-1") == ("b", "run/step-1")
+    assert sizes.split_gs_path("b/run/step-1") == ("b", "run/step-1")
+    assert sizes.split_gs_path("gs://b") == ("b", "")
+
+
+def test_gcs_du_sums_under_prefix_with_segment_boundary():
     client = _FakeStorage(
-        {"b": [("checkpoints/a", 100), ("checkpoints/c", 50), ("other", 7)]}
+        {
+            "b": [
+                ("run/step-1/shard0", 100),
+                ("run/step-1/shard1", 50),
+                ("run/step-10/shard0", 999),
+                ("run/step-100", 888),
+                ("other", 7),
+            ]
+        }
     )
-    assert sizes.gcs_du(client, "gs://b/checkpoints") == 150
-    assert sizes.gcs_du(client, "gs://b") == 157
+    assert sizes.gcs_du(client, "gs://b/run/step-1") == 150
+    assert sizes.gcs_du(client, "gcs://b/run/step-1/") == 150
+    assert sizes.gcs_du(client, "gs://b/run/step-100") == 888
+    assert sizes.gcs_du(client, "gs://b") == 2044
+
+
+def test_gcs_du_trailing_slash_excludes_same_name_file_and_scans_dir_prefix():
+    seen_prefixes = []
+
+    class _RecordingStorage(_FakeStorage):
+        def list_blobs(self, bucket_name, prefix=""):
+            seen_prefixes.append(prefix)
+            return super().list_blobs(bucket_name, prefix=prefix)
+
+    client = _RecordingStorage(
+        {
+            "b": [
+                ("run/step-1", 40),
+                ("run/step-1/shard0", 100),
+                ("run/step-10/shard0", 999),
+            ]
+        }
+    )
+    assert sizes.gcs_du(client, "gs://b/run/step-1/") == 100
+    assert seen_prefixes == ["run/step-1/"]
 
 
 def test_gcs_du_none_when_no_match():
-    client = _FakeStorage({"b": []})
+    client = _FakeStorage({"b": [("run/step-10/shard0", 100)]})
+    assert sizes.gcs_du(client, "gs://b/run/step-1") is None
     assert sizes.gcs_du(client, "gs://b/missing") is None
 
 
@@ -38,26 +77,27 @@ def test_restored_checkpoint_location_picks_earliest_end():
     assert sizes.restored_checkpoint_location([]) is None
 
 
-def test_dataset_du_and_sample_count_uses_largest_shard():
+def test_dataset_du_and_sample_count_uses_largest_shard_and_respects_boundary():
     # du and count come from a single listing. The largest object is the
     # representative shard (its bytes/row best matches the du-weighted average);
-    # a tiny sidecar must not be chosen.
+    # a tiny sidecar or sibling prefix must not be chosen.
     client = _FakeStorage(
         {
             "ds": [
                 ("train/_meta.json", 10),
                 ("train/a.parquet", 990),
-                ("train/big.parquet", 2000),  # largest
+                ("train/big.parquet", 2000),  # largest under train/
+                ("train2/huge.parquet", 9000),  # sibling prefix must be excluded
             ]
         }
     )
 
-    def count_shard(storage_client, blob):
-        assert blob.name == "train/big.parquet"  # largest, not the sidecar
+    def count_shard(blob):
+        assert blob.name == "train/big.parquet"  # largest, not sidecar or sibling
         return 200  # 2000 bytes / 200 rows -> 10 bytes/sample
 
     du, count = sizes.dataset_du_and_sample_count(
-        client, "gs://ds", count_shard=count_shard
+        client, "gcs://ds/train", count_shard=count_shard
     )
     assert du == 3000  # 10 + 990 + 2000
     assert count == 300  # du 3000 / 10 bytes-per-sample
@@ -66,7 +106,7 @@ def test_dataset_du_and_sample_count_uses_largest_shard():
 def test_dataset_du_and_sample_count_none_when_no_objects():
     client = _FakeStorage({"ds": []})
     assert sizes.dataset_du_and_sample_count(
-        client, "gs://ds", count_shard=lambda c, b: 5
+        client, "gs://ds", count_shard=lambda b: 5
     ) == (None, None)
 
 
@@ -75,7 +115,7 @@ def test_dataset_du_and_sample_count_du_survives_count_failure():
     # returned so dataset_size_bytes is preserved; only the count is dropped.
     client = _FakeStorage({"ds": [("a.parquet", 1000)]})
 
-    def boom(storage_client, blob):
+    def boom(blob):
         raise RuntimeError("unparseable shard")
 
     du, count = sizes.dataset_du_and_sample_count(client, "gs://ds", count_shard=boom)
@@ -86,7 +126,7 @@ def test_dataset_du_and_sample_count_du_survives_count_failure():
 def test_dataset_du_and_sample_count_no_count_when_shard_uncountable():
     client = _FakeStorage({"ds": [("a.parquet", 100)]})
     du, count = sizes.dataset_du_and_sample_count(
-        client, "gs://ds", count_shard=lambda c, b: 0
+        client, "gs://ds", count_shard=lambda b: 0
     )
     assert du == 100
     assert count is None
@@ -103,7 +143,7 @@ def test_size_rows_emits_dataset_size_sample_count_and_checkpoint():
         client,
         dataset_bucket="ds",
         restored_location="gs://ckpt/checkpoints/step100",
-        count_shard=lambda c, b: 100,  # 1000 bytes / 100 rows -> 10 bytes/sample
+        count_shard=lambda b: 100,  # 1000 bytes / 100 rows -> 10 bytes/sample
     )
     by_metric = {r.metric: r for r in rows}
     assert by_metric["dataset_size_bytes"].peak == 1000

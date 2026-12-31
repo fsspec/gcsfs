@@ -8,28 +8,19 @@ Logging client.
 
 from __future__ import annotations
 
-import argparse
+import functools
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List
 
 from metrics import raw_store, schema
-from metrics.parsers.common import _MAX_PAGE_SIZE as _COMMON_MAX_PAGE_SIZE
-from metrics.parsers.common import LogEntry
-from metrics.parsers.common import _default_read_retry as _common_default_read_retry
-from metrics.parsers.common import _to_log_entry as _common_to_log_entry
-from metrics.parsers.common import iter_log_entries
-
-# Preserve the parser's prior private names for callers and tests that import
-# them while keeping the implementation shared with structured parsers.
-_MAX_PAGE_SIZE = _COMMON_MAX_PAGE_SIZE
-_default_read_retry = _common_default_read_retry
-_to_log_entry = _common_to_log_entry
+from metrics.parsers import common
+from metrics.parsers.common import LogEntry, run_parser_cli
 
 # --- regexes -----------------------------------------------------------
 STEP_METRICS_PATTERN = (
-    r"Global Rank: 0 \| Step: ([0-9]+) \| Loss: (?:[0-9.]+|nan) \| "
+    r"Global Rank: 0 \| Step: ([0-9]+) \| Loss: (?:[+-]?(?:[0-9.]+|inf)|nan) \| "
     r"Step Time: ([0-9.]+)s \| Throughput: ([0-9.]+) samples/s"
 )
 CHECKPOINT_START_PATTERN = (
@@ -236,7 +227,6 @@ def parse_entries(
                         epoch_idx=-1,
                         accelerator_blocked_time=float(m.group(1)),
                         accelerator_blocked_percent=float(m.group(2)),
-                        update_timestamp=None,
                     )
                 )
             except (ValueError, IndexError):
@@ -290,70 +280,23 @@ def parse_entries(
     return out
 
 
-def build_filter(
-    *,
-    project: str,
-    run_id: str,
-    start_time: str,
-    end_time: str,
-    cluster_name: str | None = None,
-    namespace: str | None = None,
-) -> str:
-    """Cloud Logging filter matching the patterns in ``ALL_PATTERNS``."""
-    regex_or = " OR ".join(f'textPayload =~ "{p}"' for p in ALL_PATTERNS)
-    extra = ""
-    if cluster_name:
-        extra += f'resource.labels.cluster_name="{cluster_name}" '
-    if namespace:
-        extra += f'resource.labels.namespace_name="{namespace}" '
-    return (
-        'resource.type="k8s_container" '
-        f'resource.labels.project_id="{project}" '
-        f"{extra}"
-        f'resource.labels.pod_name:"{run_id}-workload-0-" '
-        "severity>=DEFAULT "
-        f'timestamp>="{start_time}" '
-        f'timestamp<="{end_time}" '
-        f"AND ({regex_or})"
-    )
+build_filter = functools.partial(
+    common.build_filter,
+    pod_suffix="-workload-0-",
+    payload_clause=" OR ".join(f'textPayload =~ "{p}"' for p in ALL_PATTERNS),
+)
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(
-        description="Scrape HF benchmark metrics " "from Cloud Logging into raw CSVs."
+    run_parser_cli(
+        description="Scrape HF benchmark metrics from Cloud Logging into raw CSVs.",
+        build_filter_fn=build_filter,
+        parse_fn=lambda entries, args: parse_entries(
+            entries, run_id=args.run_id, checkpoint_location=args.checkpoint_location
+        ),
+        write_fn=raw_store.write_raw_metrics,
+        argv=argv,
     )
-    parser.add_argument("--run-id", required=True)
-    parser.add_argument("--project", required=True)
-    parser.add_argument("--start-time", required=True, help="RFC3339")
-    parser.add_argument("--end-time", required=True, help="RFC3339")
-    parser.add_argument("--checkpoint-location", required=True)
-    parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--run-type", default="perf_optimization")
-    parser.add_argument("--cluster-name")
-    parser.add_argument("--namespace")
-    args = parser.parse_args(argv)
-
-    from google.cloud.logging_v2.services.logging_service_v2 import (
-        LoggingServiceV2Client,
-    )
-
-    client = LoggingServiceV2Client()
-    filter_string = build_filter(
-        project=args.project,
-        run_id=args.run_id,
-        start_time=args.start_time,
-        end_time=args.end_time,
-        cluster_name=args.cluster_name,
-        namespace=args.namespace,
-    )
-
-    parsed = parse_entries(
-        iter_log_entries(client, args.project, filter_string),
-        run_id=args.run_id,
-        checkpoint_location=args.checkpoint_location,
-    )
-    raw_store.write_raw_metrics(parsed, args.out_dir, run_type=args.run_type)
-    print(f"Wrote raw metrics to {args.out_dir}")
 
 
 if __name__ == "__main__":
