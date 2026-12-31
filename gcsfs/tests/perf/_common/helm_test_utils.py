@@ -59,8 +59,8 @@ def render_raw(
     """Run ``helm template`` in an isolated environment without cluster access.
 
     Relative ``values_files`` entries found inside ``chart_dir`` resolve against
-    ``chart_dir``. ``HELM_NAMESPACE`` and ``HELM_KUBECONTEXT`` are scrubbed and
-    ``KUBECONFIG`` is pinned to ``os.devnull``.
+    ``chart_dir``. Only ``PATH`` is inherited and ``KUBECONFIG`` is pinned to
+    ``os.devnull``.
     """
     chart_path = Path(chart_dir)
     cmd = [helm_bin(), "template", release, str(chart_path)]
@@ -110,6 +110,9 @@ def render(
     assert result.returncode == 0, result.stdout + result.stderr
     docs = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
     for doc in docs:
+        assert isinstance(
+            doc, dict
+        ), f"Expected dict document, got {type(doc).__name__}: {doc}"
         api_version = doc.get("apiVersion")
         assert isinstance(api_version, str) and api_version, doc
         expected_api = _EXPECTED_API_VERSIONS.get(doc.get("kind"))

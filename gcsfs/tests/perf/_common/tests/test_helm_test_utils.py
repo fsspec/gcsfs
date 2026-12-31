@@ -1,6 +1,7 @@
 """Tests for gcsfs.tests.perf._common.helm_test_utils."""
 
 import shutil
+import subprocess
 
 import pytest
 
@@ -71,3 +72,15 @@ def test_required_anti_affinity_terms_returns_terms():
         }
     }
     assert htu.required_anti_affinity_terms(pod_spec) == [htu.EXCLUSIVE_NODE_TERM]
+
+
+def test_render_rejects_non_dict_document(monkeypatch):
+    monkeypatch.setattr(
+        htu,
+        "render_raw",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            args=["helm"], returncode=0, stdout="- item\n", stderr=""
+        ),
+    )
+    with pytest.raises(AssertionError, match="Expected dict document, got list"):
+        htu.render("chart")
