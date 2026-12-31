@@ -16,6 +16,11 @@ if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
   exit 0
 fi
 
+if ! resolve_jobset_manifest_sha256 "${_JOBSET_VERSION:-}" "${_JOBSET_MANIFEST_SHA256:-}"; then
+  record_failure create-cluster
+  exit 1
+fi
+
 echo "--- Creating dedicated VPC network: ${NETWORK_NAME} ---"
 gcloud compute networks create "${NETWORK_NAME}" \
   --project="${PROJECT_ID}" \
@@ -33,7 +38,7 @@ gcloud compute networks subnets create "${SUBNET_NAME}" \
 # GCE_STOCKOUT there independently of the node pools. If that happens, retry the
 # control plane in the region's other zones; the ${_MACHINE_TYPE} pool stays in
 # ${_ZONE}.
-ZONES="${_ZONE} $(gcloud compute zones list --project="${PROJECT_ID}" --filter="region:${REGION}" --format="value(name)" | grep -vx "${_ZONE}" || true)"
+ZONES="${_ZONE} $(gcloud compute zones list --project="${PROJECT_ID}" --filter="region:${REGION}" --format="value(name)" | LC_ALL=C awk -v r="${REGION}" 'index($0, r "-") == 1 && substr($0, length(r) + 2) ~ /^[a-z]$/' | grep -vx -- "${_ZONE}" || true)"
 CLUSTER_LOCATION=""
 for zone in $ZONES; do
   echo "--- Creating GKE cluster ${CLUSTER_NAME} in ${zone} ---"
@@ -87,7 +92,19 @@ if [ "${_ENABLE_TIER1_NETWORKING:-true}" = "true" ]; then
 fi
 gcloud container node-pools create "${_MACHINE_TYPE}" "${NODE_POOL_ARGS[@]}"
 gcloud container clusters get-credentials "$CLUSTER_NAME" --zone="${CLUSTER_LOCATION}" --project="${PROJECT_ID}"
-kubectl apply --server-side -f "https://github.com/kubernetes-sigs/jobset/releases/download/${_JOBSET_VERSION}/manifests.yaml"
+
+JOBSET_MANIFEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/jobset-manifest.XXXXXX")
+trap 'rm -rf "${JOBSET_MANIFEST_DIR}"' EXIT
+JOBSET_MANIFEST="${JOBSET_MANIFEST_DIR}/manifests.yaml"
+curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 \
+  -o "${JOBSET_MANIFEST}" \
+  "https://github.com/kubernetes-sigs/jobset/releases/download/${_JOBSET_VERSION}/manifests.yaml"
+if ! echo "${JOBSET_SHA256}  ${JOBSET_MANIFEST}" | sha256sum -c --quiet - >/dev/null 2>&1; then
+  echo "ERROR: JobSet ${_JOBSET_VERSION} manifests.yaml does not match the pinned SHA-256 checksum." >&2
+  record_failure create-cluster
+  exit 1
+fi
+kubectl apply --server-side -f "${JOBSET_MANIFEST}"
 kubectl rollout status deployment/jobset-controller-manager -n jobset-system --timeout=300s
 
 echo "Waiting for JobSet mutating webhook to accept connections..."

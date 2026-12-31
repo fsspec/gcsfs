@@ -1,0 +1,209 @@
+name: Bump JobSet Pin
+
+# Weekly: if kubernetes-sigs/jobset published a newer stable release in the
+# pinned major version (v0.x.y while on 0.x, since JobSet does not backport
+# patches to older 0.x minors), update JOBSET_PINNED_VERSION/JOBSET_PINNED_SHA256
+# in cloudbuild/macrobenchmarks/scripts/lib.sh, _JOBSET_VERSION in
+# cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml, and the default
+# version row in cloudbuild/macrobenchmarks/README.md, then open a PR.
+#
+# Trust model: unlike Helm, JobSet publishes manifests.yaml only on GitHub
+# Releases (no separate mirror, .sha256sum asset, or artifact attestation).
+# This workflow checks that GitHub's release-asset SHA-256 digest matches the
+# downloaded manifests.yaml; once merged, the pinned digest guards against
+# subsequent silent asset or tag mutation. Major upgrades are left to a human.
+on:
+  schedule:
+    - cron: "0 7 * * 1" # Mondays 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    if: github.repository == 'fsspec/gcsfs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Update the pin
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          lib="cloudbuild/macrobenchmarks/scripts/lib.sh"
+          cb="cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"
+          readme="cloudbuild/macrobenchmarks/README.md"
+
+          mapfile -t current_lines < <(sed -n 's/^JOBSET_PINNED_VERSION="\([^"]*\)"$/\1/p' "$lib")
+          if (( ${#current_lines[@]} != 1 )); then
+            echo "ERROR: expected exactly one JOBSET_PINNED_VERSION line in ${lib}" >&2
+            exit 1
+          fi
+          current="${current_lines[0]}"
+          if ! [[ "$current" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: unexpected pinned JobSet version '${current}' in ${lib}" >&2
+            exit 1
+          fi
+          major="${current#v}"
+          major="${major%%.*}"
+
+          # gh api --paginate concatenates one JSON array per page (compatible
+          # across all gh versions without --slurp).
+          releases_json="$(gh api --paginate 'repos/kubernetes-sigs/jobset/releases?per_page=100')"
+          latest="$(
+            MAJOR="$major" python3 -c '
+          import json, os, re, sys
+          major = os.environ["MAJOR"]
+          pat = re.compile(rf"^v{re.escape(major)}\.([0-9]+)\.([0-9]+)$", re.ASCII)
+          raw = sys.stdin.read()
+          dec = json.JSONDecoder()
+          idx, n = 0, len(raw)
+          best = None
+          while idx < n:
+              while idx < n and raw[idx].isspace():
+                  idx += 1
+              if idx >= n:
+                  break
+              page, idx = dec.raw_decode(raw, idx)
+              for rel in page:
+                  if rel.get("draft") or rel.get("prerelease"):
+                      continue
+                  tag = rel.get("tag_name") or ""
+                  m = pat.fullmatch(tag)
+                  if not m:
+                      continue
+                  key = (int(m.group(1)), int(m.group(2)))
+                  if best is None or key > best[0]:
+                      best = (key, tag)
+          if best is not None:
+              print(best[1])
+          ' <<<"$releases_json"
+          )"
+          if ! [[ "$latest" =~ ^v${major}\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: no stable JobSet v${major}.x.y release found (got '${latest}')" >&2
+            exit 1
+          fi
+          if [[ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n1)" == "$current" ]]; then
+            echo "JobSet ${current} is already up to date (latest: ${latest})"
+            exit 0
+          fi
+
+          release_json="$(gh api "repos/kubernetes-sigs/jobset/releases/tags/${latest}")"
+          sha="$(
+            python3 -c '
+          import json, sys
+          rel = json.load(sys.stdin)
+          digests = [
+              a.get("digest") or ""
+              for a in (rel.get("assets") or [])
+              if a.get("name") == "manifests.yaml"
+          ]
+          if len(digests) != 1:
+              sys.stderr.write(f"ERROR: expected 1 manifests.yaml asset, found {len(digests)}\n")
+              sys.exit(1)
+          digest = digests[0]
+          if digest.startswith("sha256:"):
+              print(digest[len("sha256:"):])
+          ' <<<"$release_json"
+          )"
+          if ! [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "ERROR: missing or malformed manifests.yaml SHA-256 digest '${sha}' for JobSet ${latest}" >&2
+            exit 1
+          fi
+
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 \
+            -o "${dir}/manifests.yaml" \
+            "https://github.com/kubernetes-sigs/jobset/releases/download/${latest}/manifests.yaml"
+          echo "${sha}  ${dir}/manifests.yaml" | sha256sum -c --quiet -
+
+          require_single_match() {
+            local pattern="$1" file="$2" count
+            count="$(grep -Ec "$pattern" "$file" || true)"
+            if (( count != 1 )); then
+              echo "ERROR: expected exactly 1 match for '${pattern}' in ${file}, found ${count}" >&2
+              return 1
+            fi
+          }
+          require_single_match '^JOBSET_PINNED_SHA256=".*"$' "$lib"
+          require_single_match '^  _JOBSET_VERSION: ".*"$' "$cb"
+          require_single_match '^\| `_JOBSET_VERSION` \| `v[0-9]+\.[0-9]+\.[0-9]+` \|' "$readme"
+
+          sed -i \
+            -e "s/^JOBSET_PINNED_VERSION=\".*\"$/JOBSET_PINNED_VERSION=\"${latest}\"/" \
+            -e "s/^JOBSET_PINNED_SHA256=\".*\"$/JOBSET_PINNED_SHA256=\"${sha}\"/" \
+            "$lib"
+          sed -i \
+            -e "s/^  _JOBSET_VERSION: \".*\"$/  _JOBSET_VERSION: \"${latest}\"/" \
+            "$cb"
+          sed -i -E \
+            -e "s/^(\| \`_JOBSET_VERSION\` \| \`)v[0-9]+\.[0-9]+\.[0-9]+(\` \|)/\1${latest}\2/" \
+            "$readme"
+
+          # Verify every target file updated cleanly and resolve_jobset_manifest_sha256
+          # resolves the new pin while still rejecting unpinned versions.
+          if ! (source "$lib" \
+                && [[ "$JOBSET_PINNED_VERSION" == "$latest" && "$JOBSET_PINNED_SHA256" == "$sha" ]] \
+                && resolve_jobset_manifest_sha256 "$latest" "" \
+                && [[ "$JOBSET_SHA256" == "$sha" ]] \
+                && ! resolve_jobset_manifest_sha256 "v0.0.0-unpinned" "" 2>/dev/null); then
+            echo "ERROR: rewritten ${lib} failed JobSet pin verification" >&2
+            exit 1
+          fi
+          latest_re="${latest//./\\.}"
+          require_single_match "^JOBSET_PINNED_VERSION=\"${latest_re}\"$" "$lib"
+          require_single_match "^JOBSET_PINNED_SHA256=\"${sha}\"$" "$lib"
+          require_single_match "^  _JOBSET_VERSION: \"${latest_re}\"$" "$cb"
+          require_single_match "^\\| \`_JOBSET_VERSION\` \\| \`${latest_re}\` \\|" "$readme"
+
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            echo "version=${latest}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open a pull request
+        if: steps.bump.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="automation/bump-jobset-${VERSION}"
+          # Outside an `if` so a failed lookup stops the step instead of
+          # force-pushing over an existing PR's branch. Scoped to this repo's
+          # owner: `gh pr list --head` also matches same-named fork branches.
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${branch}&state=all" --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "PR #${existing} for JobSet ${VERSION} already exists; nothing to do."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add \
+            cloudbuild/macrobenchmarks/scripts/lib.sh \
+            cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml \
+            cloudbuild/macrobenchmarks/README.md
+          git commit -m "build(macrobenchmarks): bump JobSet to ${VERSION}"
+          git push --force origin "$branch"
+          gh pr create \
+            --title "build(macrobenchmarks): bump JobSet to ${VERSION}" \
+            --body "Automated weekly bump of the pinned JobSet controller release used by ephemeral macrobenchmark GKE clusters.
+
+          - Release notes: https://github.com/kubernetes-sigs/jobset/releases/tag/${VERSION}
+          - Verification: GitHub Release API \`manifests.yaml\` SHA-256 digest matched the downloaded file (single-channel; JobSet does not publish a separate checksum mirror or artifact attestation).
+          - Before merging: check the release notes for CRD/API changes (especially on \`0.x\` minor bumps), and note that PRs opened with \`GITHUB_TOKEN\` do not trigger GitHub Actions CI automatically." \
+            --head "$branch" \
+            --base main

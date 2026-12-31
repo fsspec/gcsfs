@@ -18,9 +18,10 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[4]
-STEP_LIST = yaml.safe_load(
+PIPELINE = yaml.safe_load(
     (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text()
-)["steps"]
+)
+STEP_LIST = PIPELINE["steps"]
 STEPS = {step["id"]: step for step in STEP_LIST}
 PLUMBING = (
     "PATH",
@@ -85,11 +86,11 @@ def _stub(body):
     return f"#!/usr/bin/env bash\n{body}\n"
 
 
+_LIB_SH_TEXT = (REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh").read_text()
 # Reports the pinned version, so lib.sh's install_helm skips the download.
-PINNED_HELM_VERSION = re.search(
-    r'^HELM_VERSION="([^"]+)"',
-    (REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh").read_text(),
-    re.M,
+PINNED_HELM_VERSION = re.search(r'^HELM_VERSION="([^"]+)"', _LIB_SH_TEXT, re.M).group(1)
+PINNED_JOBSET_VERSION = re.search(
+    r'^JOBSET_PINNED_VERSION="([^"]+)"', _LIB_SH_TEXT, re.M
 ).group(1)
 HELM_STUB = _stub(
     'echo "helm $*" >> "$STUB_LOG"\n'
@@ -147,7 +148,7 @@ def env(tmp_path):
     }
 
 
-def _run_step(step_id, env, **overrides):
+def _run_step(step_id, env, *, extra_env=None, **overrides):
     """Run a step like Cloud Build: its script, from the repo root, with only
     its env entries (substituted from env/overrides) plus the stub plumbing."""
     values = {**env, **overrides}
@@ -159,6 +160,8 @@ def _run_step(step_id, env, **overrides):
         run_env[name] = re.sub(
             r"\$\{(\w+)\}", lambda m: values.get(m.group(1), ""), template
         )
+    if extra_env:
+        run_env.update(extra_env)
     proc = subprocess.run(
         ["bash", *step["args"]], cwd=REPO, env=run_env, capture_output=True, text=True
     )
@@ -254,6 +257,7 @@ def init_env(env):
         "_SHUFFLE_BUFFER_SIZE": "10000",
         "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS": "10",
         "_DATALOADER_PREFETCH_FACTOR": "2",
+        "_JOBSET_VERSION": PINNED_JOBSET_VERSION,
     }
 
 
@@ -320,6 +324,94 @@ def test_init_rejects_non_integer_warmup_settle_seconds(init_env, settle):
 
     assert proc.returncode == 1
     assert "_RCU_WARMUP_SETTLE_SECONDS" in proc.stdout
+
+
+def test_cloudbuild_declares_and_wires_jobset_manifest_sha256():
+    assert PIPELINE["substitutions"]["_JOBSET_VERSION"] == PINNED_JOBSET_VERSION
+    assert PIPELINE["substitutions"]["_JOBSET_MANIFEST_SHA256"] == ""
+    readme = (REPO / "cloudbuild/macrobenchmarks/README.md").read_text()
+    assert f"| `_JOBSET_VERSION` | `{PINNED_JOBSET_VERSION}` |" in readme
+    for step_id in ("init-variables", "create-cluster"):
+        assert "_JOBSET_VERSION=${_JOBSET_VERSION}" in STEPS[step_id]["env"]
+        assert (
+            "_JOBSET_MANIFEST_SHA256=${_JOBSET_MANIFEST_SHA256}"
+            in STEPS[step_id]["env"]
+        )
+
+
+@pytest.mark.parametrize("sha", ["a" * 64, "A" * 64])
+def test_init_accepts_jobset_manifest_sha256_override(init_env, sha):
+    proc, _ = _run_step(
+        "init-variables",
+        init_env,
+        _JOBSET_VERSION="v9.9.9",
+        _JOBSET_MANIFEST_SHA256=sha,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_stderr"),
+    [
+        (
+            {"_JOBSET_VERSION": "v9.9.9", "_JOBSET_MANIFEST_SHA256": ""},
+            "has no pinned SHA-256",
+        ),
+        (
+            {"_JOBSET_VERSION": "", "_JOBSET_MANIFEST_SHA256": ""},
+            "has no pinned SHA-256",
+        ),
+        (
+            {"_JOBSET_MANIFEST_SHA256": "not-a-valid-sha256"},
+            "64-character hex SHA-256",
+        ),
+        (
+            {"_JOBSET_MANIFEST_SHA256": "a" * 64 + "\nextra"},
+            "64-character hex SHA-256",
+        ),
+    ],
+)
+def test_init_rejects_invalid_jobset_manifest_when_ephemeral(
+    init_env, overrides, expected_stderr
+):
+    proc, calls = _run_step("init-variables", init_env, **overrides)
+
+    assert proc.returncode == 1
+    assert expected_stderr in proc.stderr
+    assert _calls(calls, "gcloud") == []
+    assert _build_var(init_env, "RUN_ID") is None
+
+
+@pytest.mark.parametrize(
+    "bad_version",
+    [
+        "",
+        ".",
+        "..",
+        "../v1",
+        "v1/v2",
+        "v1?x=1",
+        "v1#a",
+        "-v1",
+        ".v1",
+        "v1\nv2",
+        "café",
+    ],
+)
+def test_init_rejects_invalid_jobset_version_with_valid_sha256(init_env, bad_version):
+    proc, calls = _run_step(
+        "init-variables",
+        init_env,
+        _JOBSET_VERSION=bad_version,
+        _JOBSET_MANIFEST_SHA256="a" * 64,
+        extra_env={"LC_ALL": "C.UTF-8"},
+    )
+
+    assert proc.returncode == 1
+    assert "_JOBSET_VERSION" in proc.stderr
+    assert _calls(calls, "gcloud") == []
+    assert _build_var(init_env, "RUN_ID") is None
 
 
 # --- create-buckets -------------------------------------------------------

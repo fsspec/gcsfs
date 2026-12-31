@@ -5,7 +5,9 @@ The scripts run for real under bash, with stub ``gcloud``/``kubectl``/``sleep``
 executables on PATH that log every call and fail on demand.
 """
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,6 +15,9 @@ from pathlib import Path
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+PINNED_JOBSET_VERSION = re.search(
+    r'^JOBSET_PINNED_VERSION="([^"]+)"', (SCRIPTS / "lib.sh").read_text(), re.M
+).group(1)
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
@@ -34,6 +39,27 @@ exit 0
 """
 
 
+CURL_MANIFEST_STUB = r"""#!/usr/bin/env bash
+echo "curl $*" >> "$STUB_LOG"
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-o" ]]; then
+    out="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+if [[ -n "${STUB_CURL_FAIL:-}" ]]; then
+  exit 22
+fi
+if [[ -n "$out" && -n "${STUB_MANIFEST_FILE:-}" ]]; then
+  cp "$STUB_MANIFEST_FILE" "$out"
+fi
+exit 0
+"""
+
+
 @pytest.fixture
 def env(tmp_path):
     bin_dir = tmp_path / "bin"
@@ -41,11 +67,18 @@ def env(tmp_path):
     for name, body in {
         "gcloud": GCLOUD_STUB,
         "kubectl": '#!/usr/bin/env bash\necho "kubectl $*" >> "$STUB_LOG"\n',
+        "curl": CURL_MANIFEST_STUB,
         "sleep": "#!/usr/bin/env bash\n",
     }.items():
         stub = bin_dir / name
         stub.write_text(body)
         stub.chmod(0o755)
+
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    manifest = tmp_path / "jobset-manifests.yaml"
+    manifest.write_text("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: jobset\n")
+    manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
 
     build_vars = tmp_path / "build_vars.env"
     build_vars.write_text(
@@ -57,7 +90,9 @@ def env(tmp_path):
     return {
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TMPDIR": str(tmp_dir),
         "STUB_LOG": str(tmp_path / "calls.log"),
+        "STUB_MANIFEST_FILE": str(manifest),
         "FAILED_FILE": str(tmp_path / "FAILED"),
         "BUILD_VARS_FILE": str(build_vars),
         "PROJECT_ID": "test-project",
@@ -65,7 +100,8 @@ def env(tmp_path):
         "_MACHINE_TYPE": "test-machine",
         "_NODES": "1",
         "_GKE_SERVICE_ACCOUNT": "sa@example.com",
-        "_JOBSET_VERSION": "v0.0.0",
+        "_JOBSET_VERSION": PINNED_JOBSET_VERSION,
+        "_JOBSET_MANIFEST_SHA256": manifest_sha,
         "STUB_ZONES": "region1-a region1-b region1-c",
     }
 
@@ -106,6 +142,78 @@ def test_create_succeeds_in_preferred_zone(env):
     assert _cluster_location(env) == "region1-a"
     assert _failures(env) == []
 
+    (curl_call,) = _calls(calls, "curl ")
+    assert "--proto =https" in curl_call
+    assert "--proto-redir =https" in curl_call
+    assert "--connect-timeout 15" in curl_call
+    assert "--max-time 60" in curl_call
+    assert "--retry 3" in curl_call
+    assert "--retry-max-time 120" in curl_call
+    assert f"{PINNED_JOBSET_VERSION}/manifests.yaml" in curl_call
+    (apply_call,) = _calls(calls, "kubectl apply --server-side -f ")
+    # Applied from verified local temp file, never directly from https://.
+    assert "https://" not in apply_call
+    assert list(Path(env["TMPDIR"]).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_stderr", "before_provisioning"),
+    [
+        pytest.param(
+            {"_JOBSET_MANIFEST_SHA256": "0" * 64},
+            "does not match the pinned SHA-256 checksum",
+            False,
+            id="checksum-mismatch",
+        ),
+        pytest.param(
+            {"_JOBSET_VERSION": "v9.9.9", "_JOBSET_MANIFEST_SHA256": ""},
+            "has no pinned SHA-256",
+            True,
+            id="unpinned-version-without-sha256",
+        ),
+        pytest.param(
+            {"_JOBSET_MANIFEST_SHA256": "not-a-valid-sha256"},
+            "64-character hex SHA-256",
+            True,
+            id="malformed-sha256",
+        ),
+        pytest.param(
+            # Stub manifest does not match the real pinned digest, proving the
+            # script enforces the pinned checksum when the override is empty.
+            {"_JOBSET_VERSION": PINNED_JOBSET_VERSION, "_JOBSET_MANIFEST_SHA256": ""},
+            "does not match the pinned SHA-256 checksum",
+            False,
+            id="pinned-version-mismatch-when-empty",
+        ),
+    ],
+)
+def test_create_rejects_invalid_or_mismatched_jobset_manifest(
+    env, overrides, expected_stderr, before_provisioning
+):
+    proc, calls = _run("create_cluster.sh", env, **overrides)
+
+    assert proc.returncode == 1
+    assert expected_stderr in proc.stderr
+    assert _failures(env) == ["create-cluster"]
+    assert _calls(calls, "kubectl apply") == []
+    assert list(Path(env["TMPDIR"]).iterdir()) == []
+    if before_provisioning:
+        for prefix in (
+            "gcloud compute networks create",
+            "gcloud container clusters create",
+            "curl ",
+        ):
+            assert _calls(calls, prefix) == []
+
+
+def test_create_records_failure_and_cleans_up_tmpdir_when_curl_fails(env):
+    proc, calls = _run("create_cluster.sh", env, STUB_CURL_FAIL="1")
+
+    assert proc.returncode == 22
+    assert _failures(env) == ["create-cluster"]
+    assert _calls(calls, "kubectl apply") == []
+    assert list(Path(env["TMPDIR"]).iterdir()) == []
+
 
 def test_create_falls_back_and_keeps_node_pool_in_preferred_zone(env):
     proc, calls = _run("create_cluster.sh", env, STUB_FAIL_ZONES="region1-a")
@@ -122,6 +230,29 @@ def test_create_falls_back_and_keeps_node_pool_in_preferred_zone(env):
     assert "--zone=region1-b" in creds
     assert _cluster_location(env) == "region1-b"
     assert _failures(env) == []
+
+
+def test_create_fallback_ignores_other_regions_matching_substring(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export CLUSTER_NAME=test-cluster\n"
+        "export NETWORK_NAME=test-net\n"
+        "export SUBNET_NAME=test-subnet\n"
+        "export REGION=europe-west1\n"
+    )
+    proc, calls = _run(
+        "create_cluster.sh",
+        env,
+        _ZONE="europe-west1-a",
+        STUB_ZONES="europe-west1-a europe-west10-a europe-west12-b europe-west1-b",
+        STUB_FAIL_ZONES="europe-west1-a",
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    creates = _calls(calls, "gcloud container clusters create")
+    assert len(creates) == 2
+    assert "--zone=europe-west1-a " in creates[0]
+    assert "--zone=europe-west1-b " in creates[1]
+    assert not any("europe-west10-a" in c or "europe-west12-b" in c for c in creates)
 
 
 def test_create_records_failure_once_when_all_zones_fail(env):

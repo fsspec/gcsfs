@@ -176,7 +176,8 @@ Before creating the triggers, set up the following in your GCP project.
 | `_IMAGE` | `nvcr.io/nvidia/pytorch:26.10-py3` | Container image for the pods. |
 | `_TORCH_DISTRIBUTED_TIMEOUT_SECONDS` | `900` | Per-collective Torch distributed timeout in seconds. |
 | `_WORKLOAD_TIMEOUT_SECONDS` | `14400` | Workload/JobSet completion timeout in seconds (default 4 hours). |
-| `_JOBSET_VERSION` | `v0.12.0` | JobSet controller release to install. |
+| `_JOBSET_VERSION` | `v0.12.0` | JobSet controller release to install (SHA-256 pinned in `scripts/lib.sh`, bumped weekly by `.github/workflows/bump-jobset.yml`). |
+| `_JOBSET_MANIFEST_SHA256` | `""` | Optional 64-char hex SHA-256 for `_JOBSET_VERSION` `manifests.yaml`; required when overriding `_JOBSET_VERSION` away from the pinned release in `scripts/lib.sh`. |
 | `_SKIP_CLEANUP` | `false` | Leave infra standing after the run (for debugging). |
 | `_RUN_SOURCE` | `manual` | `manual` or `scheduled`. Only `scheduled` runs upload under `branch=<branch>/` for BigQuery ingestion; manual runs upload under `manual/branch=<branch>/` so ad-hoc runs on `main` stay off the dashboard. |
 | `_RCU_WARMUP_SETTLE_SECONDS` | `""` | `*_rcu_warm` only: seconds to wait after the warm-up reads. Empty means 120 + 1.5 per GiB of the warmed objects. |
