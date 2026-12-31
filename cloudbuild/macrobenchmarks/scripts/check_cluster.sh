@@ -8,7 +8,7 @@ set -eE
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure check-cluster' ERR
 skip_if_failed
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure check-cluster; exit 1; }
 
 if [[ "${SHARED_CLUSTER:-false}" != "true" ]]; then
   echo "Ephemeral cluster mode; skipping check-cluster."

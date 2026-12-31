@@ -7,7 +7,7 @@ set -e
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure upload-summary' ERR
 skip_if_failed
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure upload-summary; exit 1; }
 if [[ -z "${SUMMARY_FILE:-}" || -z "${SUMMARY_URI:-}" ]]; then
   # `exit` does not fire the ERR trap; record explicitly so check-failure
   # doesn't green a run that uploaded nothing.

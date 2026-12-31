@@ -19,7 +19,7 @@ if [ -z "${RCU_STATE}" ]; then
   echo "Not an RCU bucket type; skipping rcu-prepare-reads."
   exit 0
 fi
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure rcu-prepare-reads; exit 1; }
 # Set by seed-checkpoint in restore runs only.
 SEED="${SEEDED_CKPT_PATH:-}"
 

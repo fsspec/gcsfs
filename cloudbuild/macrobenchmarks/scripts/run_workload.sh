@@ -7,7 +7,7 @@ set -eE
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure run-workload' ERR
 skip_if_failed
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure run-workload; exit 1; }
 install_helm
 connect_cluster
 CHART="gcsfs/tests/perf/macrobenchmarks/workloads/${_WORKLOAD}/helm_chart"
@@ -52,12 +52,8 @@ if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
   # Only the final attempt's pods are left, so they give both the measured
   # nodes and the start of the metrics window (see capture_final_attempt_pods).
   capture_final_attempt_pods "$RUN_ID" "${WORKSPACE_DIR}/start_time.txt"
-else
-  MEASURED_NODE_NAMES=$(kubectl get pods -l "jobset.sigs.k8s.io/jobset-name=${RUN_ID}" \
-    -o jsonpath='{.items[*].spec.nodeName}' 2>/dev/null \
-    | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd, - || true)
+  printf 'export MEASURED_NODE_NAMES=%q\n' "${MEASURED_NODE_NAMES}" >> "${BUILD_VARS_FILE}"
 fi
-printf 'export MEASURED_NODE_NAMES=%q\n' "${MEASURED_NODE_NAMES}" >> "${BUILD_VARS_FILE}"
 # z rows measure RAPID saves; helper skips if no checkpoint was written (possible on short Ray runs).
 if [ "${RCU_STATE}" = "z" ]; then
   verify_written_as_rapid "gs://${CHECKPOINT_BUCKET}/checkpoints/"

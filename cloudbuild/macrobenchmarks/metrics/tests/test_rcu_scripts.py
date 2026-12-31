@@ -9,6 +9,7 @@ fail on demand; ``python3``/``pip3`` fail, as the gcloud image has neither.
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -50,12 +51,12 @@ GiB = 1 << 30
 GCLOUD_STUB = r"""#!/usr/bin/env bash
 echo "gcloud $*" >> "$STUB_LOG"
 if [[ -n "$STUB_FAIL_ONCE" && "$*" =~ $STUB_FAIL_ONCE && ! -e "$STUB_LOG.failed" ]]; then
-  touch "$STUB_LOG.failed"; echo "ERROR: transient error" >&2; exit 1
+  touch "$STUB_LOG.failed"; echo "${STUB_FAIL_ONCE_MESSAGE-ERROR: transient error}" >&2; exit 1
 fi
 if [[ -n "$STUB_FAIL" && "$*" =~ $STUB_FAIL ]]; then echo "$STUB_FAIL_MESSAGE" >&2; exit 1; fi
 case "$*" in
   "storage objects list"*) [ -n "$STUB_LIST" ] && printf '%s\n' "$STUB_LIST" ;;
-  "storage buckets describe"*"value(location)"*) echo "US-CENTRAL1" ;;
+  "storage buckets describe"*"value(location)"*) echo "${STUB_BUCKET_LOCATION-US-CENTRAL1}" ;;
   "alpha storage buckets rapid-caches describe"*) echo "${STUB_CACHE_STATE-running}" ;;
   "alpha storage buckets rapid-caches list gs://"*)
     # BUCKET in STUB_CACHES stands for the listed bucket.
@@ -177,18 +178,28 @@ def _failures(env):
 
 
 def _build_var(env, name):
-    """The value a later step sees after sourcing build_vars.env (last wins)."""
-    value = None
-    for line in Path(env["BUILD_VARS_FILE"]).read_text().splitlines():
-        if line.startswith(f"export {name}="):
-            value = line.split("=", 1)[1]
-    return value
+    """Read a variable from build_vars.env by sourcing it in bash."""
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'set -e; source "$1"; printf "%s" "${{{name}-__UNSET__}}"',
+            "_",
+            str(env["BUILD_VARS_FILE"]),
+        ],
+        env={"PATH": env["PATH"]},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return None if proc.stdout == "__UNSET__" else proc.stdout
 
 
 def _add_build_vars(env, **values):
     with open(env["BUILD_VARS_FILE"], "a") as f:
         for name, value in values.items():
-            f.write(f"export {name}={value}\n")
+            f.write(f"export {name}={shlex.quote(str(value))}\n")
 
 
 def _job(env):
@@ -455,7 +466,10 @@ def test_create_buckets_leaves_z_dataset_to_rcu_stage(env, bucket_type):
 RSYNC_COPY = (
     "gcloud storage rsync --recursive gs://src-bucket/data gs://dataset-bucket/data"
 )
-DAISY_CHAIN_COPY = "gcloud storage cp --recursive --daisy-chain gs://src-bucket/data/* gs://dataset-bucket"
+DAISY_CHAIN_COPY = (
+    "gcloud storage cp --recursive --daisy-chain "
+    "gs://src-bucket/data/* gs://dataset-bucket/data/"
+)
 
 
 @pytest.mark.parametrize(
@@ -480,8 +494,121 @@ def test_create_buckets_copies_dataset_with_gcloud(
     )
 
     assert proc.returncode == 0, proc.stderr
+    if bucket_type == "regional":
+        for bucket in ("ckpt-bucket", "dataset-bucket"):
+            (create,) = _calls(calls, f"gcloud storage buckets create gs://{bucket} ")
+            assert "--uniform-bucket-level-access" in create
     assert _copies(calls) == [copy]
     assert _build_var(env, "RUN_DATASET_PATH") == "gs://dataset-bucket/data"
+
+
+@pytest.mark.parametrize(
+    ("bucket_type", "dataset_path", "expected_copy", "expected_run_path"),
+    [
+        (
+            "zonal",
+            "gs://src-bucket/a/b/c",
+            "gcloud storage cp --recursive --daisy-chain "
+            "gs://src-bucket/a/b/c/* gs://dataset-bucket/a/b/c/",
+            "gs://dataset-bucket/a/b/c",
+        ),
+        (
+            "zonal",
+            "gs://src-bucket/a/b/c/",
+            "gcloud storage cp --recursive --daisy-chain "
+            "gs://src-bucket/a/b/c/* gs://dataset-bucket/a/b/c/",
+            "gs://dataset-bucket/a/b/c",
+        ),
+        (
+            "zonal",
+            "gs://src-bucket",
+            "gcloud storage cp --recursive --daisy-chain "
+            "gs://src-bucket/* gs://dataset-bucket/",
+            "gs://dataset-bucket/",
+        ),
+        (
+            "zonal",
+            "gs://src-bucket/",
+            "gcloud storage cp --recursive --daisy-chain "
+            "gs://src-bucket/* gs://dataset-bucket/",
+            "gs://dataset-bucket/",
+        ),
+        (
+            "regional",
+            "gs://src-bucket/a/b/",
+            "gcloud storage rsync --recursive "
+            "gs://src-bucket/a/b/ gs://dataset-bucket/a/b",
+            "gs://dataset-bucket/a/b",
+        ),
+    ],
+    ids=[
+        "nested-prefix",
+        "trailing-slash",
+        "bucket-root",
+        "bucket-root-slash",
+        "rsync-trailing-slash",
+    ],
+)
+def test_dataset_copy_preserves_prefix_for_nested_trailing_and_root_paths(
+    env, bucket_type, dataset_path, expected_copy, expected_run_path
+):
+    proc, calls = _run_step(
+        "create-buckets",
+        env,
+        _BUCKET_TYPE=bucket_type,
+        _DATASET_PATH=dataset_path,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert _copies(calls) == [expected_copy]
+    assert _build_var(env, "RUN_DATASET_PATH") == expected_run_path
+
+
+def test_create_buckets_and_scrape_metrics_shell_escape_build_vars(env, tmp_path):
+    marker = tmp_path / "pwned"
+    tricky_dataset = f"gs://src-bucket/dir with space/$(touch {marker})"
+    proc, _ = _run_step(
+        "create-buckets",
+        env,
+        _BUCKET_TYPE="regional",
+        _DATASET_PATH=tricky_dataset,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (
+        _build_var(env, "RUN_DATASET_PATH")
+        == f"gs://dataset-bucket/dir with space/$(touch {marker})"
+    )
+    assert not marker.exists()
+
+    # scrape-metrics writes SUMMARY_FILE / SUMMARY_URI with printf %q too.
+    ws_dir = tmp_path / 'ws $(touch "$STUB_MARKER")'
+    ws_dir.mkdir()
+    bin_dir = Path(env["PATH"].split(":", 1)[0])
+    python_stub = bin_dir / "python3"
+    python_stub.write_text(_stub('echo "python3 $*" >> "$STUB_LOG"'))
+    python_stub.chmod(0o755)
+    (ws_dir / "start_time.txt").write_text("2026-11-23T00:00:00Z")
+    (ws_dir / "end_time.txt").write_text("2026-11-23T01:00:00Z")
+    tricky_branch = 'main $(touch "$STUB_MARKER")'
+    _add_build_vars(env, BRANCH_NAME=tricky_branch)
+    proc, _ = _run_step(
+        "scrape-metrics",
+        env,
+        WORKSPACE_DIR=str(ws_dir),
+        STUB_MARKER=str(marker),
+        _STEPS="100",
+        _CHECKPOINT_INTERVAL="25",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _build_var(env, "SUMMARY_FILE").startswith(f"{ws_dir}/")
+    assert _build_var(env, "SUMMARY_URI").startswith(
+        f"gs://results-bucket/manual/branch={tricky_branch}/"
+    )
+    proc, _ = _run_step(
+        "upload-summary", env, WORKSPACE_DIR=str(ws_dir), STUB_MARKER=str(marker)
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("bucket_type", ["regional", "zonal", "hns"])
@@ -491,6 +618,130 @@ def test_create_buckets_adds_no_cache_for_non_rcu_types(env, bucket_type):
     assert proc.returncode == 0, proc.stderr
     assert _calls(calls, "gcloud alpha") == []
     assert not any("--soft-delete-duration" in c for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_err", "expect_describe"),
+    [
+        pytest.param({"LOCATION": ""}, "LOCATION is required", 0, id="missing"),
+        pytest.param(
+            {"LOCATION": "europe-west1"},
+            "is in 'us-central1' but this build's LOCATION is 'europe-west1'",
+            1,
+            id="mismatch",
+        ),
+        pytest.param(
+            {"STUB_BUCKET_LOCATION": ""},
+            "is in '' but this build's LOCATION is 'us-central1'",
+            1,
+            id="empty-described-location",
+        ),
+    ],
+)
+def test_create_buckets_rejects_bad_results_location_before_creating_buckets(
+    env, overrides, expected_err, expect_describe
+):
+    proc, calls = _run_step("create-buckets", env, **overrides)
+
+    assert proc.returncode != 0
+    assert expected_err in proc.stderr
+    assert _failures(env) == ["create-buckets"]
+    assert len(_calls(calls, "gcloud storage buckets describe ")) == expect_describe
+    assert _calls(calls, "gcloud storage buckets create ") == []
+
+
+def test_create_buckets_verifies_existing_results_bucket_once_before_throwaway(env):
+    proc, calls = _run_step("create-buckets", env, LOCATION="US-central1")
+
+    assert proc.returncode == 0, proc.stderr
+    assert _failures(env) == []
+    assert _calls(calls, "gcloud storage buckets describe ") == [
+        "gcloud storage buckets describe gs://results-bucket "
+        "--project=test-project --format=value(location)"
+    ]
+    assert _calls(calls, "gcloud storage buckets create gs://results-bucket ") == []
+    results_idx = calls.index(
+        "gcloud storage buckets describe gs://results-bucket "
+        "--project=test-project --format=value(location)"
+    )
+    ckpt_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c.startswith("gcloud storage buckets create gs://ckpt-bucket ")
+    )
+    assert results_idx < ckpt_idx
+
+
+def test_create_buckets_creates_missing_results_bucket_before_throwaway(env):
+    proc, calls = _run_step(
+        "create-buckets",
+        env,
+        STUB_FAIL="storage buckets describe gs://results-bucket",
+        STUB_FAIL_MESSAGE="ERROR: HTTPError 404: The specified bucket does not exist.",
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "HTTPError 404" not in proc.stderr
+    assert _failures(env) == []
+    assert _calls(calls, "gcloud storage buckets create gs://results-bucket ") == [
+        "gcloud storage buckets create gs://results-bucket "
+        "--project=test-project --location=us-central1 "
+        "--enable-hierarchical-namespace --uniform-bucket-level-access"
+    ]
+    results_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c.startswith("gcloud storage buckets create gs://results-bucket ")
+    )
+    ckpt_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c.startswith("gcloud storage buckets create gs://ckpt-bucket ")
+    )
+    assert results_idx < ckpt_idx
+
+
+def test_create_buckets_records_failure_when_results_bucket_create_fails(env):
+    proc, calls = _run_step(
+        "create-buckets",
+        env,
+        STUB_FAIL_ONCE="storage buckets describe gs://results-bucket",
+        STUB_FAIL_ONCE_MESSAGE="ERROR: HTTPError 403: Forbidden",
+        STUB_FAIL="storage buckets create gs://results-bucket",
+        STUB_FAIL_MESSAGE="ERROR: HTTPError 409: Already exists",
+    )
+
+    assert proc.returncode != 0
+    assert "ERROR: HTTPError 403: Forbidden" in proc.stderr
+    assert "ERROR: HTTPError 409: Already exists" in proc.stderr
+    assert _failures(env) == ["create-buckets"]
+    assert _calls(calls, "gcloud storage buckets create gs://ckpt-bucket ") == []
+    assert _calls(calls, "gcloud storage buckets create gs://dataset-bucket ") == []
+
+
+@pytest.mark.parametrize(
+    ("step_id", "overrides"),
+    [
+        ("check-cluster", {}),
+        ("create-buckets", {}),
+        ("create-cluster", {}),
+        ("rcu-stage", {"_BUCKET_TYPE": "standard_rcu_warm"}),
+        ("seed-checkpoint", {}),
+        ("rcu-prepare-reads", {"_BUCKET_TYPE": "standard_rcu_warm"}),
+        ("run-workload", {}),
+        ("scrape-metrics", {}),
+        ("upload-summary", {}),
+    ],
+)
+def test_allow_failure_steps_record_failure_when_build_vars_missing(
+    env, step_id, overrides
+):
+    Path(env["BUILD_VARS_FILE"]).unlink()
+
+    proc, _ = _run_step(step_id, env, **overrides)
+
+    assert proc.returncode == 1
+    assert _failures(env) == [step_id]
 
 
 # --- delete-buckets / cleanup-leaked-resources ------------------------------
@@ -1038,6 +1289,16 @@ def test_verify_written_as_rapid_fails_on_gcloud_error_without_errexit(env):
 
     assert proc.returncode != 0
     assert "skipping RAPID save check" not in proc.stdout
+
+
+def test_run_workload_skips_measured_node_names_in_cpu_mode(env):
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
+
+    proc, calls = _run_step("run-workload", env, _SEED_CHECKPOINT="false")
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _calls(calls, "kubectl get pods") == []
+    assert _build_var(env, "MEASURED_NODE_NAMES") is None
 
 
 @pytest.mark.parametrize("step", ["seed-checkpoint", "run-workload"])
