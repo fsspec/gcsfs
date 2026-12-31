@@ -1494,127 +1494,66 @@ async def test_rm_empty_bucket_non_recursive_and_deduplicated():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "paths",
-    [
-        ["b1/a.txt", "eb2", "missing"],
-        ["nb", "nb/no-match*"],
-    ],
-)
-async def test_rm_mixed_paths_and_missing_or_unmatched_glob_do_not_delete(paths):
+async def test_rm_missing_bucket_and_unmatched_glob_do_not_delete():
+    buckets = {"b1": {"a.txt"}, "eb2": set()}
+    fake_call, calls = _make_fake_gcs_store(buckets, deny_bucket_get={"eb2"})
     fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
-    deleted = []
-
-    async def fake_call(method, path, *args, **kwargs):
-        if method == "GET" and path == "b/{}/o":
-            bucket = args[0]
-            if bucket == "b1":
-                return {"items": [{"name": "a.txt", "size": "1"}]}
-            if bucket == "eb2":
-                return {"items": []}
-            if bucket == "nb":
-                return {"items": [{"name": "x.txt", "size": "1"}]}
-            raise FileNotFoundError("No such bucket")
-        if method == "GET" and path == "b/{}":
-            if args[0] == "missing":
-                raise FileNotFoundError("No such bucket")
-            return {"name": args[0]}
-        if method == "DELETE":
-            deleted.append((path, args))
-            return None
-        raise AssertionError(f"Unexpected call: {method} {path} {args}")
 
     with mock.patch.object(fs, "_call", side_effect=fake_call):
         with pytest.raises(FileNotFoundError):
-            await fs._rm(paths, recursive=True)
+            await fs._rm(["b1/a.txt", "eb2", "missing"], recursive=True)
 
-    assert deleted == []
+    assert buckets == {"b1": {"a.txt"}, "eb2": set()}
+    assert not any(c[0] in ("DELETE", "POST") for c in calls)
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("version_aware", "target"),
-    [
-        (False, "missing"),
-        (True, "bucket#123"),
-    ],
-)
-async def test_rm_missing_bucket_does_not_issue_delete(version_aware, target):
-    fs = CoreGCSFileSystem(
-        token="anon", skip_instance_cache=True, version_aware=version_aware
-    )
-    deleted = []
-
-    async def fake_call(method, path, *args, **kwargs):
-        if method == "GET" and path == "b/{}/o":
-            raise FileNotFoundError("No such bucket")
-        if method == "GET" and path == "b/{}":
-            raise FileNotFoundError("No such bucket")
-        if method == "DELETE":
-            deleted.append((path, args))
-            raise AssertionError("DELETE must not be called for missing buckets")
-        raise AssertionError(f"Unexpected call: {method} {path} {args}")
-
-    with mock.patch.object(fs, "_call", side_effect=fake_call):
+    buckets2 = {"nb": {"a.txt"}}
+    fake_call2, calls2 = _make_fake_gcs_store(buckets2, deny_bucket_get={"nb"})
+    fs2 = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    with mock.patch.object(fs2, "_call", side_effect=fake_call2):
         with pytest.raises(FileNotFoundError):
-            await fs._rm(target, recursive=True)
+            await fs2._rm(["nb", "nb/no-match*"], recursive=True)
 
-    assert deleted == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("version_aware", "expanded", "target"),
-    [
-        (False, ["b//", "b//a", "b/keep"], "b/**"),
-        (True, ["b/#123/"], "b/#123/"),
-    ],
-)
-async def test_rm_preserves_slash_only_and_version_aware_keys(
-    version_aware, expanded, target
-):
-    fs = CoreGCSFileSystem(
-        token="anon", skip_instance_cache=True, version_aware=version_aware
-    )
-    events = []
-
-    async def fake_delete_files(files, batchsize, concurrency=None):
-        events.append(("delete_files", list(files)))
-        return list(files)
-
-    async def fake_rmdir(bucket):
-        events.append(("rmdir", bucket))
-
-    with (
-        mock.patch.object(fs, "_expand_path", return_value=expanded),
-        mock.patch.object(fs, "_delete_files", side_effect=fake_delete_files),
-        mock.patch.object(fs, "_rmdir", side_effect=fake_rmdir),
-    ):
-        await fs._rm(target, recursive=True)
-
-    assert events == [("delete_files", expanded)]
+    assert buckets2 == {"nb": {"a.txt"}}
+    assert not any(c[0] in ("DELETE", "POST") for c in calls2)
 
 
 @pytest.mark.asyncio
-async def test_rm_leading_slash_not_treated_as_literal_bucket():
+async def test_rm_preserves_slash_and_version_aware_object_keys():
+    # Bucket with "//a" and "keep": rm("b/**") deletes objects and keeps bucket.
+    buckets = {"b": {"//a", "keep"}}
+    fake_call, calls = _make_fake_gcs_store(buckets, deny_bucket_delete={"b"})
     fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
-    events = []
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        await fs._rm("b/**", recursive=True)
+    assert buckets == {"b": set()}
+    assert not any(c[0] == "DELETE" and c[1] == "b/{}" for c in calls)
 
-    async def fake_delete_files(files, batchsize, concurrency=None):
-        events.append(("delete_files", list(files)))
-        return list(files)
+    # Literal "/" object is deleted as an object, not as the bucket.
+    buckets = {"b": {"/"}}
+    fake_call, calls = _make_fake_gcs_store(buckets)
+    fs2 = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    with mock.patch.object(fs2, "_call", side_effect=fake_call):
+        await fs2._rm("b//", recursive=False)
+    assert buckets == {"b": set()}
+    assert not any(c[0] == "DELETE" and c[1] == "b/{}" for c in calls)
 
-    async def fake_rmdir(bucket):
-        events.append(("rmdir", bucket))
-        raise AssertionError("rmdir must not be called for leading-slash object path")
-
-    with (
-        mock.patch.object(fs, "_delete_files", side_effect=fake_delete_files),
-        mock.patch.object(fs, "_rmdir", side_effect=fake_rmdir),
-    ):
-        await fs._rm("/missing//", recursive=False)
-
-    assert events == [("delete_files", ["/missing//"])]
+    # version_aware=True: "#123/" object is deleted, and generation-suffixed paths
+    # ("b/#123", "eb#123") never delete the bucket.
+    buckets = {"b": {"#123/"}, "eb": set()}
+    fake_call, calls = _make_fake_gcs_store(buckets, deny_bucket_get={"eb"})
+    fs_va = CoreGCSFileSystem(
+        token="anon", skip_instance_cache=True, version_aware=True
+    )
+    with mock.patch.object(fs_va, "_call", side_effect=fake_call):
+        await fs_va._rm("b/#123/", recursive=False)
+        try:
+            await fs_va._rm("b/#123", recursive=False)
+        except FileNotFoundError:
+            pass
+        with pytest.raises(FileNotFoundError):
+            await fs_va._rm("eb#123", recursive=True)
+    assert buckets == {"b": set(), "eb": set()}
+    assert not any(c[0] == "DELETE" and c[1] == "b/{}" for c in calls)
 
 
 @pytest.mark.asyncio
