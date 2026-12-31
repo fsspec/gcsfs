@@ -7,12 +7,28 @@ class OpenConfigurator(BaseBenchmarkConfigurator):
 
     def build_cases(self, scenario, common_config):
         cases = []
-        bucket_types = common_config.get("bucket_types", ["zonal"])
+        bucket_types = scenario.get(
+            "bucket_types", common_config.get("bucket_types", ["zonal"])
+        )
         files_list = scenario.get("files", [1])
         folders_list = scenario.get("folders", [1])
         threads_list = scenario.get("threads", [1])
         procs_list = scenario.get("processes", [1])
-        rounds = scenario.get("rounds", 1)
+        rounds = scenario.get("rounds", common_config.get("rounds", 1))
+
+        if "threads" in scenario and "processes" in scenario:
+            raise ValueError(
+                f"Open benchmark scenario {scenario['name']!r} cannot set "
+                "both 'threads' and 'processes'."
+            )
+        for files in files_list:
+            for folders in folders_list:
+                if not (0 < folders <= files):
+                    raise ValueError(
+                        f"Invalid open benchmark configuration for "
+                        f"{scenario['name']!r}: require 0 < folders ({folders}) "
+                        f"<= files ({files})."
+                    )
 
         for bucket_type in bucket_types:
             bucket_name = self.get_bucket_name(bucket_type)

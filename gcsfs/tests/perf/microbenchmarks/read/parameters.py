@@ -12,7 +12,7 @@ class ReadBenchmarkParameters(IOBenchmarkParameters):
     # Read pattern: "seq" for sequential, "rand" for random.
     pattern: str
 
-    # The block size for gcsfs file buffering default to 16MB.
+    # The block size for gcsfs file buffering (defaults to 5 MiB).
     block_size_bytes: int
 
     # Time in seconds the test should run.
@@ -25,7 +25,7 @@ class ReadBenchmarkParameters(IOBenchmarkParameters):
     max_chunk_size_bytes: int
 
     # The sequential probability, the seek probability would be 1 - seq_probability
-    seq_probability: float
+    seq_probability: float | None
 
     # Size of the MRD pool cache. Default is 16.
     mrd_pool_cache_size: int = 16

@@ -18,6 +18,9 @@ common:
   rounds: 5
   runtime: 30 # 30 secs
 
+# Multi-worker scenarios use `files: 1`, so `*_rcu_cold` shares the single
+# staged file per round across workers and rotates to a distinct copy each
+# round (avoiding staging 1.6-3.2 TiB of per-worker, per-round copies).
 scenarios:
   - name: "read_seq_fixed_duration"
     pattern: "seq"

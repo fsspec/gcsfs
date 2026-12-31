@@ -7,13 +7,21 @@ from .parameters import PipeBenchmarkParameters
 
 
 class PipeConfigurator(BaseBenchmarkConfigurator):
+    param_class = PipeBenchmarkParameters
+
     def build_cases(self, scenario, common_config):
         procs_list = scenario.get("processes", [1])
         threads_list = scenario.get("threads", [1])
-        bucket_types = common_config.get("bucket_types", ["regional"])
-        file_sizes_mb = common_config.get("file_sizes_mb", [200])
-        chunk_sizes_mb = common_config.get("chunk_sizes_mb", [50])
-        rounds = common_config.get("rounds", 1)
+        bucket_types = scenario.get(
+            "bucket_types", common_config.get("bucket_types", ["regional"])
+        )
+        file_sizes_mb = scenario.get(
+            "file_sizes_mb", common_config.get("file_sizes_mb", [200])
+        )
+        chunk_sizes_mb = scenario.get(
+            "chunk_sizes_mb", common_config.get("chunk_sizes_mb", [50])
+        )
+        rounds = scenario.get("rounds", common_config.get("rounds", 1))
 
         cases = []
         param_combinations = itertools.product(
@@ -44,7 +52,7 @@ class PipeConfigurator(BaseBenchmarkConfigurator):
             if parallel_upload:
                 name += "_parallel_upload"
 
-            params = PipeBenchmarkParameters(
+            params = self.param_class(
                 name=name,
                 bucket_name=bucket_name,
                 bucket_type=bucket_type,

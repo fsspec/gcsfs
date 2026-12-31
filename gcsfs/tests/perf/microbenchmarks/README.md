@@ -59,7 +59,7 @@ The benchmarks use a set of parameter classes to define the configuration for ea
 *   **Cat Ranges Parameters**: Specific to `cat_ranges` operations.
     *   `num_ranges`: Number of byte ranges requested across files.
     *   `batch_size`: Batch size for concurrent range operations.
-    *   `max_gap`: Maximum gap in bytes between adjacent ranges to coalesce into a single request (`0` for contiguous/overlapping ranges only).
+    *   `max_gap`: Unsupported; configured via `max_gaps` in YAML and must remain unset (`None`) because non-`None` values are rejected at config load time (`GCSFileSystem._cat_ranges` raises `NotImplementedError`).
 
 ## Request counting
 

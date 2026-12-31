@@ -10,14 +10,17 @@ class WriteConfigurator(BaseBenchmarkConfigurator):
     def build_cases(self, scenario, common_config):
         procs_list = scenario.get("processes", [1])
         threads_list = scenario.get("threads", [1])
-        bucket_types = common_config.get("bucket_types", ["regional"])
-        chunk_sizes_mb = common_config.get("chunk_sizes_mb", [64, 100])
-        block_sizes_mb = common_config.get("block_sizes_mb", [16])
-        scenario_block_sizes_mb = scenario.get("block_sizes_mb")
-        if scenario_block_sizes_mb:
-            block_sizes_mb = scenario_block_sizes_mb
-        runtime = common_config.get("runtime", 30)
-        rounds = common_config.get("rounds", 1)
+        bucket_types = scenario.get(
+            "bucket_types", common_config.get("bucket_types", ["regional"])
+        )
+        chunk_sizes_mb = scenario.get(
+            "chunk_sizes_mb", common_config.get("chunk_sizes_mb", [64, 100])
+        )
+        block_sizes_mb = scenario.get(
+            "block_sizes_mb", common_config.get("block_sizes_mb", [16])
+        )
+        runtime = scenario.get("runtime", common_config.get("runtime", 30))
+        rounds = scenario.get("rounds", common_config.get("rounds", 1))
 
         cases = []
         param_combinations = itertools.product(
