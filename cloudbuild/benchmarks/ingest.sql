@@ -34,11 +34,15 @@ BEGIN
     EXECUTE IMMEDIATE alter_stmt;
   END IF;
 
-  -- 5. Perform the idempotent ingestion using dynamic SQL to match column counts
+  -- 5. Perform the idempotent ingestion using dynamic SQL to match column counts.
+  -- Exclude the columns history derives from _FILE_NAME so a future colliding
+  -- metric column cannot appear twice in the INSERT column list.
   SET columns_list = (
     SELECT STRING_AGG(CONCAT("`", column_name, "`"), ", " ORDER BY column_name)
     FROM `@PROJECT_ID@.@DATASET_NAME@.INFORMATION_SCHEMA.COLUMNS`
     WHERE table_name = 'staging'
+      AND column_name NOT IN ('run_date', 'build_id', 'run_timestamp',
+                              'source_uri', 'branch_name')
   );
 
   SET insert_query = CONCAT(
@@ -50,7 +54,7 @@ BEGIN
     "_FILE_NAME as source_uri, ",
     "REGEXP_EXTRACT(_FILE_NAME, r'/branch=([^/]+)/') as branch_name, ",
     columns_list,
-    " FROM `@PROJECT_ID@.@DATASET_NAME@.staging` WHERE _FILE_NAME NOT IN (SELECT DISTINCT source_uri FROM `@PROJECT_ID@.@DATASET_NAME@.history`)"
+    " FROM `@PROJECT_ID@.@DATASET_NAME@.staging` s WHERE NOT EXISTS (SELECT 1 FROM `@PROJECT_ID@.@DATASET_NAME@.history` h WHERE h.source_uri = s._FILE_NAME)"
   );
 
   EXECUTE IMMEDIATE insert_query;
