@@ -14,6 +14,7 @@ import pytest
 from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from gcsfs.tests.conftest import _close_gcs
 from gcsfs.tests.perf._common import benchmark_stats
+from gcsfs.tests.perf._common.gcs_helpers import parallel_upload_used
 from gcsfs.tests.perf._common.resource_monitor import ResourceMonitor
 from gcsfs.tests.perf.microbenchmarks.request_counter import (
     DOWNLOAD,
@@ -78,28 +79,14 @@ def parallel_upload_kwargs(params) -> dict:
 
 
 def _record_parallel_upload(params, gcs) -> None:
-    """Note on an upload case whether its writes use parallel uploads.
-
-    Mirrors the routing in ``_pipe_file`` and ``_put_file``: the option must be
-    on, writes on the gRPC path (Zonal, ``*_rcu_z``) must finalize, and the file
-    must reach ``parallel_upload_threshold``.
-    """
+    """Note on an upload case whether its writes use parallel uploads."""
     if not hasattr(params, "parallel_upload"):
         return
-    used = bool(getattr(gcs, "parallel_upload", False))
-    bucket_type = getattr(params, "bucket_type", None)
-    finalize_on_close = getattr(gcs, "finalize_on_close", None)
-    if bucket_type == "zonal":
-        # Zonal writes stay unfinalized unless finalize_on_close is True.
-        used = used and bool(finalize_on_close)
-    elif _is_rcu_z(bucket_type):
-        # RCU writes finalize unless finalize_on_close is False.
-        used = used and (finalize_on_close is None or bool(finalize_on_close))
-    threshold = getattr(gcs, "parallel_upload_threshold", None)
-    file_size = getattr(params, "file_size_bytes", None)
-    if isinstance(threshold, int) and isinstance(file_size, int):
-        used = used and file_size >= threshold
-    params.parallel_upload_used = used
+    params.parallel_upload_used = parallel_upload_used(
+        gcs,
+        getattr(params, "bucket_type", None),
+        getattr(params, "file_size_bytes", None),
+    )
 
 
 def get_round_file_paths(params, default_file_paths, round_num: int):
