@@ -106,10 +106,11 @@ class BucketSpec:
 
 def bucket_kwargs(spec):
     """buckets.insert body for this bucket type (gcsfs.mkdir forwards these verbatim)."""
-    if spec.bucket_type in ("regional", *rapid_cache.RAPID_CACHE_BUCKET_TYPES):
-        return {}
-    # HNS requires uniform bucket-level access; RCU buckets use it as well.
+    # Enable uniform bucket-level access on every bucket type (including regional
+    # and rapid_cache_*), matching UBLA org policies as well as HNS and RCU.
     body = {"iam_configuration": {"uniformBucketLevelAccess": {"enabled": True}}}
+    if spec.bucket_type in ("regional", *rapid_cache.RAPID_CACHE_BUCKET_TYPES):
+        return body
     if not spec.bucket_type.startswith("standard_rcu_"):
         body["hierarchicalNamespace"] = {"enabled": True}
     if spec.bucket_type == "zonal":
@@ -141,19 +142,41 @@ def case_bucket_name(prefix: str, case_id: str, *, deterministic: bool = False) 
 
 def _delete(fs, name, spec=None):
     """Best-effort teardown; cloudbuild sweeps the prefix at the end as the safety net."""
+    has_cache = False
     if spec is not None and rapid_cache.is_rapid_cache_bucket_type(spec.bucket_type):
+        has_cache = True
         rapid_cache.disable(fs, name, spec.zone)
     elif spec is not None and spec.bucket_type in rcu.RCU_BUCKET_TYPES:
+        has_cache = True
         rcu.disable(fs, name, spec.zone)
+    if has_cache:
+        # GCS refuses buckets.delete for a while after a cache is disabled (an hour for
+        # an Anywhere Cache, longer for an RCU cache); delete only child entries here
+        # and let Cloud Build's cleanup-leaked-resources sweep the empty bucket later.
+        try:
+            entries = fs.ls(name, detail=False, refresh=True)
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            logging.warning("could not list benchmark bucket %s: %s", name, exc)
+            return
+        entries = [e for e in entries if e.rstrip("/") != name]
+        if entries:
+            try:
+                fs.rm(entries, recursive=True)
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                logging.warning("could not empty benchmark bucket %s: %s", name, exc)
+        return
     try:
         fs.rm(f"{name}/", recursive=True)
     except FileNotFoundError:
         pass
     except Exception as exc:
         logging.warning("could not empty benchmark bucket %s: %s", name, exc)
-    # GCS refuses buckets.delete for a while after a cache is disabled (an hour for an
-    # Anywhere Cache, longer for an RCU cache); objects are already removed above, and
-    # Cloud Build's cleanup-leaked-resources sweeps the empty bucket later.
+    else:
+        return
     with contextlib.suppress(Exception):
         fs.rmdir(name)
 
@@ -189,10 +212,14 @@ def _verify_adoptable(fs, name: str, spec: BucketSpec, exc: BaseException) -> No
             f"{spec.bucket_type!r}; use a fresh --bucket-prefix"
         ) from exc
 
-    resp = fs.call("GET", "b", project=spec.project, prefix=name, json_out=True)
-    items = (resp or {}).get("items") or []
-    actual = next((item for item in items if item.get("name") == name), None)
-    if actual is None:
+    # GET b/{} works under bucket-name-conditioned IAM whereas GET b requires
+    # project-level storage.buckets.list, and GCS 409 "you already own it"
+    # already verified project ownership on buckets.insert.
+    try:
+        actual = fs.call("GET", "b/{}", name, json_out=True)
+    except FileNotFoundError:
+        raise exc from None
+    if not actual:
         raise exc
 
     body = bucket_kwargs(spec)
@@ -253,16 +280,16 @@ def case_bucket(spec, case_id, *, fs=None, deterministic: bool = False):
         )
     try:
         if is_rapid_cache:
-            rapid_cache.create(
+            op = rapid_cache.create(
                 fs,
                 name,
                 spec.zone,
                 ingest_on_write=rapid_cache.ingest_on_write_for(spec.bucket_type),
             )
-            rapid_cache.wait_running(fs, name, spec.zone)
+            rapid_cache.wait_running(fs, name, spec.zone, operation=op)
         elif spec.bucket_type in rcu.RCU_BUCKET_TYPES:
-            rcu.create(fs, name, spec.zone)
-            rcu.wait_for_rcu_layout(name, spec.bucket_type, spec.project)
+            op = rcu.create(fs, name, spec.zone)
+            rcu.wait_for_rcu_layout(name, spec.bucket_type, spec.project, operation=op)
         yield f"gs://{name}/data/"
     finally:
         _delete(fs, name, spec=spec)

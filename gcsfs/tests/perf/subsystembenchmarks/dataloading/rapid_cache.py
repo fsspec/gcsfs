@@ -4,6 +4,9 @@ import concurrent.futures
 import logging
 import time
 
+from gcsfs.retry import HttpError
+from gcsfs.tests.perf.subsystembenchmarks.dataloading import rcu
+
 RAPID_CACHE_BUCKET_TYPES = ("rapid_cache_cold", "rapid_cache_warm")
 DEFAULT_TIMEOUT_SECONDS = 3600
 DEFAULT_POLL_SECONDS = 10
@@ -27,13 +30,23 @@ def ingest_on_write_for(bucket_type):
 
 
 def create(fs, bucket, zone, *, ingest_on_write):
-    """Initiate Rapid Cache creation on bucket in zone via GCS JSON API."""
-    return fs.call(
-        "POST",
-        f"b/{bucket}/anywhereCaches",
-        json={"zone": zone, "ingestOnWrite": bool(ingest_on_write)},
-        json_out=True,
-    )
+    """Initiate Rapid Cache creation on bucket in zone via GCS JSON API.
+
+    gcsfs retries transient errors, so a retried create whose first attempt went
+    through reports 409 (already exists), which is fine on the case's bucket.
+    """
+    try:
+        return fs.call(
+            "POST",
+            "b/{}/anywhereCaches",
+            bucket,
+            json={"zone": zone, "ingestOnWrite": bool(ingest_on_write)},
+            json_out=True,
+        )
+    except HttpError as exc:
+        if exc.code != 409:
+            raise
+        return None
 
 
 def wait_running(
@@ -45,6 +58,7 @@ def wait_running(
     poll=DEFAULT_POLL_SECONDS,
     sleep=time.sleep,
     clock=time.monotonic,
+    operation=None,
 ):
     """Poll GET anywhereCaches/{zone} until state == 'RUNNING'."""
     if timeout <= 0:
@@ -53,25 +67,32 @@ def wait_running(
         raise ValueError(f"poll must be > 0, got {poll}")
     deadline = clock() + timeout
     last_state = "UNKNOWN"
+    saw_cache = False
     while True:
         try:
-            raw = fs.call("GET", f"b/{bucket}/anywhereCaches/{zone}", json_out=True)
+            raw = fs.call("GET", "b/{}/anywhereCaches/{}", bucket, zone, json_out=True)
             resp = raw if isinstance(raw, dict) else {}
             raw_state = resp.get("state")
             state = str(raw_state if raw_state is not None else "").strip().upper()
-        except FileNotFoundError:
-            resp = {}
-            state = "CREATING"
+        except FileNotFoundError as exc:
+            rcu.check_create_operation(fs, bucket, operation)
+            if saw_cache:
+                raise RuntimeError(
+                    f"Rapid Cache for bucket {bucket!r} in zone {zone!r} "
+                    f"disappeared after reaching state {last_state!r}"
+                ) from exc
             last_state = "NOT_FOUND"
         else:
+            saw_cache = True
             last_state = state or last_state
-        if state == "RUNNING":
-            return resp
-        if state not in _PENDING_STATES:
-            raise RuntimeError(
-                f"Rapid Cache for bucket {bucket!r} in zone {zone!r} entered "
-                f"unexpected state {state!r}: {resp}"
-            )
+            if state == "RUNNING":
+                return resp
+            if state not in _PENDING_STATES:
+                raise RuntimeError(
+                    f"Rapid Cache for bucket {bucket!r} in zone {zone!r} entered "
+                    f"unexpected state {state!r}: {resp}"
+                )
+            rcu.check_create_operation(fs, bucket, operation)
         if clock() >= deadline:
             raise TimeoutError(
                 f"Timed out after {timeout}s waiting for Rapid Cache on bucket "
@@ -83,7 +104,7 @@ def wait_running(
 def disable(fs, bucket, zone):
     """Best-effort disable of the Rapid Cache on bucket in zone."""
     try:
-        fs.call("POST", f"b/{bucket}/anywhereCaches/{zone}/disable", json_out=True)
+        fs.call("POST", "b/{}/anywhereCaches/{}/disable", bucket, zone, json_out=True)
     except Exception as exc:
         logging.warning(
             "could not disable Rapid Cache on bucket %s (%s): %s", bucket, zone, exc

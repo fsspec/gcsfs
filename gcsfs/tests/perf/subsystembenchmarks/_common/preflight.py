@@ -7,9 +7,13 @@ import importlib
 import inspect
 import logging
 import os
+import re
+import subprocess
+import sys
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
+    cli,
     config_loader,
     placement,
 )
@@ -58,8 +62,12 @@ def _group_configurator(group_dir: str):
     mod_name = f"gcsfs.tests.perf.subsystembenchmarks.{parts[0]}.{parts[1]}.configs"
     try:
         mod = importlib.import_module(mod_name)
-    except ModuleNotFoundError:
-        return None
+    except ModuleNotFoundError as exc:
+        if exc.name == mod_name or (
+            exc.name is not None and mod_name.startswith(f"{exc.name}.")
+        ):
+            return None
+        raise
     candidates = [
         obj
         for obj in vars(mod).values()
@@ -72,78 +80,44 @@ def _group_configurator(group_dir: str):
     return candidates[0](mod.__file__)
 
 
-def _compile_filter(filter_expr: str):
-    """Compile a pytest ``-k`` expression, or return None if unparseable."""
-    from _pytest.mark.expression import Expression
+def _filter_case_ids_via_pytest(group_dir: str, filter_expr: str) -> set[str] | None:
+    """Ask ``pytest --collect-only`` which case IDs match ``filter_expr``.
 
-    try:
-        return Expression.compile(filter_expr)
-    except (SyntaxError, ValueError):
+    Delegates ``-k`` matching directly to pytest instead of duplicating expression
+    evaluation or hardcoding test filenames/names. Returns None if collection
+    errored (e.g. invalid ``-k`` syntax), exited with no tests and no deselected
+    items (e.g. module-level ``pytest.importorskip``), or produced no parseable
+    node IDs, so preflight stays conservative and lets ``run_suite`` report any
+    pytest error.
+    """
+    cmd = (
+        [sys.executable, "-m", "pytest"]
+        + cli.build_collect_args(group_dir, filter_expr=filter_expr)
+        + ["--color=no"]
+    )
+    env = os.environ.copy()
+    env.pop(placement.COLLECTED_CASES_FILE_ENV, None)
+    env.pop("PYTEST_ADDOPTS", None)
+    if not env.get("GCSFS_SUBSYSTEM_BUCKET_PREFIX"):
+        env["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] = "listing"
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    if proc.returncode == 5:
+        if re.search(r"\b[1-9]\d* deselected\b", proc.stdout):
+            return set()
         return None
-
-
-def _matches_filter(case, expr, group_parts: tuple[str, ...] = ()) -> bool:
-    """Evaluate a compiled pytest ``-k`` expression against a benchmark case."""
-    scenario = getattr(case, "scenario", "")
-    framework = getattr(case, "framework", "")
-    is_write = "write" in scenario
-    op_dir = "write" if is_write else "read"
-    if group_parts and group_parts[0] == "dataloading":
-        test_file = "test_read.py"
-        test_name = "test_read"
-    else:
-        test_file = "test_checkpoint.py"
-        test_name = (
-            "test_checkpoint_reshard"
-            if framework == "pytorch_reshard"
-            else ("test_checkpoint_save" if is_write else "test_checkpoint_load")
-        )
-    case_name = case.name.lower()
-    tokens = (
-        *(p.lower() for p in group_parts),
-        op_dir,
-        test_file,
-        f"{test_name}[{case_name}]",
-        scenario.lower(),
-        framework.lower(),
-    )
-    return expr.evaluate(lambda ident: any(ident.lower() in tok for tok in tokens))
-
-
-def _yaml_model_ids(
-    group_dir: str, *, model_id_override: str, sweep_axes: str | None
-) -> set[str]:
-    """Fallback YAML scan for directories without a runnable group ``configs.py``."""
-    if model_id_override:
-        return {model_id_override} if model_id_override.startswith("gs://") else set()
-    data = config_loader.load_group_config(group_dir)
-    if not data:
-        return set()
-    axes_raw = (
-        sweep_axes
-        if sweep_axes is not None
-        else os.environ.get("GCSFS_SUBSYSTEM_SWEEP_AXES", "")
-    )
-    selected_axes = {"baseline", *axes_raw.split()} if axes_raw.split() else None
-    ids: set[str] = set()
-    common_mid = (data.get("common") or {}).get("model_id", "")
-    if isinstance(common_mid, str) and common_mid.startswith("gs://"):
-        ids.add(common_mid)
-    for scenario in data.get("scenarios") or []:
-        if not isinstance(scenario, dict):
+    if proc.returncode != 0:
+        return None
+    matched: set[str] = set()
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("===") and stripped.endswith("==="):
+            break
+        if "::" not in stripped:
             continue
-        scen_mid = scenario.get("model_id", "")
-        if isinstance(scen_mid, str) and scen_mid.startswith("gs://"):
-            ids.add(scen_mid)
-        for variant in scenario.get("variants") or []:
-            if not isinstance(variant, dict) or variant.get("enabled") is False:
-                continue
-            if selected_axes is not None and variant.get("axis") not in selected_axes:
-                continue
-            var_mid = variant.get("model_id", "")
-            if isinstance(var_mid, str) and var_mid.startswith("gs://"):
-                ids.add(var_mid)
-    return ids
+        after_file = stripped.split("::", 1)[1]
+        if "[" in after_file and after_file.endswith("]"):
+            matched.add(after_file.split("[", 1)[1][:-1])
+    return matched or None
 
 
 def config_model_ids(
@@ -162,8 +136,8 @@ def config_model_ids(
     """
     configurator = _group_configurator(group_dir)
     if configurator is None:
-        return _yaml_model_ids(
-            group_dir, model_id_override=model_id_override, sweep_axes=sweep_axes
+        raise PreflightError(
+            f"no benchmark configurator found for group directory {group_dir!r}"
         )
 
     overrides: dict[str, str] = {}
@@ -171,9 +145,16 @@ def config_model_ids(
         overrides["GCSFS_SUBSYSTEM_MODEL_ID"] = model_id_override
     if sweep_axes is not None:
         overrides["GCSFS_SUBSYSTEM_SWEEP_AXES"] = sweep_axes
+    if cases_filter is not None:
+        overrides[placement.CASES_ENV] = cases_filter
 
     with _temp_env(overrides):
         cases = configurator.generate_cases()
+        matched_ids = (
+            _filter_case_ids_via_pytest(group_dir, filter_expr)
+            if filter_expr and cases
+            else None
+        )
 
     raw_cases = (
         cases_filter
@@ -184,11 +165,8 @@ def config_model_ids(
         wanted = set(raw_cases.split())
         cases = [c for c in cases if c.name in wanted]
 
-    parts = _group_parts(group_dir)
-    if filter_expr:
-        compiled = _compile_filter(filter_expr)
-        if compiled is not None:
-            cases = [c for c in cases if _matches_filter(c, compiled, parts or ())]
+    if matched_ids is not None:
+        cases = [c for c in cases if c.name in matched_ids]
 
     if cases:
         # Same decision as placement.select, so preflight checks exactly the
@@ -279,25 +257,32 @@ def check(
 
     try:
         if check_bucket:
+            need_cleanup = True
             try:
-                fs.mkdir(bucket_name, location=location, **(bucket_kwargs or {}))
-            except Exception as exc:
-                raise PreflightError(
-                    f"failed to create preflight bucket gs://{bucket_name} "
-                    f"in project {project!r} ({location}): {exc}"
-                ) from exc
-            except BaseException:
-                # Pod termination arrives as SIGINT and may land after GCS has
-                # created the bucket: delete it before propagating.
-                with contextlib.suppress(Exception):
+                try:
+                    fs.mkdir(bucket_name, location=location, **(bucket_kwargs or {}))
+                except Exception as exc:
+                    need_cleanup = False
+                    raise PreflightError(
+                        f"failed to create preflight bucket gs://{bucket_name} "
+                        f"in project {project!r} ({location}): {exc}"
+                    ) from exc
+                try:
                     fs.rmdir(bucket_name)
+                    need_cleanup = False
+                except Exception as exc:
+                    need_cleanup = False
+                    raise PreflightError(
+                        f"failed to delete preflight bucket gs://{bucket_name}: {exc}"
+                    ) from exc
+            except BaseException:
+                if need_cleanup:
+                    # Pod termination arrives as SIGINT and may land inside mkdir
+                    # (after GCS created the bucket), between mkdir and rmdir, or
+                    # inside rmdir: delete it before propagating.
+                    with contextlib.suppress(Exception):
+                        fs.rmdir(bucket_name)
                 raise
-            try:
-                fs.rmdir(bucket_name)
-            except Exception as exc:
-                raise PreflightError(
-                    f"failed to delete preflight bucket gs://{bucket_name}: {exc}"
-                ) from exc
 
         for model_id in gs_models:
             _check_model_readable(fs, model_id)

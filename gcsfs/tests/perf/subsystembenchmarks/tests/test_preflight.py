@@ -1,5 +1,7 @@
 import os
-from unittest.mock import MagicMock
+import subprocess
+import types
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -50,6 +52,24 @@ def test_preflight_deletes_bucket_when_interrupted_during_create(rmdir_error):
         preflight.check("my-project", "us-central1", "ssb-pf", set(), fs=fake_fs)
     created_name = fake_fs.mkdir.call_args.args[0]
     fake_fs.rmdir.assert_called_once_with(created_name)
+
+
+def test_preflight_deletes_bucket_when_interrupted_during_rmdir():
+    """SIGINT landing after mkdir returned (during rmdir) must still clean up."""
+    fake_fs = MagicMock()
+    calls = []
+
+    def rmdir_interrupt_first(name):
+        calls.append(name)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+
+    fake_fs.rmdir.side_effect = rmdir_interrupt_first
+
+    with pytest.raises(KeyboardInterrupt):
+        preflight.check("my-project", "us-central1", "ssb-pf", set(), fs=fake_fs)
+    created_name = fake_fs.mkdir.call_args.args[0]
+    assert calls == [created_name, created_name]
 
 
 def _model_listing(*entries):
@@ -320,7 +340,11 @@ def test_run_py_preflight_flag(monkeypatch, tmp_path):
     assert calls[0][0] == "preflight"
     assert calls[0][1:4] == ("proj", "us-central1", "ssb-pf")
     assert "gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B" in calls[0][4]
-    assert calls[0][5] == {"bucket_kwargs": {}}
+    assert calls[0][5] == {
+        "bucket_kwargs": {
+            "iam_configuration": {"uniformBucketLevelAccess": {"enabled": True}}
+        }
+    }
     assert calls[1] == ("run_suite",)
 
 
@@ -453,7 +477,14 @@ def test_preflight_reads_nonempty_object():
         fs=fake_fs,
     )
     fake_fs.cat_file.assert_not_called()
+    fake_fs.invalidate_cache.assert_called_once_with("bucket/model/empty.bin")
     fake_fs.info.assert_called_once_with("bucket/model/empty.bin")
+    fake_fs.assert_has_calls(
+        [
+            call.invalidate_cache("bucket/model/empty.bin"),
+            call.info("bucket/model/empty.bin"),
+        ]
+    )
 
     fake_fs.reset_mock()
     fake_fs.info.side_effect = PermissionError("403 storage.objects.get denied")
@@ -555,6 +586,160 @@ def test_close_fs_actually_closes_real_gcsfs_session():
     assert fs.session.closed is True
 
 
+def test_group_configurator_reraises_transitive_module_not_found(monkeypatch):
+    ssb_root = os.path.dirname(os.path.dirname(__file__))
+    group_dir = os.path.join(ssb_root, "dataloading", "nonexistent_engine")
+    mod_name = (
+        "gcsfs.tests.perf.subsystembenchmarks.dataloading.nonexistent_engine.configs"
+    )
+
+    assert preflight._group_configurator(group_dir) is None
+
+    def raise_transitive(name):
+        raise ModuleNotFoundError("No module named 'missing_dep'", name="missing_dep")
+
+    monkeypatch.setattr(preflight.importlib, "import_module", raise_transitive)
+    with pytest.raises(ModuleNotFoundError, match="missing_dep"):
+        preflight._group_configurator(group_dir)
+
+    def raise_parent(name):
+        raise ModuleNotFoundError(
+            "No module named 'parent'", name=mod_name.rsplit(".", 1)[0]
+        )
+
+    monkeypatch.setattr(preflight.importlib, "import_module", raise_parent)
+    assert preflight._group_configurator(group_dir) is None
+
+
+def test_config_model_ids_raises_when_configurator_missing(tmp_path):
+    with pytest.raises(preflight.PreflightError, match="no benchmark configurator"):
+        preflight.config_model_ids(str(tmp_path))
+
+
+def test_filter_case_ids_via_pytest_parses_and_sanitizes_env(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    seen = []
+
+    def fake_run(cmd, *, env, capture_output, text, timeout):
+        seen.append((cmd, env, capture_output, text, timeout))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                "dir[0]/test_checkpoint.py::test_checkpoint_save[case-a]\n"
+                "dir[0]/test_checkpoint.py::test_checkpoint_save[model[v1]]\n"
+                "path/test_checkpoint.py::test_checkpoint_save[a::b]\n"
+                "dir[0]/test_checkpoint.py::test_unparametrized\n"
+                "\n"
+                "=== warnings summary ===\n"
+                "  foo.py:1: UserWarning: foo::bar [baz]\n"
+                "3/4 tests collected (1 deselected)\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+    monkeypatch.setenv(placement.COLLECTED_CASES_FILE_ENV, "/tmp/should-not-write")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-q -v")
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_BUCKET_PREFIX", raising=False)
+
+    assert preflight._filter_case_ids_via_pytest("/group", "case") == {
+        "case-a",
+        "model[v1]",
+        "a::b",
+    }
+    cmd, env, capture_output, text, timeout = seen[0]
+    assert "--collect-only" in cmd and "--color=no" in cmd
+    assert "-k" in cmd and "case" in cmd
+    assert placement.COLLECTED_CASES_FILE_ENV not in env
+    assert "PYTEST_ADDOPTS" not in env
+    assert env["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] == "listing"
+    assert (capture_output, text, timeout) == (True, True, 600)
+
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_PREFIX", "custom-pfx")
+    preflight._filter_case_ids_via_pytest("/group", "case")
+    assert seen[1][1]["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] == "custom-pfx"
+
+    monkeypatch.setattr(
+        preflight.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="path/test_checkpoint.py: 2\n", stderr=""
+        ),
+    )
+    assert preflight._filter_case_ids_via_pytest("/group", "case") is None
+
+    monkeypatch.setattr(
+        preflight.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 5, stdout="no tests collected (12 deselected) in 1.60s\n", stderr=""
+        ),
+    )
+    assert preflight._filter_case_ids_via_pytest("/group", "none") == set()
+
+    for stdout in (
+        "",
+        "no tests collected in 0.07s\n",
+        "no tests collected (0 deselected)\n",
+    ):
+        monkeypatch.setattr(
+            preflight.subprocess,
+            "run",
+            lambda cmd, _out=stdout, **kw: subprocess.CompletedProcess(
+                cmd, 5, stdout=_out, stderr=""
+            ),
+        )
+        assert preflight._filter_case_ids_via_pytest("/group", "none") is None
+
+    monkeypatch.setattr(
+        preflight.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 4, stdout="", stderr="err"),
+    )
+    assert preflight._filter_case_ids_via_pytest("/group", "and or") is None
+
+
+def test_config_model_ids_keeps_cases_on_filter_error_and_exports_cases_env(
+    monkeypatch,
+):
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
+
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+    cases = [
+        types.SimpleNamespace(
+            name="case-a",
+            model_id="gs://bkt/a",
+            max_world_size=lambda: 1,
+            host_only=lambda: True,
+            MULTI_NODE=False,
+        ),
+        types.SimpleNamespace(
+            name="case-b",
+            model_id="gs://bkt/b",
+            max_world_size=lambda: 1,
+            host_only=lambda: True,
+            MULTI_NODE=False,
+        ),
+    ]
+    fake_cfg = types.SimpleNamespace(generate_cases=lambda: list(cases))
+    monkeypatch.setattr(preflight, "_group_configurator", lambda _dir: fake_cfg)
+    seen_cases_env = []
+
+    def fake_filter(_group_dir, _expr):
+        seen_cases_env.append(os.environ.get(placement.CASES_ENV))
+        return None
+
+    monkeypatch.setattr(preflight, "_filter_case_ids_via_pytest", fake_filter)
+    assert preflight.config_model_ids(
+        "/group", cases_filter="case-a", filter_expr="bad expr"
+    ) == {"gs://bkt/a"}
+    assert seen_cases_env == ["case-a"]
+
+
 def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path):
     from unittest import mock
 
@@ -567,7 +752,6 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
     ssb_root = os.path.dirname(os.path.dirname(__file__))
     save_dir = os.path.join(ssb_root, "checkpointing", "pytorch_save")
     llama = "gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B"
-    olmoe = "gs://gcs-aiml-huggingface-model-weights/OLMoE-1B-7B-0924"
 
     # Baseline sweep excludes the OLMoE model/strategy variants.
     assert preflight.config_model_ids(save_dir, sweep_axes="baseline") == {llama}
@@ -576,23 +760,6 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
     monkeypatch.setenv("GCSFS_SUBSYSTEM_SWEEP_AXES", "baseline")
     assert preflight.config_model_ids(save_dir) == {llama}
     monkeypatch.delenv("GCSFS_SUBSYSTEM_SWEEP_AXES")
-
-    # --filter / -k expressions (case tokens, bracketed node names, path parts).
-    assert preflight.config_model_ids(save_dir, filter_expr="olmoe") == {olmoe}
-    assert preflight.config_model_ids(save_dir, filter_expr="not olmoe") == {llama}
-    assert preflight.config_model_ids(
-        save_dir, filter_expr="test_checkpoint_save[save-llama_3_1_8b-fsdp-ws8-reg]"
-    ) == {llama}
-    assert preflight.config_model_ids(
-        save_dir, filter_expr="test_checkpoint_save[save-olmoe_1b_7b_0924-fsdp-ws8-reg]"
-    ) == {olmoe}
-    assert preflight.config_model_ids(save_dir, filter_expr="checkpointing") == {
-        llama,
-        olmoe,
-    }
-    assert preflight.config_model_ids(save_dir, filter_expr="write and not olmoe") == {
-        llama
-    }
 
     # --cases exact case IDs select only those cases' models.
     assert preflight.config_model_ids(
@@ -634,3 +801,35 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
             )
     assert exc.value.code == 1  # no rows, as on main
     assert seen_models == [{llama}]
+
+
+def test_config_model_ids_respects_filter_expr(monkeypatch):
+    pytest.importorskip("torch")
+
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
+
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+
+    ssb_root = os.path.dirname(os.path.dirname(__file__))
+    save_dir = os.path.join(ssb_root, "checkpointing", "pytorch_save")
+    llama = "gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B"
+    olmoe = "gs://gcs-aiml-huggingface-model-weights/OLMoE-1B-7B-0924"
+
+    # --filter / -k expressions (case tokens, bracketed node names, path parts).
+    assert preflight.config_model_ids(save_dir, filter_expr="olmoe") == {olmoe}
+    assert preflight.config_model_ids(save_dir, filter_expr="not olmoe") == {llama}
+    assert preflight.config_model_ids(
+        save_dir, filter_expr="test_checkpoint_save[save-llama_3_1_8b-fsdp-ws8-reg]"
+    ) == {llama}
+    assert preflight.config_model_ids(
+        save_dir, filter_expr="test_checkpoint_save[save-olmoe_1b_7b_0924-fsdp-ws8-reg]"
+    ) == {olmoe}
+    assert preflight.config_model_ids(save_dir, filter_expr="checkpointing") == {
+        llama,
+        olmoe,
+    }
+    assert preflight.config_model_ids(save_dir, filter_expr="write and not olmoe") == {
+        llama
+    }
