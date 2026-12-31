@@ -2,18 +2,18 @@ import logging
 import multiprocessing
 import os
 import shutil
-import statistics
 import subprocess
 import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, List
+from typing import Any
 
 import pytest
 
 from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from gcsfs.tests.conftest import _close_gcs
+from gcsfs.tests.perf._common import benchmark_stats
 from gcsfs.tests.perf._common.resource_monitor import ResourceMonitor
 from gcsfs.tests.perf.microbenchmarks.request_counter import (
     DOWNLOAD,
@@ -733,22 +733,7 @@ def pytest_benchmark_generate_json(config, benchmarks, machine_info, commit_info
     """
     Hook to post-process benchmark results before generating the JSON report.
     """
-    for bench in benchmarks:
-        if "runs" in bench.get("extra_info", {}):
-            bench.stats.data = bench.extra_info["runs"]
-            bench.stats.min = bench.extra_info["min_run"]
-            bench.stats.max = bench.extra_info["max_run"]
-            bench.stats.mean = bench.extra_info["mean_run"]
-            bench.stats.median = bench.extra_info["median_run"]
-            bench.stats.stddev = bench.extra_info["stddev_run"]
-            bench.stats.rounds = bench.extra_info["rounds"]
-
-            del bench.extra_info["runs"]
-            del bench.extra_info["min_run"]
-            del bench.extra_info["max_run"]
-            del bench.extra_info["mean_run"]
-            del bench.extra_info["median_run"]
-            del bench.extra_info["stddev_run"]
+    benchmark_stats.finalize_benchmark_json(benchmarks, rounds_key="rounds")
 
     # Filter out benchmarks interrupted before completing all rounds (e.g. by
     # pytest-timeout, which raises a BaseException subclass and leaves
@@ -867,59 +852,3 @@ def publish_request_metrics(benchmark: Any, counter: Any, operations: int) -> No
             "requests_other": counts[OTHER],
         }
     )
-
-
-def publish_fixed_duration_benchmark_extra_info(
-    benchmark: Any, total_bytes_per_round: List[int], params: Any
-) -> None:
-    """
-    Calculate statistics for fixed duration benchmarks (total bytes)
-    and publish them to extra_info.
-    """
-    if not total_bytes_per_round:
-        return
-
-    # Calculate statistics for total bytes read
-    min_bytes = min(total_bytes_per_round)
-    max_bytes = max(total_bytes_per_round)
-    mean_bytes = statistics.mean(total_bytes_per_round)
-    median_bytes = statistics.median(total_bytes_per_round)
-    stddev_bytes = (
-        statistics.stdev(total_bytes_per_round)
-        if len(total_bytes_per_round) > 1
-        else 0.0
-    )
-
-    # For pytest-benchmark's internal reporting, we map bytes to the 'runs' fields.
-    benchmark.extra_info["runs"] = total_bytes_per_round
-    benchmark.extra_info["min_run"] = min_bytes
-    benchmark.extra_info["max_run"] = max_bytes
-    benchmark.extra_info["mean_run"] = mean_bytes
-    benchmark.extra_info["median_run"] = median_bytes
-    benchmark.extra_info["stddev_run"] = stddev_bytes
-
-
-def publish_multi_process_benchmark_extra_info(
-    benchmark: Any, round_durations_s: List[float], params: Any
-) -> None:
-    """
-    Calculate statistics for multi-process benchmarks and publish them
-    to extra_info.
-    """
-    if not round_durations_s:
-        return
-
-    min_time = min(round_durations_s)
-    max_time = max(round_durations_s)
-    mean_time = statistics.mean(round_durations_s)
-    median_time = statistics.median(round_durations_s)
-    stddev_time = (
-        statistics.stdev(round_durations_s) if len(round_durations_s) > 1 else 0.0
-    )
-
-    benchmark.extra_info["runs"] = round_durations_s
-    benchmark.extra_info["min_run"] = min_time
-    benchmark.extra_info["max_run"] = max_time
-    benchmark.extra_info["mean_run"] = mean_time
-    benchmark.extra_info["median_run"] = median_time
-    benchmark.extra_info["stddev_run"] = stddev_time

@@ -197,3 +197,30 @@ def test_schema_has_parallel_upload_column():
     }
     assert fields["parallel_upload"]["type"] == "BOOLEAN"
     assert "mode" not in fields["parallel_upload"]
+
+
+def test_generate_json_maps_published_stats_and_keeps_incomplete():
+    class _Bench(types.SimpleNamespace):
+        def get(self, key, default=None):
+            return getattr(self, key, default)
+
+    published = _Bench(name="published", extra_info={}, stats=types.SimpleNamespace())
+    benchmark_publish.publish_round_stats(published, [1.0, 3.0])
+    partial = _Bench(
+        name="partial",
+        extra_info={"measurement_round_count": 3},
+        stats=types.SimpleNamespace(data=[1.0]),
+    )
+    empty = _Bench(name="empty", extra_info={}, stats=types.SimpleNamespace(data=[]))
+
+    benchmarks = [published, partial, empty]
+    benchmark_publish.pytest_benchmark_generate_json(None, benchmarks, {}, {})
+
+    assert [b.name for b in benchmarks] == ["published", "partial", "empty"]
+    assert published.stats.data == [1.0, 3.0]
+    assert published.stats.min == 1.0
+    assert published.stats.max == 3.0
+    assert published.stats.mean == 2.0
+    assert published.stats.median == 2.0
+    assert published.stats.rounds == 2
+    assert "runs" not in published.extra_info
