@@ -2545,10 +2545,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         _validate_rm_concurrency(concurrency)
         # Normalize to a list so single-path and multi-path inputs share a
         # single code path.
-        if isinstance(path, (str, os.PathLike)):
+        if isinstance(path, str):
             path = [path]
-        else:
-            path = list(path)
 
         if not path:
             return []
@@ -2620,29 +2618,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         if concurrency is None:
             concurrency = DEFAULT_HNS_RM_CONCURRENCY
 
-        try:
-            paths = await self._expand_path_with_details(
-                path, recursive=recursive, maxdepth=maxdepth, detail=True
-            )
-        except FileNotFoundError:
-            if not recursive:
-                raise
-            bucket_paths = await self._expand_empty_literal_buckets(path)
-            if not bucket_paths:
-                raise
-            results = await asyncio.gather(
-                *[self._rmdir(b) for b in bucket_paths], return_exceptions=True
-            )
-            errors = [
-                ex
-                for ex in results
-                if isinstance(ex, Exception) and not isinstance(ex, FileNotFoundError)
-            ]
-            if errors:
-                raise errors[0]
-            if all(isinstance(ex, FileNotFoundError) for ex in results):
-                raise FileNotFoundError(path)
-            return []
+        paths = await self._expand_path_with_details(
+            path, recursive=recursive, maxdepth=maxdepth, detail=True
+        )
 
         # Separate files and directories based on their type. Directories are
         # sorted in reverse so they are deleted from the deepest first.
