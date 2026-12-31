@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from metrics import monitoring
+from metrics import gcs_monitoring, monitoring
 
 
 def _point(value):
@@ -45,7 +45,21 @@ def test_point_value_reads_int64_when_double_zero():
     point = SimpleNamespace(
         value=SimpleNamespace(double_value=0.0, int64_value=1073741824)
     )
-    assert monitoring._point_value(point) == 1073741824.0
+    assert gcs_monitoring.point_value(point) == 1073741824.0
+
+
+def test_bucket_filter_escapes_backslashes_and_quotes():
+    filter_ = gcs_monitoring.bucket_filter(
+        'metric/"a\\b"',
+        'bkt"x\\y',
+        methods=('Read\\"Obj',),
+    )
+    assert filter_ == (
+        r'metric.type = "metric/\"a\\b\"" '
+        'AND resource.type = "gcs_bucket" '
+        r'AND resource.labels.bucket_name = "bkt\"x\\y" '
+        r'AND (metric.labels.method = "Read\\\"Obj")'
+    )
 
 
 def test_build_request_shape():

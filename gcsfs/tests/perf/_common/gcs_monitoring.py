@@ -1,0 +1,1 @@
+../../../../cloudbuild/macrobenchmarks/metrics/gcs_monitoring.py
