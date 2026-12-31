@@ -18,9 +18,9 @@ a cancelled-in-flight listing is still counted -- it was sent, and GCS charges
 for it. If the loser is cancelled before it ever reaches ``_call`` it is not
 counted, which makes the number a floor rather than an over-estimate.
 
-Only the HTTP (JSON API) path is counted. Reads from zonal buckets go over gRPC
-via the multi-range downloader and do not pass through ``_call``, so their
-counts read as ~0.
+Only the HTTP (JSON API) path is counted. ``GCSFileSystem._get_file_request``
+(direct ``session.get``), Zonal/RCU gRPC reads and writes, and Storage Control
+gRPC calls bypass ``_call`` and are not counted, so their counts read as ~0.
 """
 
 import functools
@@ -56,20 +56,32 @@ def classify_request(method, path):
 class RequestCounter:
     """Context manager tallying gcsfs HTTP calls by request kind.
 
-    Patches ``GCSFileSystem._call`` for the duration of the block, so it
-    captures every filesystem instance in this process -- including the
-    ExtendedGCSFileSystem subclass, which does not override ``_call``. It does
-    not reach into child processes, so multi-process cases are not counted.
+    Patches ``GCSFileSystem._call`` for the duration of the block, leaving
+    ``GCSFileSystem.call`` (whose dynamic ``_gcs_sync_wrapper`` delegates to
+    ``getattr(self, "_call")`` and preserves telemetry and instance binding)
+    untouched. This captures every filesystem instance in this process --
+    including the ExtendedGcsFileSystem subclass, which does not override
+    ``_call`` or ``call``. It does not reach into child processes, so
+    multi-process cases are not counted.
+
+    ``GCSFileSystem._get_file_request`` (direct ``session.get``),
+    gRPC/Zonal/RCU reads and writes, and Storage Control gRPC calls bypass
+    ``_call`` and are not counted.
     """
+
+    _patch_lock = threading.Lock()
+    _active_counters: list["RequestCounter"] = []
+    _original_call = None
 
     def __init__(self):
         self.counts = Counter()
         self._lock = threading.Lock()
-        self._original_call = None
+        self._active = False
 
     @property
     def total(self):
-        return sum(self.counts.values())
+        with self._lock:
+            return sum(self.counts.values())
 
     def record(self, method, path):
         with self._lock:
@@ -82,27 +94,37 @@ class RequestCounter:
         return self.total / operations
 
     def __enter__(self):
-        if self._original_call is not None:
-            raise RuntimeError("RequestCounter is already active")
+        with RequestCounter._patch_lock:
+            if self._active:
+                raise RuntimeError("RequestCounter is already active")
+            with self._lock:
+                self.counts.clear()
+            if not RequestCounter._active_counters:
+                original = GCSFileSystem._call
 
-        self.counts.clear()
-        original = GCSFileSystem._call
-        self._original_call = original
-        counter = self
+                @functools.wraps(original)
+                async def counting_call(fs_self, method, path, *args, **kwargs):
+                    with RequestCounter._patch_lock:
+                        for active_counter in RequestCounter._active_counters:
+                            active_counter.record(method, path)
+                    return await original(fs_self, method, path, *args, **kwargs)
 
-        @functools.wraps(original)
-        async def counting_call(fs_self, method, path, *args, **kwargs):
-            counter.record(method, path)
-            return await original(fs_self, method, path, *args, **kwargs)
-
-        GCSFileSystem._call = counting_call
+                RequestCounter._original_call = original
+                GCSFileSystem._call = counting_call
+            RequestCounter._active_counters.append(self)
+            self._active = True
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         # Guard against a second exit. _call is a class attribute, so restoring
         # None here would not just end this measurement -- it would break every
         # GCSFileSystem in the process for the rest of the run.
-        if self._original_call is not None:
-            GCSFileSystem._call = self._original_call
-            self._original_call = None
+        with RequestCounter._patch_lock:
+            if not self._active:
+                return False
+            self._active = False
+            RequestCounter._active_counters.remove(self)
+            if not RequestCounter._active_counters:
+                GCSFileSystem._call = RequestCounter._original_call
+                RequestCounter._original_call = None
         return False

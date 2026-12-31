@@ -14,6 +14,7 @@ regression on the first run instead of after a user reports a 50% slowdown.
 import json
 
 import pytest
+from fsspec import asyn
 
 from gcsfs.core import GCSFileSystem
 from gcsfs.tests.perf.microbenchmarks.request_counter import (
@@ -87,22 +88,28 @@ def test_classify_request():
 
 def test_counter_restores_call():
     original = GCSFileSystem._call
+    original_sync = GCSFileSystem.call
     with RequestCounter():
         assert GCSFileSystem._call is not original
+        assert GCSFileSystem.call is original_sync
     assert GCSFileSystem._call is original
+    assert GCSFileSystem.call is original_sync
 
 
 def test_counter_restores_call_on_error():
     original = GCSFileSystem._call
+    original_sync = GCSFileSystem.call
     with pytest.raises(ValueError):
         with RequestCounter():
             raise ValueError("boom")
     assert GCSFileSystem._call is original
+    assert GCSFileSystem.call is original_sync
 
 
 def test_counter_exit_is_idempotent():
     """A second exit must not restore None over the class attribute."""
     original = GCSFileSystem._call
+    original_sync = GCSFileSystem.call
     counter = RequestCounter()
 
     counter.__enter__()
@@ -110,6 +117,7 @@ def test_counter_exit_is_idempotent():
     counter.__exit__(None, None, None)
 
     assert GCSFileSystem._call is original
+    assert GCSFileSystem.call is original_sync
 
 
 def test_counter_rejects_reentry():
@@ -125,6 +133,94 @@ def test_counter_per_operation():
     assert counter.total == 2
     assert counter.per_operation(2) == 1.0
     assert counter.per_operation(0) is None
+
+
+def test_counter_counts_sync_call_once_and_restores(offline_gcs):
+    """Sync GCSFileSystem.call is counted once without double-counting _call."""
+    original = GCSFileSystem._call
+    original_sync = GCSFileSystem.call
+
+    with RequestCounter() as counter:
+        assert GCSFileSystem.call is original_sync
+        meta = offline_gcs.call(
+            "GET", "b/{}/o/{}", "test-bucket", "small-object", json_out=True
+        )
+        assert meta["name"] == "small-object"
+        assert counter.total == 1
+        assert counter.counts[OBJECT_GET] == 1
+
+        inner_fs = GCSFileSystem(
+            token="anon", project="test-project-inner", skip_instance_cache=True
+        )
+        assert "call" in inner_fs.__dict__
+        assert (
+            inner_fs.call(
+                "GET", "b/{}/o/{}", "test-bucket", "small-object", json_out=True
+            )["name"]
+            == "small-object"
+        )
+        assert counter.total == 2
+
+        assert (
+            GCSFileSystem.call(
+                inner_fs,
+                "GET",
+                "b/{}/o/{}",
+                "test-bucket",
+                "small-object",
+                json_out=True,
+            )["name"]
+            == "small-object"
+        )
+        assert counter.total == 3
+        assert counter.counts[OBJECT_GET] == 3
+
+        asyn.sync(
+            offline_gcs.loop,
+            offline_gcs._call,
+            "GET",
+            "b/{}/o",
+            "test-bucket",
+            json_out=True,
+        )
+        assert counter.total == 4
+        assert counter.counts[LIST] == 1
+
+        assert offline_gcs.cat_file(OBJECT_PATH, start=0, end=len(CONTENT)) == CONTENT
+        assert counter.total == 5
+        assert counter.counts[DOWNLOAD] == 1
+
+    assert GCSFileSystem._call is original
+    assert GCSFileSystem.call is original_sync
+    offline_gcs.call("GET", "b/{}/o/{}", "test-bucket", "small-object", json_out=True)
+    assert counter.total == 5
+
+
+def test_counter_overlapping_out_of_order_exit(offline_gcs):
+    """Exiting the outer counter early must leave _call patched for the inner one."""
+    original = GCSFileSystem._call
+    original_sync = GCSFileSystem.call
+    first = RequestCounter()
+    second = RequestCounter()
+
+    try:
+        first.__enter__()
+        assert offline_gcs.cat_file(OBJECT_PATH, start=0, end=len(CONTENT)) == CONTENT
+        second.__enter__()
+        assert offline_gcs.cat_file(OBJECT_PATH, start=0, end=len(CONTENT)) == CONTENT
+        first.__exit__(None, None, None)
+        assert GCSFileSystem._call is not original
+        assert GCSFileSystem.call is original_sync
+        assert offline_gcs.cat_file(OBJECT_PATH, start=0, end=len(CONTENT)) == CONTENT
+        second.__exit__(None, None, None)
+    finally:
+        second.__exit__(None, None, None)
+        first.__exit__(None, None, None)
+
+    assert GCSFileSystem._call is original
+    assert GCSFileSystem.call is original_sync
+    assert first.total == 2
+    assert second.total == 2
 
 
 def test_ranged_read_costs_one_request(offline_gcs):
@@ -143,18 +239,6 @@ def test_sequential_read_costs_one_request(offline_gcs):
     assert counter.counts[DOWNLOAD] == 1
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "fsspec/gcsfs#1048: with the default concurrency of 4, cat_file() routes "
-        "through _cat_file_concurrent(), which resolves the size via _info() -- an "
-        "object GET raced against an objects.list -- before downloading. For an "
-        "object below MIN_CHUNK_SIZE_FOR_CONCURRENCY the range is never split, so "
-        "both lookups are wasted and the read costs 3 round-trips instead of 1. "
-        "Remove this marker once cat_file() takes the size from the Content-Range "
-        "of a first ranged GET."
-    ),
-)
 def test_whole_object_read_costs_one_request(offline_gcs):
     """An object smaller than MIN_CHUNK_SIZE_FOR_CONCURRENCY needs one GET.
 
