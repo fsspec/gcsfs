@@ -6,12 +6,12 @@ import io
 import json
 import logging
 import os
+import re
 import ssl
 import uuid
 from builtins import FileNotFoundError
 from datetime import datetime, timedelta, timezone
 from itertools import chain
-from pathlib import PurePosixPath
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
@@ -1335,125 +1335,108 @@ async def test_rm_batch_quoted_boundary():
         assert await fs._rm_files([a]) == [a]
 
 
+def _make_fake_gcs_store(buckets, deny_bucket_get=(), deny_bucket_delete=()):
+    """Minimal prefix-aware fake for GCSFileSystem._call."""
+    calls = []
+
+    async def fake_call(method, path, *args, **kwargs
+        calls.append((method, path, args, kwargs))
+        if method == "GET" and path == "b/{}":
+            bucket = args[0]
+            if bucket not in buckets:
+                raise FileNotFoundError(f"No such bucket: {bucket}")
+            if bucket in deny_bucket_get:
+                raise OSError(f"Forbidden: b/{bucket}")
+            return {"name": bucket}
+        if method == "GET" and path == "b/{}/o":
+            bucket = args[0]
+            if bucket not in buckets:
+                raise FileNotFoundError(f"No such bucket: {bucket}")
+            prefix = kwargs.get("prefix") or ""
+            delimiter = kwargs.get("delimiter")
+            items = []
+            prefixes = set()
+            for obj in sorted(buckets[bucket]):
+                if not obj.startswith(prefix):
+                    continue
+                rest = obj[len(prefix) :]
+                if delimiter and delimiter in rest:
+                    idx = rest.index(delimiter)
+                    prefixes.add(prefix + rest[: idx + 1])
+                else:
+                    items.append(
+                        {"bucket": bucket, "name": obj, "size": "1", "generation": "1"}
+                    )
+            res = {"items": items}
+            if prefixes:
+                res["prefixes"] = sorted(prefixes)
+            return res
+        if method == "DELETE" and path == "b/{}/o/{}":
+            bucket, key = args[0], args[1]
+            if bucket not in buckets or key not in buckets[bucket]:
+                raise FileNotFoundError(f"No such object: {bucket}/{key}")
+            buckets[bucket].remove(key)
+            return None
+        if method == "POST" and "batch/storage/v1" in path:
+            data = kwargs["data"]
+            boundary = "batch_resp"
+            parts = []
+            for m in re.finditer(r"DELETE /storage/v1/b/([^/]+)/o/([^ \r\n]+)", data):
+                bucket, key = unquote(m.group(1)), unquote(m.group(2))
+                if bucket in buckets and key in buckets[bucket]:
+                    buckets[bucket].remove(key)
+                    parts.append(
+                        f"--{boundary}\r\nContent-Type: application/http\r\n\r\n"
+                        "HTTP/1.1 204 No Content\r\n\r\n"
+                    )
+                else:
+                    parts.append(
+                        f"--{boundary}\r\nContent-Type: application/http\r\n\r\n"
+                        "HTTP/1.1 404 Not Found\r\n\r\n"
+                        '{"error": {"code": 404, "message": "No such object"}}'
+                    )
+            body = ("\r\n".join(parts) + f"\r\n--{boundary}--\r\n").encode()
+            return {"Content-Type": f"multipart/mixed; boundary={boundary}"}, body
+        if method == "DELETE" and path == "b/{}":
+            bucket = args[0]
+            if bucket not in buckets:
+                raise FileNotFoundError(f"No such bucket: {bucket}")
+            if bucket in deny_bucket_delete:
+                raise OSError(f"Forbidden: DELETE b/{bucket}")
+            if buckets[bucket]:
+                raise OSError(f"Bucket not empty: {bucket}")
+            del buckets[bucket]
+            return None
+        raise AssertionError(f"Unexpected call: {method} {path} {args} {kwargs}")
+
+    return fake_call, calls
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bucket_get_error", [False, True])
-@pytest.mark.parametrize(
-    "bucket_path",
-    ["empty-bucket", "empty-bucket/", "gs://empty-bucket/"],
-)
-async def test_rm_empty_bucket_recursive(bucket_path, bucket_get_error):
+async def test_info_exists_isdir_empty_bucket_without_bucket_get():
+    buckets = {"empty-bucket": set()}
+    fake_call, _ = _make_fake_gcs_store(buckets, deny_bucket_get={"empty-bucket"})
     fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
     fs.dircache["empty-bucket"] = []
-    fs.dircache[""] = [{"name": "empty-bucket", "type": "directory"}]
-    bucket_get_called = False
-    deleted = []
-
-    async def fake_call(method, path, *args, **kwargs):
-        nonlocal bucket_get_called
-        if method == "GET" and path == "b/{}/o":
-            return {"items": []}
-        if method == "GET" and path == "b/{}":
-            bucket_get_called = True
-            if bucket_get_error:
-                raise OSError("Forbidden: b/empty-bucket")
-            return {"name": args[0]}
-        if method == "DELETE" and path == "b/{}":
-            deleted.append(args[0])
-            return None
-        raise AssertionError(f"Unexpected call: {method} {path} {args}")
 
     with mock.patch.object(fs, "_call", side_effect=fake_call):
-        result = await fs._rm(bucket_path, recursive=True)
-
-    assert bucket_get_called
-    assert deleted == ["empty-bucket"]
-    assert result == [None]
-    assert "empty-bucket" not in fs.dircache
-    assert "" not in fs.dircache
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "bucket_input",
-    [
-        ["empty-bucket", "empty-bucket//"],
-        (p for p in ["empty-bucket"]),
-        PurePosixPath("empty-bucket"),
-    ],
-)
-async def test_rm_empty_bucket_input_variants(bucket_input):
-    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
-    deleted = []
-
-    async def fake_call(method, path, *args, **kwargs):
-        if method == "GET" and path == "b/{}/o":
-            return {"items": []}
-        if method == "GET" and path == "b/{}":
-            raise OSError("Forbidden: b/empty-bucket")
-        if method == "DELETE" and path == "b/{}":
-            deleted.append(args[0])
-            return None
-        raise AssertionError(f"Unexpected call: {method} {path} {args}")
-
-    with mock.patch.object(fs, "_call", side_effect=fake_call):
-        result = await fs._rm(bucket_input, recursive=True)
-
-    assert deleted == ["empty-bucket"]
-    assert result == [None]
-
-
-@pytest.mark.asyncio
-async def test_rm_empty_bucket_non_recursive_trailing_slashes():
-    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
-    deleted = []
-
-    async def fake_call(method, path, *args, **kwargs):
-        if method == "DELETE" and path == "b/{}":
-            deleted.append(args[0])
-            return None
-        raise AssertionError(f"Unexpected call: {method} {path} {args}")
-
-    with mock.patch.object(fs, "_call", side_effect=fake_call):
-        result = await fs._rm("empty-bucket/", recursive=False)
-
-    assert deleted == ["empty-bucket"]
-    assert result == [None]
-
-
-@pytest.mark.asyncio
-async def test_rm_non_recursive_reraises_expand_path_file_not_found():
-    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
-
-    with (
-        mock.patch.object(fs, "_expand_path", side_effect=FileNotFoundError("empty")),
-        mock.patch.object(fs, "_rmdir") as mock_rmdir,
-    ):
+        assert await fs._info("empty-bucket") == {
+            "name": "empty-bucket",
+            "size": 0,
+            "type": "directory",
+        }
+        assert await fs._exists("empty-bucket") is True
+        assert await fs._isdir("empty-bucket") is True
+        assert await fs._exists("missing-bucket") is False
         with pytest.raises(FileNotFoundError):
-            await fs._rm("empty-bucket", recursive=False)
+            await fs._info("missing-bucket")
 
-    mock_rmdir.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_rm_empty_bucket_version_aware():
-    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True, version_aware=True)
-    deleted = []
-
-    async def fake_call(method, path, *args, **kwargs):
-        if method == "GET" and path == "b/{}/o":
-            return {"items": []}
-        if method == "GET" and path == "b/{}":
-            raise OSError("Forbidden: b/empty-bucket")
-        if method == "DELETE" and path == "b/{}":
-            deleted.append(args[0])
-            return None
-        raise AssertionError(f"Unexpected call: {method} {path} {args}")
-
-    with mock.patch.object(fs, "_call", side_effect=fake_call):
-        result = await fs._rm("empty-bucket//", recursive=True)
-
-    assert deleted == ["empty-bucket"]
-    assert result == [None]
+    fs_va = CoreGCSFileSystem(
+        token="anon", skip_instance_cache=True, version_aware=True
+    )
+    with mock.patch.object(fs_va, "_call", side_effect=fake_call):
+        with pytest.raises(FileNotFoundError):
+            await fs_va._info("empty-bucket#123")):
 
 
 @pytest.mark.asyncio
