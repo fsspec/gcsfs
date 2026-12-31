@@ -9,8 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-L = pytest.importorskip("lightning.pytorch")
-torch = pytest.importorskip("torch")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+L = import_optional("lightning.pytorch")
+torch = import_optional("torch")
 from lightning.pytorch.strategies import SingleDeviceStrategy  # noqa: E402
 from lightning.pytorch.trainer.states import TrainerFn  # noqa: E402
 

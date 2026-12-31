@@ -4,6 +4,7 @@ import types
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.configs import (
     PyTorchCheckpointConfigurator,
@@ -495,7 +496,7 @@ def _collect(suite_dir, flag, env):
 def test_group_pytest_collection_honors_benchmark_flags():
     import os
 
-    pytest.importorskip("torch")
+    import_optional("torch")
     checkpointing_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
     env = os.environ.copy()
     env["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] = "test-prefix"

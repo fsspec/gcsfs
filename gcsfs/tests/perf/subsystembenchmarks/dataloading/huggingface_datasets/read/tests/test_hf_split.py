@@ -1,11 +1,11 @@
 import dataclasses
 import math
 
-import pytest
+from gcsfs.tests.perf._common.test_imports import import_optional
 
-pytest.importorskip("datasets")
-pytest.importorskip("torch")
-pytest.importorskip("pyarrow")
+import_optional("datasets")
+import_optional("torch")
+import_optional("pyarrow")
 
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import datagen  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.huggingface_datasets.parameters import (  # noqa: E402

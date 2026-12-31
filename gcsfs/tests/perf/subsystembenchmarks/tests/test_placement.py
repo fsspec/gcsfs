@@ -5,6 +5,7 @@ from unittest import mock
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     benchmark_publish,
@@ -128,7 +129,7 @@ def test_plan_checks_every_phase_world_size():
 
 
 def test_list_cases_drops_reshard_whose_source_needs_partial_tpu_slice(monkeypatch):
-    pytest.importorskip("torch")
+    import_optional("torch")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
     reshard_dir = os.path.join(
         os.path.dirname(os.path.dirname(__file__)), "checkpointing", "pytorch_reshard"
@@ -330,7 +331,7 @@ def test_select_uses_devices_per_node_env_over_cuda_count(on_cuda_4, monkeypatch
 
 
 def test_list_cases_dcp_group_nodes(monkeypatch):
-    pytest.importorskip("torch")
+    import_optional("torch")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     suite_dir = os.path.join(
@@ -394,8 +395,8 @@ def test_select_multi_node_job_drops_single_node_cases(on_cpu, monkeypatch):
 
 
 def test_list_cases_keeps_single_node_groups_on_one_node(monkeypatch):
-    pytest.importorskip("webdataset")
-    pytest.importorskip("ray")
+    import_optional("webdataset")
+    import_optional("ray")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     root = os.path.dirname(os.path.dirname(__file__))
@@ -406,7 +407,7 @@ def test_list_cases_keeps_single_node_groups_on_one_node(monkeypatch):
 
 
 def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypatch):
-    pytest.importorskip("torch")
+    import_optional("torch")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
     save_dir = os.path.join(
         os.path.dirname(os.path.dirname(__file__)), "checkpointing", "pytorch_save"
@@ -482,7 +483,7 @@ def test_plan_unsupported_devices_treats_cuda_and_gpu_alike(declared, accel):
 
 
 def test_list_cases_lightning_on_tpu_is_empty(monkeypatch):
-    pytest.importorskip("lightning")
+    import_optional("lightning")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     suite_dir = os.path.join(

@@ -6,7 +6,9 @@ import types
 
 import pytest
 
-pytest.importorskip("transformers")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("transformers")
 
 from gcsfs.tests.perf.subsystembenchmarks._common import launcher, nodes  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (  # noqa: E402

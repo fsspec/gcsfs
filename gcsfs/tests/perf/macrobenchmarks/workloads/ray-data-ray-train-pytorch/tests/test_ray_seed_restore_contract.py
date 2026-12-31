@@ -19,7 +19,9 @@ from pathlib import Path
 
 import pytest
 
-torch = pytest.importorskip("torch")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+torch = import_optional("torch")
 
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = WORKLOAD_DIR / "helm_chart" / "llama_3_1_8b_ray_train.py"

@@ -2,7 +2,8 @@
 
 Covers all scenarios against ``InMemoryArtifactService`` plus end-to-end
 integration against ``FsspecArtifactService`` on ``gcsfs`` and
-``fake-gcs-server``. Skipped only when ``google-adk`` is not installed.
+``fake-gcs-server``. Skipped locally when ``google-adk`` is not installed;
+fails in CI.
 """
 
 import asyncio
@@ -14,7 +15,9 @@ from pathlib import Path
 import fsspec
 import pytest
 
-pytest.importorskip("google.adk")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("google.adk")
 
 HELM_CHART_DIR = Path(__file__).resolve().parents[1] / "helm_chart"
 MICROBENCH_DIR = Path(__file__).resolve().parents[4] / "microbenchmarks"

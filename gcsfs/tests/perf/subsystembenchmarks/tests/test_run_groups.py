@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks import run
 
 _REQUIRED = [
@@ -926,7 +927,7 @@ def test_list_node_counts_flag_removed(capsys):
 
 
 def test_list_cases_reports_id_and_nodes(capsys):
-    pytest.importorskip("torch")
+    import_optional("torch")
     with mock.patch.dict(os.environ, {}, clear=False):
         with pytest.raises(SystemExit) as exc:
             run.main(
@@ -1164,7 +1165,7 @@ def test_run_suite_follower_without_rows_is_not_a_failure(monkeypatch, tmp_path)
 
 def test_main_fails_when_every_case_is_skipped_for_capacity(tmp_path, caplog):
     """Real pytest run: a host too small for every case must not exit 0."""
-    pytest.importorskip("datasets")
+    import_optional("datasets")
     with caplog.at_level("ERROR"), mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("GCSFS_SUBSYSTEM_NODES", None)
         with pytest.raises(SystemExit) as exc:

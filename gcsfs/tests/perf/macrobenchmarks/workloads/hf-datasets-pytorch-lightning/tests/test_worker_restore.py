@@ -5,16 +5,14 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import pytest
+from gcsfs.tests.perf._common.test_imports import import_optional
 
-datasets = pytest.importorskip("datasets")
-pytest.importorskip("datasets.distributed")
-pa = pytest.importorskip("pyarrow")
-pq = pytest.importorskip("pyarrow.parquet")
-torch = pytest.importorskip("torch")
-StatefulDataLoader = pytest.importorskip(
-    "torchdata.stateful_dataloader"
-).StatefulDataLoader
+datasets = import_optional("datasets")
+import_optional("datasets.distributed")
+pa = import_optional("pyarrow")
+pq = import_optional("pyarrow.parquet")
+torch = import_optional("torch")
+StatefulDataLoader = import_optional("torchdata.stateful_dataloader").StatefulDataLoader
 
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = WORKLOAD_DIR / "helm_chart" / "train_pytorch_lightning.py"

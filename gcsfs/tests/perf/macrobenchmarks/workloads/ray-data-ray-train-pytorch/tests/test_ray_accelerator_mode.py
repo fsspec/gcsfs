@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
+
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = WORKLOAD_DIR / "helm_chart" / "llama_3_1_8b_ray_train.py"
 
@@ -166,7 +168,7 @@ def test_accelerator_from_env(monkeypatch):
 
 
 def test_select_precision_tpu_is_bf16_without_scaler(monkeypatch):
-    torch = pytest.importorskip("torch")
+    torch = import_optional("torch")
     ns = _extract_from_script(_TORCH_DEFS, extra_ns={"torch": torch})
     select_precision = ns["select_precision"]
 
@@ -345,7 +347,7 @@ def test_tpu_rejects_unsupported_strategy():
 
 
 def test_build_optimizer_tpu_avoids_fused_and_frozen_materialization(monkeypatch):
-    torch = pytest.importorskip("torch")
+    torch = import_optional("torch")
     ns = _extract_from_script(
         _PURE_DEFS + _TORCH_DEFS,
         constants=_PURE_CONSTANTS,
@@ -414,7 +416,7 @@ def test_checkpoint_metadata_excludes_accelerator(tmp_path):
 
 
 def test_validate_train_batch_accepts_indexed_tpu_device():
-    torch = pytest.importorskip("torch")
+    torch = import_optional("torch")
     ns = _extract_from_script(
         _PURE_DEFS + _TORCH_DEFS,
         constants=_PURE_CONSTANTS,

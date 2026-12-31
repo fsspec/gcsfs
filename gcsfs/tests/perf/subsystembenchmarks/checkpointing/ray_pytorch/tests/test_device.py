@@ -13,8 +13,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("ray")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+torch = import_optional("torch")
+import_optional("ray")
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
     accelerator,

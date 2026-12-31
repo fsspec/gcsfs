@@ -4,6 +4,7 @@ import tarfile
 import numpy as np
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset import imagegen
 
 
@@ -92,7 +93,7 @@ _SMALL = dict(
 
 
 def _ingest(tmp_path, **overrides):
-    pytest.importorskip("webdataset")
+    import_optional("webdataset")
     kwargs = dict(_SMALL, fmt="image_tar", sample_shape="pairs", seed=0)
     kwargs.update(overrides)
     return imagegen.ingest_tar_shards(str(tmp_path) + "/data/", **kwargs)
