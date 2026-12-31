@@ -85,14 +85,17 @@ column next to latency:
 
 Two caveats:
 
-*   Only the JSON API is counted. Zonal buckets serve reads over gRPC via the
-    multi-range downloader, which does not go through `_call`, so their counts
-    read as ~0. Compare latency there, not counts.
+*   Only the JSON API is counted. `GCSFileSystem._get_file_request` (direct
+    `session.get`), Zonal and RCU (`standard_rcu_*`, `hns_rcu_*`) gRPC reads
+    and writes (including the multi-range downloader), and Storage Control gRPC
+    calls do not go through `_call`, so their counts read as ~0. Compare
+    latency there, not counts.
 *   Counting happens in-process, so multi-process cases are not counted.
 
 The budget is also pinned in CI, without needing a bucket: `test_request_counter.py`
-stubs the transport and asserts that a whole-object read costs one round-trip.
-It currently `xfail`s against #1048 and will flip to `XPASS` once that is fixed.
+stubs the transport and asserts that a whole-object read costs one round-trip
+(the #1048 regression was fixed in
+[fsspec/gcsfs#1051](https://github.com/fsspec/gcsfs/pull/1051)).
 
 ## Configuration
 
