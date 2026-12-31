@@ -15,6 +15,7 @@ jobs:
   bump:
     if: github.repository == 'fsspec/gcsfs'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
@@ -34,7 +35,7 @@ jobs:
           current="$(sed -n 's/^HELM_VERSION="\([^"]*\)"/\1/p' "$lib")"
           major="${current#v}"
           major="${major%%.*}"
-          latest="$(curl -fsSL --retry 3 "https://get.helm.sh/helm${major}-latest-version")"
+          latest="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 "https://get.helm.sh/helm${major}-latest-version")"
           if ! [[ "$latest" =~ ^v${major}\.[0-9]+\.[0-9]+$ ]]; then
             echo "ERROR: unexpected latest helm ${major} version '${latest}'" >&2
             exit 1
@@ -44,7 +45,7 @@ jobs:
             exit 0
           fi
           tarball="helm-${latest}-linux-amd64.tar.gz"
-          sha="$(curl -fsSL --retry 3 "https://get.helm.sh/${tarball}.sha256sum" | awk '{print $1}')"
+          sha="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 "https://get.helm.sh/${tarball}.sha256sum" | awk '{print $1}')"
           if ! [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
             echo "ERROR: malformed SHA-256 '${sha}' from get.helm.sh" >&2
             exit 1
@@ -57,7 +58,7 @@ jobs:
           fi
           dir="$(mktemp -d)"
           trap 'rm -rf "$dir"' EXIT
-          curl -fsSL --retry 3 -o "${dir}/${tarball}" "https://get.helm.sh/${tarball}"
+          curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 -o "${dir}/${tarball}" "https://get.helm.sh/${tarball}"
           echo "${sha}  ${dir}/${tarball}" | sha256sum -c --quiet -
           sed -i \
             -e "s/^HELM_VERSION=\".*\"/HELM_VERSION=\"${latest}\"/" \
