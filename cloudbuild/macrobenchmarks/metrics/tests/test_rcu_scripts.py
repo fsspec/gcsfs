@@ -564,6 +564,43 @@ def test_dataset_copy_preserves_prefix_for_nested_trailing_and_root_paths(
     assert _build_var(env, "RUN_DATASET_PATH") == expected_run_path
 
 
+@pytest.mark.parametrize("bad_path", ["", "/", "/etc", "gs://", "gs:///"])
+@pytest.mark.parametrize("bucket_type", ["zonal", "regional"])
+def test_copy_dataset_rejects_empty_or_non_gcs_path(env, bucket_type, bad_path):
+    proc, calls = _run_step(
+        "create-buckets",
+        env,
+        _BUCKET_TYPE=bucket_type,
+        _DATASET_PATH=bad_path,
+    )
+
+    assert proc.returncode != 0
+    assert "ERROR: _DATASET_PATH must be a gs:// bucket path" in proc.stderr
+    assert _copies(calls) == []
+    assert _failures(env) == ["create-buckets"]
+    assert _build_var(env, "RUN_DATASET_PATH") is None
+
+
+def test_copy_dataset_rejects_unset_path_under_nounset(env):
+    run_env = {k: env[k] for k in PLUMBING if k != "BUILD_VARS_FILE"}
+    run_env.update({"_BUCKET_TYPE": "zonal", "DATASET_BUCKET": "dataset-bucket"})
+    proc = subprocess.run(
+        [
+            "bash",
+            "-cu",
+            'source "$1"; copy_dataset_into_run_bucket',
+            "_",
+            str(REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh"),
+        ],
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "ERROR: _DATASET_PATH must be a gs:// bucket path" in proc.stderr
+    assert not Path(env["STUB_LOG"]).exists()
+
+
 def test_create_buckets_and_scrape_metrics_shell_escape_build_vars(env, tmp_path):
     marker = tmp_path / "pwned"
     tricky_dataset = f"gs://src-bucket/dir with space/$(touch {marker})"

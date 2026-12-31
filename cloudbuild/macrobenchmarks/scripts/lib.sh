@@ -195,6 +195,12 @@ delete_bucket_and_caches() {
 # Copy _DATASET_PATH into the per-run dataset bucket with gcloud, which writes
 # STANDARD objects (RAPID on a zonal bucket).
 copy_dataset_into_run_bucket() {
+  # Guard against empty/non-GCS paths so "${_DATASET_PATH%/}/*" cannot become
+  # a local path such as "/*" if a caller skips init_variables.sh or drops the env var.
+  if [[ "${_DATASET_PATH:-}" != gs://[!/]* ]]; then
+    echo "ERROR: _DATASET_PATH must be a gs:// bucket path (got '${_DATASET_PATH:-}')." >&2
+    return 1
+  fi
   local src_object_path
   src_object_path=$(echo "${_DATASET_PATH}" | sed -E 's#^gs://[^/]+/?##')
   src_object_path="${src_object_path%/}"
