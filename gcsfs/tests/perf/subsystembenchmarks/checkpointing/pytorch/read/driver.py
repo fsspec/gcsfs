@@ -3,6 +3,7 @@ import functools
 import torch.distributed.checkpoint as dcp
 
 from gcsfs.tests.perf.subsystembenchmarks._common import nodes
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     cpu_main_path,
     run_split,
@@ -87,7 +88,8 @@ class PyTorchCheckpointReadDriver(DCPDriver):
         source = params.source_layout()
         self.prepare(params, source, params.target_layout())
         if not cpu_main_path():
-            common.run_worker(
+            _dist.run_torchrun_worker(
+                common.WORKER_MODULE,
                 "save_source",
                 prefix,
                 params,
@@ -149,7 +151,8 @@ class PyTorchCheckpointReadDriver(DCPDriver):
 
     def _run_torchrun(self, prefix, params):
         node_group = nodes.NodeGroup.from_env()
-        data = common.run_worker(
+        data = _dist.run_torchrun_worker(
+            common.WORKER_MODULE,
             "load",
             prefix,
             params,

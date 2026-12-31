@@ -205,7 +205,7 @@ def _download(fs: gcsfs.GCSFileSystem, prefix: str, dest_dir: str) -> None:
         fs.get(rpaths, lpaths)
 
 
-def _stage_model_locked(model_id: str) -> str:
+def stage_model_locked(model_id: str) -> str:
     """Stage ``model_id`` assuming the caller already holds ``model_lock(model_id)``."""
     target_dir = model_dir(model_id)
     if not model_id.startswith("gs://"):
@@ -251,9 +251,9 @@ def stage_model(model_id: str) -> str:
     so a complete entry is never modified.
     """
     if not model_id.startswith("gs://"):
-        return _stage_model_locked(model_id)
+        return stage_model_locked(model_id)
     with model_lock(model_id):
-        return _stage_model_locked(model_id)
+        return stage_model_locked(model_id)
 
 
 def stage_gcs_model(model_id: str) -> str:

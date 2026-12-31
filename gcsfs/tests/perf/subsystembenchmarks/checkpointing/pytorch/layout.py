@@ -2,7 +2,7 @@ import dataclasses
 from collections.abc import Mapping
 from typing import Any
 
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import _STRATEGY
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import STRATEGY
 
 # Non-unit mesh dims each strategy uses, in mesh order; every other size must be 1.
 STRATEGY_MESH_DIMS: dict[str, tuple[str, ...]] = {
@@ -100,7 +100,7 @@ class Layout:
             )
 
     def token(self) -> str:
-        parts = [_STRATEGY[self.strategy]]
+        parts = [STRATEGY[self.strategy]]
         if self.strategy != "fsdp":
             size_tokens = []
             if self.pipeline_parallel_size > 1:

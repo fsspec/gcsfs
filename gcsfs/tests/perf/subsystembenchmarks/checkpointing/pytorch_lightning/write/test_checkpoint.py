@@ -1,8 +1,10 @@
-import os
-
 import pytest
 
-from gcsfs.tests.perf.subsystembenchmarks._common import placement
+from gcsfs.tests.perf.subsystembenchmarks._common.cli import CASE_TIMEOUT_SECONDS
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
+    bucket_prefix_mark,
+    select_cases,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning import configs
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.configs import (
     PyTorchLightningCheckpointConfigurator,
@@ -10,21 +12,16 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.config
 
 pytest.importorskip("lightning")
 pytest.importorskip("torch")
+pytestmark = bucket_prefix_mark()
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("GCSFS_SUBSYSTEM_BUCKET_PREFIX"),
-    reason="the checkpoint benchmarks create a bucket per case; CI-only (run.py exports the prefix)",
+
+@pytest.mark.timeout(CASE_TIMEOUT_SECONDS)
+@pytest.mark.parametrize(
+    "params",
+    select_cases(
+        PyTorchLightningCheckpointConfigurator, configs.__file__, "checkpoint_write"
+    ),
 )
-
-CASES = [
-    c
-    for c in PyTorchLightningCheckpointConfigurator(configs.__file__).generate_cases()
-    if c.scenario == "checkpoint_write"
-]
-
-
-@pytest.mark.timeout(7200)
-@pytest.mark.parametrize("params", placement.select(CASES))
 def test_checkpoint_save(benchmark, params, monitor):
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.checkpoint_case import (
         run_checkpoint_case,

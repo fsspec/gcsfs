@@ -34,9 +34,13 @@ def test_import_fsspec_filesystem_returns_reader_and_writer():
 
 
 def test_stats_roundtrip_in_rank_order(tmp_path):
-    for rank in (1, 0):
+    for rank in (10, 2, 0):
         common.write_stats(str(tmp_path), rank, {"rank": rank})
-    assert common.read_stats(str(tmp_path)) == [{"rank": 0}, {"rank": 1}]
+    assert common.read_stats(str(tmp_path)) == [
+        {"rank": 0},
+        {"rank": 2},
+        {"rank": 10},
+    ]
 
 
 def test_spawn_with_stats_returns_ranks_and_stats(monkeypatch):
@@ -161,7 +165,7 @@ def test_prepare_rejects_bad_layouts_before_staging_and_ensures_canonical(
     monkeypatch.setattr(common, "model_lock", spy_lock)
     monkeypatch.setattr(common, "build_model", spy_build_model)
     monkeypatch.setattr(
-        common, "_stage_model_locked", lambda mid: events.append(("stage", mid))
+        common, "stage_model_locked", lambda mid: events.append(("stage", mid))
     )
     monkeypatch.setattr(
         common,
@@ -240,8 +244,8 @@ def test_prepare_rejects_symlink_staged_dir_before_autoconfig(
     )
     monkeypatch.setattr(
         common,
-        "_stage_model_locked",
-        lambda mid: pytest.fail("_stage_model_locked must not run on symlink"),
+        "stage_model_locked",
+        lambda mid: pytest.fail("stage_model_locked must not run on symlink"),
     )
     monkeypatch.setattr(
         common,

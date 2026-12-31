@@ -8,6 +8,9 @@ from typing import Any
 import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
+
+# TODO: switch to a public PyTorch DTensor API once one exposes local shape and
+# global offset from (shape, device_mesh, placements).
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from transformers import AutoConfig, AutoModelForCausalLM
 

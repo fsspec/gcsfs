@@ -675,7 +675,8 @@ def test_load_shared_weights_is_mains_cpu_loader(tmp_path):
     ).state_dict()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     try:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, hard), hard))
+        low_soft = 1024 if hard == resource.RLIM_INFINITY else min(1024, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (low_soft, hard))
         weights = load_shared_weights(model_path)
         new_soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
         assert new_soft >= (

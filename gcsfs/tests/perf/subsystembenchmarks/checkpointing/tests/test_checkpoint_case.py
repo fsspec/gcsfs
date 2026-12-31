@@ -369,8 +369,8 @@ def test_run_checkpoint_case_warms_rapid_cache_for_read_only(tmp_path, monkeypat
 
     monkeypatch.setattr(checkpoint_case, "assert_fsspec_gcsfs", lambda p: None)
     # Even when GCSFS_SUBSYSTEM_BUCKET_TYPE=rapid_cache_warm is set without GCSFS_SUBSYSTEM_ZONE,
-    # a custom bucket_ctx should not fail BucketSpec.from_env() validation, and warm_if_needed
-    # must receive the fs resolved by fsspec.core.url_to_fs(prefix).
+    # a custom bucket_ctx should not fail BucketSpec.from_env() validation, and run_checkpoint_case
+    # delegates to warm_if_needed(prefix, bucket_type) (fs=None), which resolves a fresh fs.
     monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_TYPE", "rapid_cache_warm")
     monkeypatch.delenv("GCSFS_SUBSYSTEM_ZONE", raising=False)
 
@@ -379,7 +379,7 @@ def test_run_checkpoint_case_warms_rapid_cache_for_read_only(tmp_path, monkeypat
 
     def spy_warm(prefix, bucket_type, *, fs=None):
         warm_calls.append((prefix, bucket_type, fs))
-        return orig_warm(prefix, bucket_type, fs=fs)
+        return orig_warm(prefix, bucket_type, fs=fs, sleep=lambda _: None)
 
     monkeypatch.setattr(rapid_cache, "warm_if_needed", spy_warm)
 
@@ -664,6 +664,8 @@ class _Timeout(BaseException):
 
 
 def test_setup_process_tree_is_reaped_when_interrupted(tmp_path, monkeypatch):
+    import threading
+
     monkeypatch.setattr(checkpoint_case, "assert_fsspec_gcsfs", lambda p: None)
     orig_terminate = checkpoint_case._terminate_process_tree
     monkeypatch.setattr(
@@ -675,15 +677,47 @@ def test_setup_process_tree_is_reaped_when_interrupted(tmp_path, monkeypatch):
     pid_dir.mkdir()
     params = _params(scenario="checkpoint_read")
 
-    def on_alarm(signum, frame):
-        if (pid_dir / "setup").exists() and (pid_dir / "child").exists():
-            signal.setitimer(signal.ITIMER_REAL, 0)
+    def on_usr1(signum, frame):
+        if not stop_event.is_set():
             raise _Timeout()
 
-    old = signal.signal(signal.SIGALRM, on_alarm)
-    signal.setitimer(signal.ITIMER_REAL, 0.2, 0.2)
+    main_tid = threading.main_thread().ident
+    assert main_tid is not None
+    stop_event = threading.Event()
+    ready_before_deadline = [False]
+    tracked: dict[str, psutil.Process] = {}
+
+    def watcher():
+        deadline = time.monotonic() + 30.0
+        while not stop_event.is_set() and time.monotonic() < deadline:
+            for name in ("setup", "child"):
+                if name in tracked:
+                    continue
+                pfile = pid_dir / name
+                if pfile.exists():
+                    with contextlib.suppress(psutil.NoSuchProcess, ValueError):
+                        tracked[name] = psutil.Process(int(pfile.read_text()))
+            if len(tracked) == 2:
+                ready_before_deadline[0] = True
+                signal.pthread_kill(main_tid, signal.SIGUSR1)
+                return
+            stop_event.wait(0.05)
+        if not stop_event.is_set():
+            signal.pthread_kill(main_tid, signal.SIGUSR1)
+
+    def _is_alive(proc: psutil.Process) -> bool:
+        try:
+            return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return False
+
+    old = signal.signal(signal.SIGUSR1, on_usr1)
+    thread = threading.Thread(target=watcher, daemon=True)
+    started = False
     try:
         try:
+            thread.start()
+            started = True
             with pytest.raises(_Timeout):
                 checkpoint_case.run_checkpoint_case(
                     _Bench(),
@@ -693,21 +727,32 @@ def test_setup_process_tree_is_reaped_when_interrupted(tmp_path, monkeypatch):
                     bucket_ctx=_local_bucket_ctx(tmp_path / "bucket"),
                 )
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old)
+            try:
+                stop_event.set()
+                signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+                if started:
+                    thread.join(timeout=5.0)
+            finally:
+                signal.signal(signal.SIGUSR1, old)
 
-        pids = [int((pid_dir / n).read_text()) for n in ("setup", "child")]
-        assert not any(
-            psutil.pid_exists(p) and psutil.Process(p).status() != psutil.STATUS_ZOMBIE
-            for p in pids
-        )
+        assert ready_before_deadline[
+            0
+        ], "timed out waiting for setup and child processes to write PID files"
+
+        assert not any(_is_alive(proc) for proc in tracked.values())
         assert mp.active_children() == []
     finally:
-        for n in ("child", "setup"):
-            pfile = pid_dir / n
-            if pfile.exists():
-                with contextlib.suppress(ProcessLookupError, ValueError):
-                    os.kill(int(pfile.read_text()), signal.SIGKILL)
+        for name in ("child", "setup"):
+            proc = tracked.get(name)
+            if proc is None:
+                with contextlib.suppress(
+                    OSError, ValueError, psutil.NoSuchProcess, psutil.AccessDenied
+                ):
+                    proc = psutil.Process(int((pid_dir / name).read_text().strip()))
+            if proc is not None:
+                with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                    if proc.is_running():
+                        proc.kill()
 
 
 def test_multinode_leader_creates_deterministic_bucket_and_publishes(monkeypatch):

@@ -185,6 +185,13 @@ def test_model_id_override_skips_rows_that_pin_model_id(monkeypatch, group, mode
     assert not any("olmoe" in c.name for c in cases if model_id != OLMOE)
 
 
+def test_empty_model_id_env_falls_back_to_config_default(monkeypatch):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_MODEL_ID", raising=False)
+    expected = [(c.name, c.model_id) for c in _cases("load")]
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_MODEL_ID", "")
+    assert [(c.name, c.model_id) for c in _cases("load")] == expected
+
+
 @pytest.mark.parametrize(
     "sizes",
     [

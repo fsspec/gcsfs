@@ -46,8 +46,8 @@ Checkpointing groups run on the `--device` device (`gloo` on CPU,
 optimizer states, and meshes on the active accelerator and synchronizing before
 each round's end timestamp. Cases whose `world_size` exceeds one node (such as
 the 16-rank DCP cases on 8-device nodes) run SPMD across
-`ceil(world_size / devices_per_node)` nodes via `torchrun` when launched with
-`--nodes`. Single-node CPU runs (no `--nodes`, or `--nodes=1`) keep main's code
+`world_size / devices_per_node` nodes (must divide evenly) via `torchrun` when
+launched with `--nodes`. Single-node CPU runs (no `--nodes`, or `--nodes=1`) keep main's code
 path: `mp.spawn` ranks (DCP, Lightning) and in-process Ray actors in the case
 process, main's timing windows, and the model pre-staged in `/tmp`; GPU, TPU and
 multi-node (`--nodes` > 1) runs launch ranks through `torchrun` (Ray: an isolated

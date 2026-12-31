@@ -14,7 +14,7 @@ import torch.distributed.checkpoint as dcp
 from gcsfs.tests.perf._common.resource_monitor import ResourceMonitor
 from gcsfs.tests.perf.subsystembenchmarks._common import nodes
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
-    _normalize_local_results,
+    normalize_local_results,
     reduce_durations,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.common import (
@@ -125,9 +125,20 @@ def _reduce_gathered(
 
     all_normalized = []
     for n_rank in sorted(by_node):
-        all_normalized.extend(_normalize_local_results(by_node[n_rank], rounds))
+        all_normalized.extend(normalize_local_results(by_node[n_rank], rounds))
     durations = reduce_durations(all_normalized, world_size, rounds)
     return durations, stats, _merge_snapshots(snapshots)
+
+
+def _require_result_file(result_file: str | None) -> str:
+    if not result_file:
+        # launcher.run_torchrun uses static rendezvous, so global rank 0 runs on
+        # node 0 -- the only node that passes --result-file.
+        raise RuntimeError(
+            "global rank 0 has no --result-file: it must run on node 0 "
+            f"(this is node {_node_rank()}); check the torchrun rendezvous backend"
+        )
+    return result_file
 
 
 def _gather_and_write(
@@ -145,13 +156,7 @@ def _gather_and_write(
     dist.gather_object(payload, gathered, dst=0)
     if rank != 0:
         return
-    if result_file is None:
-        # launcher.run_torchrun uses static rendezvous, so global rank 0 runs on
-        # node 0 -- the only node that passes --result-file.
-        raise RuntimeError(
-            "global rank 0 has no --result-file: it must run on node 0 "
-            f"(this is node {_node_rank()}); check the torchrun rendezvous backend"
-        )
+    result_file = _require_result_file(result_file)
     reduced, all_stats, resource_metrics = _reduce_gathered(
         gathered, world_size, rounds  # type: ignore[arg-type]
     )
@@ -306,6 +311,8 @@ def main(argv: list[str] | None = None) -> None:
     params = PyTorchCheckpointParameters(**spec["params"])
 
     with rank_session() as device:
+        if args.op in ("save", "load") and dist.get_rank() == 0:
+            _require_result_file(args.result_file)
         with load_weights(params.model_id) as weights:
             if args.op == "save":
                 _run_save(

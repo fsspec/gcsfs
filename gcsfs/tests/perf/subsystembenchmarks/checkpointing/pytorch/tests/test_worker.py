@@ -408,3 +408,30 @@ def test_global_rank0_without_result_file_names_the_node0_contract(monkeypatch):
 
     with pytest.raises(RuntimeError, match="node 0"):
         _worker._gather_and_write(None, window, [(0.0, 1.0)], {}, 1)
+
+
+@pytest.mark.parametrize("op", ["save", "load"])
+@pytest.mark.parametrize("result_file", [None, ""])
+def test_main_requires_result_file_before_loading_weights(
+    tmp_path, monkeypatch, op, result_file
+):
+    import contextlib
+
+    spec_file = _write_spec(tmp_path, (tmp_path / "ckpt").as_uri(), make_params("m"))
+
+    @contextlib.contextmanager
+    def _fake_rank_session():
+        yield None
+
+    monkeypatch.setattr(_worker, "rank_session", _fake_rank_session)
+    monkeypatch.setattr(_worker.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        _worker,
+        "load_weights",
+        lambda _mid: pytest.fail("load_weights must not run without --result-file"),
+    )
+    argv = ["--op", op, "--spec-file", spec_file]
+    if result_file is not None:
+        argv.extend(["--result-file", result_file])
+    with pytest.raises(RuntimeError, match="node 0"):
+        _worker.main(argv)

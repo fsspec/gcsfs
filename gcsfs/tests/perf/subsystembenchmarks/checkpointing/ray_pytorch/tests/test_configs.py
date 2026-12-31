@@ -32,6 +32,11 @@ def test_default_model_id():
 
 
 def test_model_id_override(monkeypatch):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_MODEL_ID", raising=False)
+    default_model_ids = [c.model_id for c in _cases()]
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_MODEL_ID", "")
+    assert [c.model_id for c in _cases()] == default_model_ids
+
     monkeypatch.setenv("GCSFS_SUBSYSTEM_MODEL_ID", "custom-model-id")
     cases = _cases()
     assert all(c.model_id == "custom-model-id" for c in cases)

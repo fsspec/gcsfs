@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+import functools
 import os
 import time
 from typing import TYPE_CHECKING
@@ -30,13 +32,40 @@ def cpu_main_path() -> bool:
     return not launcher.use_torchrun(nodes.NodeGroup.from_env())
 
 
-def _ensure_open_file_limit(min_nofile: int = MIN_OPEN_FILES) -> None:
+def run_torchrun_worker(
+    module: str,
+    op: str,
+    prefix: str,
+    params,
+    *,
+    world_size: int,
+    rdzv_id: str,
+    node_group: nodes.NodeGroup | None = None,
+    expect_result: bool = False,
+) -> dict | None:
+    """Launch a checkpoint ``_worker`` module via ``torchrun``."""
+    return launcher.run_json_worker(
+        functools.partial(
+            launcher.run_torchrun,
+            world_size=world_size,
+            rdzv_id=rdzv_id,
+            node_group=node_group,
+        ),
+        module,
+        ["--op", op],
+        {"prefix": prefix, "params": dataclasses.asdict(params)},
+        # Global rank 0, which writes the result, runs on the leader node.
+        expect_result=expect_result and (node_group is None or node_group.is_leader),
+    )
+
+
+def ensure_open_file_limit(min_nofile: int = MIN_OPEN_FILES) -> None:
     """Raises soft RLIMIT_NOFILE toward hard limit for multi-rank shared-tensor spawns."""
     import resource
 
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     target = min_nofile if hard == resource.RLIM_INFINITY else min(hard, min_nofile)
-    if soft < target:
+    if soft != resource.RLIM_INFINITY and soft < target:
         try:
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
         except (OSError, ValueError):
@@ -122,7 +151,7 @@ def spawn_split(prefix, params, target_fn, world_size_override=None) -> SpawnedR
 
     import torch.multiprocessing as mp
 
-    _ensure_open_file_limit()
+    ensure_open_file_limit()
     ctx = mp.get_context("spawn")
     world_size = params.world_size
     if world_size_override is not None:
@@ -145,9 +174,17 @@ def spawn_split(prefix, params, target_fn, world_size_override=None) -> SpawnedR
             try:
                 results.append(q.get(timeout=1))
             except queue.Empty:
-                # Raises if a rank died before reporting.
+                # Raises if a rank died before reporting; if all exited 0, drain
+                # any results queued between get() timing out and join().
                 if context.join(timeout=0):
-                    raise RuntimeError("ranks exited without reporting results")
+                    while len(results) < world_size:
+                        try:
+                            results.append(q.get_nowait())
+                        except queue.Empty:
+                            raise RuntimeError(
+                                "ranks exited without reporting results"
+                            ) from None
+        durations = reduce_durations(results, world_size, params.rounds)
     except BaseException:
         try:
             _terminate(context)
@@ -155,12 +192,10 @@ def spawn_split(prefix, params, target_fn, world_size_override=None) -> SpawnedR
             manager.shutdown()
         raise
 
-    return SpawnedRanks(
-        reduce_durations(results, world_size, params.rounds), context, manager
-    )
+    return SpawnedRanks(durations, context, manager)
 
 
-def _normalize_local_results(local_results, rounds: int):
+def normalize_local_results(local_results, rounds: int):
     """Rebase local monotonic (begin, end) pairs relative to each round's earliest begin."""
     if not local_results or all(r is None for r in local_results):
         return list(local_results)
