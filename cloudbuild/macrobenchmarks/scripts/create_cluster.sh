@@ -99,7 +99,7 @@ JOBSET_MANIFEST="${JOBSET_MANIFEST_DIR}/manifests.yaml"
 curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 \
   -o "${JOBSET_MANIFEST}" \
   "https://github.com/kubernetes-sigs/jobset/releases/download/${_JOBSET_VERSION}/manifests.yaml"
-if ! echo "${JOBSET_SHA256}  ${JOBSET_MANIFEST}" | sha256sum -c --quiet - >/dev/null 2>&1; then
+if ! printf '%s  %s\n' "${JOBSET_SHA256}" "${JOBSET_MANIFEST}" | sha256sum -c --quiet - >/dev/null 2>&1; then
   echo "ERROR: JobSet ${_JOBSET_VERSION} manifests.yaml does not match the pinned SHA-256 checksum." >&2
   record_failure create-cluster
   exit 1

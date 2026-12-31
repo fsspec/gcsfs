@@ -16,7 +16,9 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 PINNED_JOBSET_VERSION = re.search(
-    r'^JOBSET_PINNED_VERSION="([^"]+)"', (SCRIPTS / "lib.sh").read_text(), re.M
+    r'^JOBSET_PINNED_VERSION="([^"]+)"',
+    (SCRIPTS / "lib.sh").read_text(encoding="utf-8"),
+    re.M,
 ).group(1)
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")

@@ -19,7 +19,9 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[4]
 PIPELINE = yaml.safe_load(
-    (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text()
+    (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text(
+        encoding="utf-8"
+    )
 )
 STEP_LIST = PIPELINE["steps"]
 STEPS = {step["id"]: step for step in STEP_LIST}
@@ -86,7 +88,9 @@ def _stub(body):
     return f"#!/usr/bin/env bash\n{body}\n"
 
 
-_LIB_SH_TEXT = (REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh").read_text()
+_LIB_SH_TEXT = (REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh").read_text(
+    encoding="utf-8"
+)
 # Reports the pinned version, so lib.sh's install_helm skips the download.
 PINNED_HELM_VERSION = re.search(r'^HELM_VERSION="([^"]+)"', _LIB_SH_TEXT, re.M).group(1)
 PINNED_JOBSET_VERSION = re.search(
