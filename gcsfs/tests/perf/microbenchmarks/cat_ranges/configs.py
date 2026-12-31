@@ -5,10 +5,12 @@ from gcsfs.tests.perf.microbenchmarks.conftest import MB
 
 from .parameters import CatRangesBenchmarkParameters
 
+SUPPORTED_PATTERNS = ("seq", "rand")
+
 
 class CatRangesConfigurator(BaseBenchmarkConfigurator):
     def build_cases(self, scenario, common_config):
-        rounds = common_config.get("rounds", 1)
+        rounds = scenario.get("rounds", common_config.get("rounds", 1))
         bucket_types = scenario.get(
             "bucket_types", common_config.get("bucket_types", ["regional"])
         )
@@ -19,6 +21,11 @@ class CatRangesConfigurator(BaseBenchmarkConfigurator):
             "num_ranges_list", common_config.get("num_ranges_list", [10])
         )
         pattern = scenario.get("pattern", "rand")
+        if pattern not in SUPPORTED_PATTERNS:
+            raise ValueError(
+                f"Unsupported cat_ranges pattern {pattern!r} in scenario "
+                f"{scenario['name']!r}; expected one of {list(SUPPORTED_PATTERNS)}."
+            )
         scenario_files = scenario.get("files", 1)
 
         raw_chunk_sizes = scenario.get(
@@ -38,6 +45,13 @@ class CatRangesConfigurator(BaseBenchmarkConfigurator):
         max_gaps = scenario.get("max_gaps", common_config.get("max_gaps", [None])) or [
             None
         ]
+        for max_gap in max_gaps:
+            if max_gap is not None:
+                raise ValueError(
+                    f"Unsupported non-None max_gap={max_gap!r} in scenario "
+                    f"{scenario['name']!r}; GCSFileSystem._cat_ranges raises "
+                    "NotImplementedError when max_gap is set."
+                )
 
         cases = []
         param_combinations = itertools.product(
@@ -73,11 +87,10 @@ class CatRangesConfigurator(BaseBenchmarkConfigurator):
                 )
 
             batch_label = f"{batch_size}batch_" if batch_size is not None else ""
-            maxgap_label = f"{max_gap}maxgap_" if max_gap is not None else ""
 
             name = (
                 f"{scenario['name']}_{size_mb}MB_file_{scenario_files}files_"
-                f"{size_label}_{num_ranges}ranges_{batch_label}{maxgap_label}"
+                f"{size_label}_{num_ranges}ranges_{batch_label}"
                 f"{pattern}_{bucket_type}"
             )
 

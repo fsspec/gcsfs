@@ -5,33 +5,54 @@ from gcsfs.tests.perf.microbenchmarks.conftest import MB
 
 from .parameters import ReadBenchmarkParameters
 
+SUPPORTED_PATTERNS = ("seq", "rand", "reopen", "mixed")
+
 
 class ReadConfigurator(BaseBenchmarkConfigurator):
     def build_cases(self, scenario, common_config):
         procs_list = scenario.get("processes", [1])
         threads_list = scenario.get("threads", [1])
-        rounds = common_config.get("rounds", 1)
+        rounds = scenario.get("rounds", common_config.get("rounds", 1))
         bucket_types = scenario.get(
             "bucket_types", common_config.get("bucket_types", ["regional"])
         )
         file_sizes_mb = scenario.get(
             "file_sizes_mb", common_config.get("file_sizes_mb", [128])
         )
-        chunk_sizes_mb = scenario.get(
-            "chunk_sizes_mb", common_config.get("chunk_sizes_mb", [16])
-        )
         block_sizes_mb = scenario.get("block_sizes_mb", [5])
         mrd_pool_cache_sizes = scenario.get("mrd_pool_cache_sizes", [16])
         mrd_pool_sizes = scenario.get("mrd_pool_sizes", [None])
 
         pattern = scenario.get("pattern", "seq")
-        runtime = common_config.get("runtime", 30)
+        if pattern not in SUPPORTED_PATTERNS:
+            raise ValueError(
+                f"Unsupported read pattern {pattern!r} in scenario "
+                f"{scenario['name']!r}; expected one of {list(SUPPORTED_PATTERNS)}."
+            )
+        runtime = scenario.get("runtime", common_config.get("runtime", 30))
         scenario_files = scenario.get("files")
 
         if pattern == "mixed":
             seq_probabilities = scenario.get("seq_probabilities", [0.5])
             min_chunk_sizes_mb = scenario.get("min_chunk_sizes_mb", [1])
             max_chunk_sizes_mb = scenario.get("max_chunk_sizes_mb", [16])
+            for min_mb, max_mb in itertools.product(
+                min_chunk_sizes_mb, max_chunk_sizes_mb
+            ):
+                if (
+                    min_mb is None
+                    or max_mb is None
+                    or isinstance(min_mb, bool)
+                    or isinstance(max_mb, bool)
+                    or not isinstance(min_mb, (int, float))
+                    or not isinstance(max_mb, (int, float))
+                    or not (0 < min_mb <= max_mb)
+                ):
+                    raise ValueError(
+                        f"Invalid mixed read chunk size range in scenario "
+                        f"{scenario['name']!r}: require 0 < min_chunk_sizes_mb <= "
+                        f"max_chunk_sizes_mb (got {min_mb!r}..{max_mb!r})."
+                    )
             chunk_sizes_mb = [None]  # Hide base chunk size
         else:
             seq_probabilities = [None]

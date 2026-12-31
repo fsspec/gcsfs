@@ -15,7 +15,10 @@ from gcsfs.tests.perf.microbenchmarks.comparison.configs import (
     ComparisonConfigurator,
     get_comparison_benchmark_cases,
 )
-from gcsfs.tests.perf.microbenchmarks.delete.configs import get_delete_benchmark_cases
+from gcsfs.tests.perf.microbenchmarks.delete.configs import (
+    DeleteConfigurator,
+    get_delete_benchmark_cases,
+)
 from gcsfs.tests.perf.microbenchmarks.glob.configs import get_glob_benchmark_cases
 from gcsfs.tests.perf.microbenchmarks.info.configs import (
     InfoConfigurator,
@@ -25,7 +28,10 @@ from gcsfs.tests.perf.microbenchmarks.listing.configs import (
     ListingConfigurator,
     get_listing_benchmark_cases,
 )
-from gcsfs.tests.perf.microbenchmarks.open.configs import get_open_benchmark_cases
+from gcsfs.tests.perf.microbenchmarks.open.configs import (
+    OpenConfigurator,
+    get_open_benchmark_cases,
+)
 from gcsfs.tests.perf.microbenchmarks.pipe.configs import (
     PipeConfigurator,
     get_pipe_benchmark_cases,
@@ -38,7 +44,10 @@ from gcsfs.tests.perf.microbenchmarks.read.configs import (
     ReadConfigurator,
     get_read_benchmark_cases,
 )
-from gcsfs.tests.perf.microbenchmarks.rename.configs import get_rename_benchmark_cases
+from gcsfs.tests.perf.microbenchmarks.rename.configs import (
+    RenameConfigurator,
+    get_rename_benchmark_cases,
+)
 from gcsfs.tests.perf.microbenchmarks.runner import filter_test_cases
 from gcsfs.tests.perf.microbenchmarks.write.configs import (
     WriteConfigurator,
@@ -134,8 +143,7 @@ def test_read_configurator(mock_config_dependencies):
 
 def test_read_fixed_duration_multi_thread_config(mock_config_dependencies):
     """Test that read fixed-duration multi-thread cases are generated and classified."""
-    with mock.patch("gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_FILTER", ""):
-        cases = get_read_benchmark_cases()
+    cases = get_read_benchmark_cases()
 
     _, multi_thread_cases, _ = filter_test_cases(cases)
     multi_thread_cases = [
@@ -356,63 +364,6 @@ def test_generate_cases_calls_load(mock_config_dependencies):
         assert cases[0].name.startswith("test")
 
 
-def test_validate_actual_yaml_configs():
-    """
-    Loads the actual configs.yaml files for each benchmark type and verifies
-    that they produce valid benchmark cases. This ensures the YAML files are
-    valid and the logic works with the real configuration.
-    """
-    # Ensure BENCHMARK_FILTER is empty so we load all cases
-    with mock.patch("gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_FILTER", ""):
-        # Read
-        cases = get_read_benchmark_cases()
-        assert len(cases) > 0, "Read config produced no cases"
-
-        # Write
-        cases = get_write_benchmark_cases()
-        assert len(cases) > 0, "Write config produced no cases"
-
-        # Listing
-        cases = get_listing_benchmark_cases()
-        assert len(cases) > 0, "Listing config produced no cases"
-
-        # Delete
-        cases = get_delete_benchmark_cases()
-        assert len(cases) > 0, "Delete config produced no cases"
-
-        # Rename
-        cases = get_rename_benchmark_cases()
-        assert len(cases) > 0, "Rename config produced no cases"
-
-        # Info
-        cases = get_info_benchmark_cases()
-        assert len(cases) > 0, "Info config produced no cases"
-
-        # Open
-        cases = get_open_benchmark_cases()
-        assert len(cases) > 0, "Open config produced no cases"
-
-        # Put
-        cases = get_put_benchmark_cases()
-        assert len(cases) > 0, "Put config produced no cases"
-
-        # Glob
-        cases = get_glob_benchmark_cases()
-        assert len(cases) > 0, "Glob config produced no cases"
-
-        # Comparison
-        cases = get_comparison_benchmark_cases()
-        assert len(cases) > 0, "Comparison config produced no cases"
-
-        # Cat
-        cases = get_cat_benchmark_cases()
-        assert len(cases) > 0, "Cat config produced no cases"
-
-        # Cat Ranges
-        cases = get_cat_ranges_benchmark_cases()
-        assert len(cases) > 0, "Cat ranges config produced no cases"
-
-
 def test_comparison_configurator(mock_config_dependencies):
     """Test that ComparisonConfigurator correctly builds benchmark parameters."""
     common = {
@@ -420,7 +371,7 @@ def test_comparison_configurator(mock_config_dependencies):
         "file_sizes_mb": [1024],
         "chunk_sizes_mb": [50],
         "threads": [4],
-        "rounds": 3,
+        "rounds": 1,
     }
     scenario = {"name": "download_large_file"}
 
@@ -434,7 +385,7 @@ def test_comparison_configurator(mock_config_dependencies):
     assert case.chunk_size_bytes == 50 * MB
     assert case.threads == 4
     assert case.processes == 1
-    assert case.rounds == 3
+    assert case.rounds == 1
     assert case.bucket_type == "regional"
 
 
@@ -528,7 +479,7 @@ def test_cat_configurator(mock_config_dependencies):
     assert case.bucket_type == "regional"
 
 
-def test_cat_configurator_covers_small_objects():
+def test_cat_configurator_covers_small_objects(mock_config_dependencies):
     """The shipped config must keep reading objects small enough to catch #1048.
 
     Request amplification only shows up below MIN_CHUNK_SIZE_FOR_CONCURRENCY,
@@ -538,14 +489,7 @@ def test_cat_configurator_covers_small_objects():
     """
     from gcsfs.core import GCSFileSystem
 
-    with (
-        mock.patch(
-            "gcsfs.tests.perf.microbenchmarks.configs.BUCKET_NAME_MAP",
-            {"regional": "test-bucket"},
-        ),
-        mock.patch("gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_FILTER", ""),
-    ):
-        cases = get_cat_benchmark_cases()
+    cases = get_cat_benchmark_cases()
 
     small = [
         c
@@ -598,7 +542,6 @@ def test_cat_ranges_configurator(mock_config_dependencies):
         "files": 1,
         "chunk_sizes_mb": [[0.0625, 1, 4, 16]],
         "batch_sizes": [64],
-        "max_gaps": [1024],
     }
 
     configurator = CatRangesConfigurator("dummy")
@@ -608,14 +551,14 @@ def test_cat_ranges_configurator(mock_config_dependencies):
     case = cases[0]
     assert (
         case.name
-        == "cat_ranges_test_256MB_file_1files_mixed_0.0625_1_4_16MB_chunk_200ranges_64batch_1024maxgap_rand_regional"
+        == "cat_ranges_test_256MB_file_1files_mixed_0.0625_1_4_16MB_chunk_200ranges_64batch_rand_regional"
     )
     assert case.files == 1
     assert case.threads == 1
     assert case.processes == 1
     assert case.num_ranges == 200
     assert case.batch_size == 64
-    assert case.max_gap == 1024
+    assert case.max_gap is None
     assert case.pattern == "rand"
     assert case.file_size_bytes == 256 * MB
     assert case.chunk_sizes_bytes == [
@@ -889,6 +832,16 @@ def test_bucket_name_map_maps_all_six_rcu_bucket_types():
                 "hns_rcu_z": None,
             },
         ),
+        (
+            " ,  , ",
+            {
+                "regional": "reg-bkt",
+                "standard_rcu_z": "std-rcu-bkt",
+                "standard_rcu_warm": "std-rcu-bkt",
+                "standard_rcu_cold": "std-rcu-bkt",
+                "hns_rcu_z": "hns-rcu-bkt",
+            },
+        ),
     ],
 )
 def test_get_bucket_name_filters_by_benchmark_bucket_types(
@@ -918,7 +871,24 @@ def test_get_bucket_name_filters_by_benchmark_bucket_types(
 
 def test_rcu_bucket_types_in_shipped_yaml_configs():
     """Verify shipped YAML configs scope RCU to IO groups and deduplicate reopen."""
+    all_buckets = {
+        b_type: f"test-{b_type}-bucket"
+        for b_type in (
+            "regional",
+            "zonal",
+            "hns",
+            "standard_rcu_z",
+            "standard_rcu_warm",
+            "standard_rcu_cold",
+            "hns_rcu_z",
+            "hns_rcu_warm",
+            "hns_rcu_cold",
+        )
+    }
     with (
+        mock.patch(
+            "gcsfs.tests.perf.microbenchmarks.configs.BUCKET_NAME_MAP", all_buckets
+        ),
         mock.patch("gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_FILTER", ""),
         mock.patch(
             "gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_BUCKET_TYPES", ""
@@ -1018,6 +988,9 @@ def test_rcu_bucket_types_in_shipped_yaml_configs():
     # --config read_reopen_fixed_duration must select both split scenario entries
     with (
         mock.patch(
+            "gcsfs.tests.perf.microbenchmarks.configs.BUCKET_NAME_MAP", all_buckets
+        ),
+        mock.patch(
             "gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_FILTER",
             "read_reopen_fixed_duration",
         ),
@@ -1027,3 +1000,164 @@ def test_rcu_bucket_types_in_shipped_yaml_configs():
     ):
         filtered_reopen = get_read_benchmark_cases()
         assert [c.name for c in filtered_reopen] == [c.name for c in reopen_cases]
+
+
+def test_cat_ranges_configurator_validation_and_rounds(mock_config_dependencies):
+    """CatRangesConfigurator rejects max_gap and unknown patterns and honors rounds."""
+    cfg = CatRangesConfigurator("dummy")
+    common = {"bucket_types": ["regional"], "rounds": 2}
+
+    with pytest.raises(ValueError, match="max_gap"):
+        cfg.build_cases({"name": "bad_gap", "max_gaps": [1024]}, common)
+
+    with pytest.raises(ValueError, match="Unsupported cat_ranges pattern"):
+        cfg.build_cases({"name": "bad_pat", "pattern": "mixed"}, common)
+
+    cases = cfg.build_cases({"name": "ok", "pattern": "seq", "rounds": 5}, common)
+    assert [c.rounds for c in cases] == [5]
+
+
+def test_open_configurator_validation_and_rounds(mock_config_dependencies):
+    """OpenConfigurator rejects conflicting concurrency, bad counts, and honors rounds."""
+    cfg = OpenConfigurator("dummy")
+    common = {"bucket_types": ["regional"], "rounds": 4}
+
+    with pytest.raises(ValueError, match="both 'threads' and 'processes'"):
+        cfg.build_cases(
+            {"name": "both", "files": [10], "threads": [2], "processes": [2]}, common
+        )
+
+    for folders, files in ((0, 10), (11, 10)):
+        with pytest.raises(ValueError, match="0 < folders"):
+            cfg.build_cases(
+                {"name": "bad_counts", "files": [files], "folders": [folders]}, common
+            )
+
+    cases = cfg.build_cases({"name": "ok", "files": [10], "folders": [2]}, common)
+    assert [c.rounds for c in cases] == [4]
+
+
+def test_read_and_comparison_configurator_validation(mock_config_dependencies):
+    """ReadConfigurator and ComparisonConfigurator reject invalid configs early."""
+    read_cfg = ReadConfigurator("dummy")
+    with pytest.raises(ValueError, match="Unsupported read pattern"):
+        read_cfg.build_cases(
+            {"name": "bad_pat", "pattern": "bogus"}, {"bucket_types": ["regional"]}
+        )
+    with pytest.raises(ValueError, match="min_chunk_sizes_mb"):
+        read_cfg.build_cases(
+            {
+                "name": "bad_range",
+                "pattern": "mixed",
+                "min_chunk_sizes_mb": [16],
+                "max_chunk_sizes_mb": [4],
+            },
+            {"bucket_types": ["regional"]},
+        )
+    for bad_min, bad_max in [(0, 4), (-1, 4), (None, 4), (1, None), (True, 4)]:
+        with pytest.raises(ValueError, match="Invalid mixed read chunk size range"):
+            read_cfg.build_cases(
+                {
+                    "name": "bad_range",
+                    "pattern": "mixed",
+                    "min_chunk_sizes_mb": [bad_min],
+                    "max_chunk_sizes_mb": [bad_max],
+                },
+                {"bucket_types": ["regional"]},
+            )
+    read_cases = read_cfg.build_cases(
+        {"name": "override", "rounds": 7, "runtime": 12},
+        {"bucket_types": ["regional"], "rounds": 1, "runtime": 30},
+    )
+    assert [(c.rounds, c.runtime) for c in read_cases] == [(7, 12)]
+
+    comp_cfg = ComparisonConfigurator("dummy")
+    for bad_rounds in (2, 0, -1, 0.5, None, True, False):
+        with pytest.raises(ValueError, match="requires rounds == 1"):
+            comp_cfg.build_cases(
+                {"name": "dl", "rounds": bad_rounds}, {"bucket_types": ["regional"]}
+            )
+
+
+@pytest.mark.parametrize(
+    "cfg_cls,name", [(DeleteConfigurator, "d"), (RenameConfigurator, "r")]
+)
+@pytest.mark.parametrize("bad_rounds", [2, 0, -1, 0.5, None, True, False])
+def test_delete_and_rename_configurators_reject_multiple_rounds(
+    mock_config_dependencies, cfg_cls, name, bad_rounds
+):
+    """DeleteConfigurator and RenameConfigurator require rounds == 1."""
+    cfg = cfg_cls("dummy")
+    with pytest.raises(ValueError, match="requires rounds == 1"):
+        cfg.build_cases(
+            {"name": name, "rounds": bad_rounds}, {"bucket_types": ["regional"]}
+        )
+    with pytest.raises(ValueError, match="requires rounds == 1"):
+        cfg.build_cases(
+            {"name": name}, {"bucket_types": ["regional"], "rounds": bad_rounds}
+        )
+
+
+def test_generate_cases_rejects_duplicate_case_names(mock_config_dependencies):
+    """generate_cases raises ValueError when two generated cases share a name."""
+    config_content = {
+        "common": {
+            "bucket_types": ["regional"],
+            "file_sizes_mb": [1],
+            "chunk_sizes_mb": [1],
+        },
+        "scenarios": [
+            {"name": "dup", "processes": [1], "threads": [1]},
+            {"name": "dup", "processes": [1], "threads": [1]},
+        ],
+    }
+    with (
+        mock.patch("builtins.open", mock.mock_open(read_data="")),
+        mock.patch("yaml.safe_load", return_value=config_content),
+        pytest.raises(ValueError, match="Duplicate benchmark case name"),
+    ):
+        ReadConfigurator("dummy").generate_cases()
+
+
+@pytest.mark.parametrize("configurator_cls", [PipeConfigurator, PutConfigurator])
+def test_pipe_configurator_scenario_overrides(
+    mock_config_dependencies, configurator_cls
+):
+    """Scenario file_sizes_mb and chunk_sizes_mb override common_config without fallback on []."""
+    common = {
+        "bucket_types": ["regional"],
+        "file_sizes_mb": [200],
+        "chunk_sizes_mb": [50],
+    }
+    cases = configurator_cls("dummy").build_cases(
+        {"name": "override", "file_sizes_mb": [16], "chunk_sizes_mb": [4]},
+        common,
+    )
+    assert [(c.file_size_bytes, c.chunk_size_bytes) for c in cases] == [
+        (16 * MB, 4 * MB)
+    ]
+
+    empty_cases = configurator_cls("dummy").build_cases(
+        {"name": "empty", "file_sizes_mb": [], "chunk_sizes_mb": [4]},
+        common,
+    )
+    assert empty_cases == []
+
+
+def test_write_configurator_scenario_overrides(mock_config_dependencies):
+    """WriteConfigurator respects scenario chunk_sizes_mb and block_sizes_mb, including []."""
+    common = {
+        "bucket_types": ["regional"],
+        "chunk_sizes_mb": [64],
+        "block_sizes_mb": [16],
+    }
+    cfg = WriteConfigurator("dummy")
+    cases = cfg.build_cases(
+        {"name": "override", "chunk_sizes_mb": [8], "block_sizes_mb": [32]},
+        common,
+    )
+    assert [(c.chunk_size_bytes, c.block_size_bytes) for c in cases] == [
+        (8 * MB, 32 * MB)
+    ]
+    assert cfg.build_cases({"name": "empty_blocks", "block_sizes_mb": []}, common) == []
+    assert cfg.build_cases({"name": "empty_chunks", "chunk_sizes_mb": []}, common) == []

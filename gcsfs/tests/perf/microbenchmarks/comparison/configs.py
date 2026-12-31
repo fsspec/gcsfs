@@ -27,6 +27,11 @@ class ComparisonConfigurator(BaseBenchmarkConfigurator):
         threads_list = scenario.get("threads", common_config.get("threads", [4]))
         files_list = scenario.get("files", [1])
         rounds = scenario.get("rounds", common_config.get("rounds", 1))
+        if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds != 1:
+            raise ValueError(
+                f"Comparison benchmark scenario {scenario_name!r} requires "
+                f"rounds == 1 (got {rounds!r})."
+            )
 
         cases = []
         param_combinations = itertools.product(

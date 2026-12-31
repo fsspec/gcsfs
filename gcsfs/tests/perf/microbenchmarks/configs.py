@@ -38,7 +38,7 @@ class BaseBenchmarkConfigurator:
                 for item in part.split()
                 if item.strip()
             }
-            if bucket_type not in allowed_types:
+            if allowed_types and bucket_type not in allowed_types:
                 return None
         return BUCKET_NAME_MAP.get(bucket_type)
 
@@ -54,9 +54,14 @@ class BaseBenchmarkConfigurator:
     def generate_cases(self):
         common_config, scenarios = self._load_config()
         all_cases = []
+        seen_names = set()
 
         for scenario in scenarios:
             cases = self.build_cases(scenario, common_config)
+            for case in cases:
+                if case.name in seen_names:
+                    raise ValueError(f"Duplicate benchmark case name: {case.name!r}")
+                seen_names.add(case.name)
             all_cases.extend(cases)
 
         if all_cases:

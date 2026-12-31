@@ -1,19 +1,12 @@
 from dataclasses import dataclass
 
-from gcsfs.tests.perf.microbenchmarks.parameters import BaseBenchmarkParameters
+from gcsfs.tests.perf.microbenchmarks.listing.parameters import (
+    ListingBenchmarkParameters,
+)
 
 
 @dataclass
-class GlobBenchmarkParameters(BaseBenchmarkParameters):
+class GlobBenchmarkParameters(ListingBenchmarkParameters):
     """
-    Defines the parameters for a glob benchmark test cases.
+    Defines the parameters for glob benchmark test cases.
     """
-
-    # The nested depth of object structure.
-    depth: int
-
-    # The number of folders to create.
-    folders: int
-
-    # The globbing pattern to use.
-    pattern: str
