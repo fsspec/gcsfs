@@ -382,4 +382,4 @@ subsystembenchmarks/
 Each runnable group directory has `configs.yaml`, `configs.py`,
 `requirements.txt`, and benchmark tests (`pytorch_{save,load,reshard}` share
 `parameters.py` and `read/`/`write/` drivers under `checkpointing/pytorch/`,
-and the LLaMA tensor-parallel plan lives in `../_common/llama.py`).
+and the LLaMA tensor-parallel plan lives in `gcsfs/tests/perf/_common/llama.py`).
