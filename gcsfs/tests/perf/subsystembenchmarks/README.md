@@ -184,9 +184,10 @@ column definitions, see
 > which costs money. After an interrupted run, check the project for leftover
 > buckets.
 
-From the repository root, install the group's dependencies and then `gcsfs`
-itself (installing `gcsfs` last preserves its `fsspec` floor over framework
-caps).
+Requires **Python >= 3.12** (`requirements-common.txt` pins `numpy==2.5.4`,
+which requires Python >= 3.12). From the repository root, install the group's
+dependencies and then `gcsfs` itself (installing `gcsfs` last preserves its
+`fsspec` floor over framework caps).
 
 - **CPU environment** (pre-install the CPU `torch` wheel without transitive deps
   so Linux hosts skip ~3 GB of CUDA wheels and non-torch packages still resolve
@@ -349,6 +350,7 @@ pytest gcsfs/tests/perf/_common gcsfs/tests/perf/subsystembenchmarks --run-bench
 subsystembenchmarks/
 ├── run.py              # CLI, group discovery, node-count listing, preflight, amplification
 ├── conftest.py
+├── requirements-common.txt # shared pinned harness dependencies referenced by group requirements
 ├── limitations.md      # unsupported accelerator/framework combinations, with repros
 ├── _common/            # accelerator, placement, multi-node identity & launcher, preflight, CLI, CSV report
 ├── dataloading/

@@ -996,8 +996,15 @@ def test_group_requirements_exclude_torch_pin_and_cpu_requirements_pins_torch():
     assert os.path.isfile(cpu_req)
     assert "torch==2.15.0" in open(cpu_req).read().splitlines()
 
-    req_files = glob.glob(os.path.join(ssb, "*", "*", "requirements*.txt"))
-    assert req_files
+    req_files = sorted(
+        [
+            p
+            for p in glob.glob(os.path.join(ssb, "requirements*.txt"))
+            if os.path.basename(p) != "requirements-cpu.txt"
+        ]
+        + glob.glob(os.path.join(ssb, "*", "*", "requirements*.txt"))
+    )
+    assert os.path.join(ssb, "requirements-common.txt") in req_files
     for path in req_files:
         lines = [
             line.strip().lower()
@@ -1062,7 +1069,7 @@ def _github_ci_job(job_name):
 
 def _expected_ci_requirements():
     ssb_rel = "gcsfs/tests/perf/subsystembenchmarks"
-    expected = {f"{ssb_rel}/requirements-cpu.txt"}
+    expected = {f"{ssb_rel}/requirements-cpu.txt", f"{ssb_rel}/requirements-common.txt"}
     common_req = f"{ssb_rel}/checkpointing/pytorch/requirements-common.txt"
     if os.path.isfile(os.path.join(_REPO_ROOT, common_req)):
         expected.add(common_req)

@@ -141,7 +141,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pip
-          key: subsystem-pip-cpu-v1-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt', 'gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt', 'gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt') }}
+          key: subsystem-pip-cpu-v1-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt', 'gcsfs/tests/perf/subsystembenchmarks/requirements-common.txt', 'gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt', 'gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt') }}
           restore-keys: |
             subsystem-pip-cpu-v1-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-
       - name: Install subsystem benchmark dependencies
@@ -152,9 +152,13 @@ jobs:
           python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
             -r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt
           req_args=(-r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt)
-          if [ -f gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt ]; then
-            req_args+=(-r gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt)
-          fi
+          for common_req in \
+            gcsfs/tests/perf/subsystembenchmarks/requirements-common.txt \
+            gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt; do
+            if [ -f "$common_req" ]; then
+              req_args+=(-r "$common_req")
+            fi
+          done
           shopt -s nullglob
           for req in gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt; do
             req_args+=(-r "$req")
