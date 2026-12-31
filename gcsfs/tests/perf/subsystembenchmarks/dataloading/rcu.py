@@ -14,6 +14,7 @@ import concurrent.futures
 import logging
 import os
 import time
+from datetime import datetime
 
 import fsspec
 
@@ -121,11 +122,28 @@ def wait_for_rcu_layout(
         )
 
 
-def assert_storage_class(prefix, bucket_type):
+def _was_transitioned_to_standard(info) -> bool:
+    if info.get("storageClass") != "STANDARD":
+        return False
+    try:
+        created = datetime.fromisoformat(info.get("timeCreated"))
+        updated = datetime.fromisoformat(info.get("timeStorageClassUpdated"))
+    except (TypeError, ValueError):
+        return False
+    if created.tzinfo is None or updated.tzinfo is None:
+        return False
+    return updated > created
+
+
+def assert_storage_class(prefix, bucket_type, allow_transitioned: bool = False):
     """Fail unless every object under prefix has the storage class the type stages.
 
     RAPID for ``*_rcu_z``, STANDARD for warm and cold. Lists metadata only, on a
-    fresh HTTP-only instance, so cold objects stay unread.
+    fresh HTTP-only instance, so cold objects stay unread. When
+    ``allow_transitioned`` is True, ``STANDARD`` objects whose
+    ``timeStorageClassUpdated`` is strictly later than ``timeCreated`` are also
+    accepted (written as RAPID and later transitioned in the background,
+    assuming fresh benchmark buckets without lifecycle rules or rewrites).
     """
     state = rcu_state(bucket_type)
     if state is None or not str(prefix).startswith("gs://"):
@@ -145,6 +163,7 @@ def assert_storage_class(prefix, bucket_type):
         f"{name} ({info.get('storageClass')})"
         for name, info in objects.items()
         if info.get("storageClass") != want
+        and not (allow_transitioned and _was_transitioned_to_standard(info))
     )
     if wrong:
         raise AssertionError(

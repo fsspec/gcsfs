@@ -329,12 +329,15 @@ def test_run_split_world_size_override(fake_spawn):
 
 def test_spawn_split_reports_before_join(fake_spawn):
     ranks = spawn_split("gs://b/ckpt/", _params(4), lambda *a: None)
-    ((nprocs, join, ctx),) = fake_spawn
-    assert (nprocs, join) == (4, False)
-    assert ranks.durations == [23.0 - 10.0, 46.0 - 27.0]
-    assert ctx.join_calls == 0
-    ranks.join()
-    assert ctx.join_calls == 1
+    try:
+        ((nprocs, join, ctx),) = fake_spawn
+        assert (nprocs, join) == (4, False)
+        assert ranks.durations == [23.0 - 10.0, 46.0 - 27.0]
+        assert ctx.join_calls == 0
+        ranks.join()
+        assert ctx.join_calls == 1
+    finally:
+        ranks.close()
 
 
 def _sleeping_rank(rank, world_size, port, prefix, params, q):
@@ -342,7 +345,10 @@ def _sleeping_rank(rank, world_size, port, prefix, params, q):
     import pathlib
     import time
 
-    (pathlib.Path(prefix) / f"ready-{rank}").write_text(str(os.getpid()))
+    pid_file = pathlib.Path(prefix) / f"ready-{rank}"
+    tmp_file = pathlib.Path(prefix) / f"ready-{rank}.tmp"
+    tmp_file.write_text(str(os.getpid()))
+    os.replace(tmp_file, pid_file)
     time.sleep(600)
 
 
@@ -355,7 +361,7 @@ def test_spawn_split_terminates_ranks_on_parent_error(tmp_path, monkeypatch):
 
     orig_spawn = mp.spawn
     procs = []
-    pids = []
+    tracked_procs = []
 
     def tracking_spawn(target_fn, args=(), nprocs=1, join=True):
         ctx = orig_spawn(target_fn, args=args, nprocs=nprocs, join=join)
@@ -369,8 +375,10 @@ def test_spawn_split_terminates_ranks_on_parent_error(tmp_path, monkeypatch):
                 if time.monotonic() > deadline:
                     raise TimeoutError("spawned ranks did not start in time")
                 time.sleep(0.02)
-            pids.extend(int(p.read_text().strip()) for p in ready_files)
-            assert all(psutil.pid_exists(pid) for pid in pids)
+            tracked_procs.extend(
+                psutil.Process(int(p.read_text().strip())) for p in ready_files
+            )
+            assert all(proc.is_running() for proc in tracked_procs)
             raise KeyboardInterrupt("parent interrupted")
 
         q.get = interrupt_once_started
@@ -384,8 +392,8 @@ def test_spawn_split_terminates_ranks_on_parent_error(tmp_path, monkeypatch):
         real_params = types.SimpleNamespace(world_size=2, rounds=1)
         with pytest.raises(KeyboardInterrupt, match="parent interrupted"):
             spawn_split(str(tmp_path), real_params, _sleeping_rank)
-        assert len(pids) == 2
-        alive = [pid for pid in pids if psutil.pid_exists(pid)]
+        assert len(tracked_procs) == 2
+        alive = [proc.pid for proc in tracked_procs if proc.is_running()]
     finally:
         for proc in procs:
             if proc.is_alive():
@@ -399,7 +407,7 @@ def test_spawned_ranks_join_terminates_on_error():
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import SpawnedRanks
 
     proc = MagicMock()
-    proc.is_alive.return_value = False
+    proc.is_alive.side_effect = [True, False]
     ctx = MagicMock()
     ctx.processes = [proc]
     ctx.join.side_effect = RuntimeError("rank 1 failed")
@@ -434,9 +442,13 @@ def test_terminate_escalates_to_kill_and_tolerates_missing_processes():
     stubborn = MagicMock()
     stubborn.is_alive.return_value = True
     clean = MagicMock()
-    clean.is_alive.return_value = False
+    clean.is_alive.side_effect = [True, False]
+    exited = MagicMock()
+    exited.is_alive.return_value = False
+    closed = MagicMock()
+    closed.is_alive.side_effect = ValueError("process object is closed")
     ctx = MagicMock()
-    ctx.processes = [stubborn, clean]
+    ctx.processes = [stubborn, clean, exited, closed]
 
     _terminate(ctx, grace_s=0.25)
 
@@ -451,12 +463,17 @@ def test_terminate_escalates_to_kill_and_tolerates_missing_processes():
     assert 0.0 <= clean.join.call_args.args[0] <= 0.25
     clean.kill.assert_not_called()
 
+    exited.terminate.assert_not_called()
+    exited.join.assert_not_called()
+    exited.kill.assert_not_called()
+    closed.terminate.assert_not_called()
+
 
 def test_terminate_shares_grace_budget_across_cohort(monkeypatch):
-    from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist
+    from gcsfs.tests.perf._common import subprocess_utils
 
     now = [100.0]
-    monkeypatch.setattr(_dist.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(subprocess_utils.time, "monotonic", lambda: now[0])
 
     def _make_stubborn():
         p = MagicMock()
@@ -482,7 +499,7 @@ def test_spawned_ranks_close_is_idempotent_and_safe_after_join():
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import SpawnedRanks
 
     proc = MagicMock()
-    proc.is_alive.return_value = False
+    proc.is_alive.side_effect = [True, False]
     ctx = MagicMock()
     ctx.processes = [proc]
     manager = MagicMock()
@@ -510,16 +527,41 @@ def test_spawned_ranks_close_is_idempotent_and_safe_after_join():
     ctx3 = MagicMock()
     ctx3.join.side_effect = RuntimeError("worker crash")
     proc3 = MagicMock()
-    proc3.is_alive.return_value = False
+    proc3.is_alive.side_effect = [True, False]
     ctx3.processes = [proc3]
     manager3 = MagicMock()
     failed = SpawnedRanks([1.0], ctx3, manager3)
     with pytest.raises(RuntimeError, match="worker crash"):
         failed.join()
+    proc3.terminate.assert_called_once_with()
+    manager3.shutdown.assert_called_once_with()
     failed.close()
 
     proc3.terminate.assert_called_once_with()
     manager3.shutdown.assert_called_once_with()
+
+
+def test_spawned_ranks_close_marks_closed_inside_deferred_signals(monkeypatch):
+    import contextlib
+
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import SpawnedRanks
+
+    ranks = SpawnedRanks([1.0], MagicMock(processes=[]), MagicMock())
+    seen_closed = []
+
+    @contextlib.contextmanager
+    def _spy_defer(**kwargs):
+        seen_closed.append(("enter", ranks._closed, kwargs))
+        yield
+        seen_closed.append(("exit", ranks._closed))
+
+    monkeypatch.setattr(_dist, "defer_interrupt_signals", _spy_defer)
+    ranks.close()
+
+    assert seen_closed == [
+        ("enter", False, {"as_keyboard_interrupt": False}),
+        ("exit", True),
+    ]
 
 
 def _shared_tensor_rank(rank, world_size, port, prefix, params, q, *, tensors):

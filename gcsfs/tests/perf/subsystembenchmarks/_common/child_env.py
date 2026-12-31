@@ -9,7 +9,6 @@ from collections.abc import Mapping, MutableMapping
 from typing import Literal
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
-from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 
 CHILD_MARKER_ENV = accelerator.CHILD_MARKER_ENV
 TPU_SLICE_TOPOLOGY_ENV = "GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY"
@@ -65,7 +64,6 @@ class LaunchSpec:
     world_size: int
     local_nprocs: int
     active_nodes: int
-    node_group: NodeGroup | None = None
     master_port: int | None = None
 
     def __post_init__(self) -> None:

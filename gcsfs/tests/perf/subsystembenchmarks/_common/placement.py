@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import math
 import os
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
@@ -57,15 +56,6 @@ def devices_per_node() -> int:
 def job_nodes() -> int | None:
     """Return configured node count for a multi-node job, or None if unset."""
     return int_env(NODES_ENV)
-
-
-def nodes_needed(world_size: int, per_node: int) -> int:
-    """Return the number of ``per_node``-device nodes required for ``world_size`` ranks."""
-    if world_size <= 0:
-        raise ValueError(f"world_size must be positive, got {world_size}")
-    if per_node <= 0:
-        raise ValueError(f"per_node must be positive, got {per_node}")
-    return math.ceil(world_size / per_node)
 
 
 def _tpu_ranks_skip(ranks_per_host: int) -> Skip:
@@ -210,11 +200,13 @@ def plan_world_size(
         raise ValueError(f"devices_per_node must be positive, got {devices_per_node}")
 
     if node_group is None:
-        if norm_accel == "tpu" and world_size > devices_per_node:
-            raise accelerator.AcceleratorSetupError(
-                f"local_nprocs={world_size} exceeds local tpu device count "
-                f"{devices_per_node}"
-            )
+        if norm_accel == "tpu":
+            if world_size > devices_per_node:
+                raise accelerator.AcceleratorSetupError(
+                    f"local_nprocs={world_size} exceeds local tpu device count "
+                    f"{devices_per_node}"
+                )
+            accelerator.check_tpu_local_world_size(world_size)
         return Placement(
             active_nodes=1,
             local_nprocs=world_size,

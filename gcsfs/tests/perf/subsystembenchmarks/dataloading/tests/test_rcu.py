@@ -192,11 +192,16 @@ class _FakeGCS:
 
     def find(self, path, detail=False):
         root = path.removeprefix("gs://").rstrip("/") + "/"
-        return {
-            name: {"name": name, "size": size, "storageClass": cls, "type": "file"}
-            for name, (size, cls) in self.objects.items()
-            if name.startswith(root)
-        }
+        out = {}
+        for name, entry in self.objects.items():
+            if not name.startswith(root):
+                continue
+            size, cls, *rest = entry
+            info = {"name": name, "size": size, "storageClass": cls, "type": "file"}
+            if rest:
+                info.update(rest[0])
+            out[name] = info
+        return out
 
     def cat_file(self, path, start=None, end=None):
         if self.fail_reads:
@@ -279,15 +284,57 @@ def test_assert_storage_class_accepts_the_class_the_state_stages(
     assert core_fs.fake.reads == []
 
 
-def test_assert_storage_class_names_objects_with_another_class(core_fs):
-    core_fs.fake = _FakeGCS(
-        {"b/case/data/a": (10, "RAPID"), "b/case/data/b": (10, "STANDARD")}
-    )
-
-    with pytest.raises(AssertionError, match=r"b/case/data/b \(STANDARD\)"):
-        rcu.assert_storage_class(_PREFIX, "standard_rcu_z")
-
+def test_assert_storage_class_allow_transitioned(core_fs):
+    transitioned = {
+        "timeCreated": "2026-01-01T00:00:00Z",
+        "timeStorageClassUpdated": "2026-01-01T00:05:00+00:00",
+    }
+    objects = {
+        "b/case/data/a": (10, "RAPID"),
+        "b/case/data/b": (10, "STANDARD", transitioned),
+    }
+    core_fs.fake = _FakeGCS(objects)
+    rcu.assert_storage_class(_PREFIX, "standard_rcu_z", allow_transitioned=True)
     assert core_fs.fake.closed == ["session"]
+    for kw in ({}, {"allow_transitioned": False}):
+        core_fs.fake = _FakeGCS(objects)
+        with pytest.raises(AssertionError, match=r"b/case/data/b \(STANDARD\)"):
+            rcu.assert_storage_class(_PREFIX, "standard_rcu_z", **kw)
+        assert core_fs.fake.closed == ["session"]
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {
+            "timeCreated": "2026-01-01T00:00:00Z",
+            "timeStorageClassUpdated": "2026-01-01T00:00:00Z",
+        },
+        {
+            "timeCreated": "2026-01-01T00:05:00Z",
+            "timeStorageClassUpdated": "2026-01-01T00:00:00Z",
+        },
+        {},
+        {"timeCreated": None, "timeStorageClassUpdated": "2026-01-01T00:05:00Z"},
+        {"timeCreated": "not-a-ts", "timeStorageClassUpdated": "2026-01-01T00:05:00Z"},
+        {
+            "timeCreated": "2026-01-01T00:00:00",
+            "timeStorageClassUpdated": "2026-01-01T00:05:00Z",
+        },
+        {
+            "timeCreated": "2026-01-01T00:00:00Z",
+            "timeStorageClassUpdated": "2026-01-01T00:05:00",
+        },
+        {
+            "timeCreated": "2026-01-01T00:00:00",
+            "timeStorageClassUpdated": "2026-01-01T00:05:00",
+        },
+    ],
+)
+def test_assert_storage_class_rejects_non_transitioned_standard(core_fs, meta):
+    core_fs.fake = _FakeGCS({"b/case/data/b": (10, "STANDARD", meta)})
+    with pytest.raises(AssertionError, match=r"b/case/data/b \(STANDARD\)"):
+        rcu.assert_storage_class(_PREFIX, "standard_rcu_z", allow_transitioned=True)
 
 
 def test_assert_storage_class_fails_on_an_empty_prefix(core_fs):

@@ -1,10 +1,13 @@
 import contextlib
+import dataclasses
 import logging
+import signal
 import time
 
 import fsspec
 import psutil
 
+from gcsfs.tests.perf._common.subprocess_utils import defer_interrupt_signals
 from gcsfs.tests.perf.subsystembenchmarks._common import nodes
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
     parallel_upload_switch,
@@ -37,22 +40,34 @@ def _terminate_process_tree(
     psutil.wait_procs(alive, timeout=grace_s)
 
 
+def _run_child(target, args) -> None:
+    """Run ``target(*args)`` with SIGTERM translated into KeyboardInterrupt."""
+
+    def _handle_sigterm(_signum, _frame) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    target(*args)
+
+
 def run_in_child(target, *args) -> None:
     """Runs ``target(*args)`` in a spawned OS process so the OS reclaims its RAM."""
     import multiprocessing as mp
 
     ctx = mp.get_context("spawn")
-    p = ctx.Process(target=target, args=args)
-    p.start()
+    p = ctx.Process(target=_run_child, args=(target, args))
     try:
+        p.start()
         p.join()
     finally:
-        if p.is_alive():
-            _terminate_process_tree(p.pid, reap_root=False)
-            p.join(timeout=10.0)
+        with defer_interrupt_signals(as_keyboard_interrupt=False):
             if p.is_alive():
-                p.kill()
-                p.join()
+                if p.pid is not None:
+                    _terminate_process_tree(p.pid, reap_root=False)
+                p.join(timeout=10.0)
+                if p.is_alive():
+                    p.kill()
+                    p.join()
     if p.exitcode != 0:
         raise RuntimeError(
             f"driver.{target.__name__} failed with exitcode {p.exitcode}"
@@ -143,6 +158,17 @@ def run_checkpoint_case(
             rapid_cache.warm_if_needed(prefix, params.bucket_type)
             rcu.warm_if_needed(prefix, params.bucket_type)
 
+        # Match dataloading/read_case.py: clamp only rapid_cache_cold to 1 round;
+        # *_rcu_cold keeps every configured round.
+        is_cold_read = (
+            "read" in params.scenario and params.bucket_type == "rapid_cache_cold"
+        )
+        run_params = (
+            dataclasses.replace(params, rounds=1)
+            if is_cold_read and params.rounds != 1
+            else params
+        )
+
         result = None
         m = None
         window_start = 0.0
@@ -151,10 +177,10 @@ def run_checkpoint_case(
             if is_leader:
                 window_start = time.time()
                 with monitor() as m:
-                    result = driver.run(prefix, params)
+                    result = driver.run(prefix, run_params)
                 window_end = time.time()
             else:
-                result = driver.run(prefix, params)
+                result = driver.run(prefix, run_params)
             if getattr(result, "verify", None) is not None:
                 result.verify()
         finally:
@@ -166,7 +192,9 @@ def run_checkpoint_case(
 
         if "write" in params.scenario:
             # Saves run on *_rcu_z only, where run.py turns on RAPID writes.
-            rcu.assert_storage_class(prefix, params.bucket_type)
+            rcu.assert_storage_class(
+                prefix, params.bucket_type, allow_transitioned=True
+            )
 
         # Measure actual GCS files
         physical_size_bytes = 0
@@ -188,13 +216,18 @@ def run_checkpoint_case(
         except Exception as e:
             logging.error("Could not measure physical checkpoint size: %s", e)
             raise
+        if physical_size_bytes <= 0:
+            raise RuntimeError(
+                f"No non-empty checkpoint files found under {prefix} "
+                f"(measured {physical_size_bytes} bytes)"
+            )
 
         result_window = getattr(result, "window", None)
         if result_window is not None:
             window_start, window_end = result_window
 
         # Publish metrics to pytest-benchmark extra_info
-        publish_case_metadata(benchmark, params, window_start, window_end)
+        publish_case_metadata(benchmark, run_params, window_start, window_end)
         benchmark.extra_info.update(
             {
                 "workload_family": "checkpointing",
@@ -214,11 +247,14 @@ def run_checkpoint_case(
                 benchmark.extra_info["dcp_read_amplification_planned"] = (
                     result.extra_columns["dcp_read_bytes_fetched_total"]
                     / physical_size_bytes
-                    if physical_size_bytes > 0
-                    else 0.0
                 )
 
         durations = result.durations
+        if len(durations) != run_params.rounds:
+            raise ValueError(
+                f"round count mismatch: expected {run_params.rounds} rounds, "
+                f"got {len(durations)} durations"
+            )
         bytes_transferred = getattr(result, "bytes_transferred", None)
         if bytes_transferred is not None:
             size_for_throughput = bytes_transferred

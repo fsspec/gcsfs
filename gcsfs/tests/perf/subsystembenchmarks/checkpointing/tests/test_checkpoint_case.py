@@ -24,6 +24,16 @@ def _bucket_env(monkeypatch):
     monkeypatch.setenv("GCSFS_SUBSYSTEM_LOCATION", "us-central1")
 
 
+@pytest.fixture(autouse=True)
+def _clean_memory_fs():
+    before_store = set(MemoryFileSystem.store)
+    before_dirs = list(MemoryFileSystem.pseudo_dirs)
+    yield
+    for key in set(MemoryFileSystem.store) - before_store:
+        MemoryFileSystem.store.pop(key, None)
+    MemoryFileSystem.pseudo_dirs[:] = before_dirs
+
+
 class _FakeWriteResult:
     def __init__(self, durations, extra_columns=None):
         self.durations = durations
@@ -164,7 +174,7 @@ def test_run_checkpoint_read_case(tmp_path, monkeypatch, read_count):
     monkeypatch.setattr(fsspec.core, "url_to_fs", mock_url_to_fs)
 
     bench = _Bench()
-    params = _params(scenario="checkpoint_read")
+    params = _params(scenario="checkpoint_read", rounds=1)
     driver = _FakeReadDriver(durations=[1.0], read_count=read_count)
 
     checkpoint_case.run_checkpoint_case(
@@ -183,6 +193,16 @@ def test_run_checkpoint_read_case(tmp_path, monkeypatch, read_count):
         == 500 * read_count
     )
     assert "dcp_read_amplification_planned" not in bench.extra_info
+
+
+def test_run_checkpoint_case_rejects_round_count_mismatch(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="round count mismatch"):
+        _run_case_with_500_byte_checkpoint(
+            tmp_path,
+            monkeypatch,
+            _params(rounds=2),
+            _FakeWriteDriver(durations=[1.0]),
+        )
 
 
 def test_checkpoint_case_prefix_generation(monkeypatch):
@@ -332,7 +352,7 @@ def test_result_verify_runs_after_monitor_window(tmp_path, monkeypatch):
     checkpoint_case.run_checkpoint_case(
         _Bench(),
         _RecordingMonitor(),
-        _params(),
+        _params(rounds=1),
         _VerifyingDriver(),
         bucket_ctx=_local_bucket_ctx(tmp_path),
     )
@@ -357,7 +377,7 @@ def test_result_close_runs_when_monitor_exit_fails_and_skips_verify(
         checkpoint_case.run_checkpoint_case(
             _Bench(),
             _FailingExitMonitor(),
-            _params(),
+            _params(rounds=1),
             _VerifyingDriver(),
             bucket_ctx=_local_bucket_ctx(tmp_path),
         )
@@ -405,7 +425,7 @@ def test_run_checkpoint_case_warms_rapid_cache_for_read_only(tmp_path, monkeypat
     checkpoint_case.run_checkpoint_case(
         _Bench(),
         _Monitor(),
-        _params(scenario="checkpoint_read", bucket_type="rapid_cache_warm"),
+        _params(scenario="checkpoint_read", bucket_type="rapid_cache_warm", rounds=1),
         _FakeReadDriver(durations=[1.0]),
         bucket_ctx=_local_bucket_ctx(tmp_path),
     )
@@ -420,7 +440,7 @@ def test_run_checkpoint_case_warms_rapid_cache_for_read_only(tmp_path, monkeypat
     checkpoint_case.run_checkpoint_case(
         _Bench(),
         _Monitor(),
-        _params(scenario="checkpoint_read", bucket_type="rapid_cache_cold"),
+        _params(scenario="checkpoint_read", bucket_type="rapid_cache_cold", rounds=1),
         _FakeReadDriver(durations=[1.0]),
         bucket_ctx=_local_bucket_ctx(tmp_path),
     )
@@ -434,7 +454,7 @@ def test_run_checkpoint_case_warms_rapid_cache_for_read_only(tmp_path, monkeypat
     checkpoint_case.run_checkpoint_case(
         _Bench(),
         _Monitor(),
-        _params(scenario="checkpoint_write", bucket_type="rapid_cache_warm"),
+        _params(scenario="checkpoint_write", bucket_type="rapid_cache_warm", rounds=1),
         _FakeWriteDriver(durations=[1.0]),
         bucket_ctx=_local_bucket_ctx(tmp_path),
     )
@@ -467,7 +487,9 @@ def rcu_case(monkeypatch):
     monkeypatch.setattr(
         checkpoint_case.rcu,
         "assert_storage_class",
-        lambda prefix, bt: events.append(("check", prefix, bt)),
+        lambda prefix, bt, **kw: events.append(
+            ("check", prefix, bt, bool(kw.get("allow_transitioned", False)))
+        ),
     )
     monkeypatch.setattr(
         checkpoint_case.rcu,
@@ -489,7 +511,9 @@ class _EventMonitor(_Monitor):
 
 
 def test_rcu_checkpoint_loads_are_checked_and_warmed_before_the_window(rcu_case):
-    params = _params(scenario="checkpoint_read", bucket_type="standard_rcu_warm")
+    params = _params(
+        scenario="checkpoint_read", bucket_type="standard_rcu_warm", rounds=1
+    )
 
     checkpoint_case.run_checkpoint_case(
         _Bench(),
@@ -500,7 +524,7 @@ def test_rcu_checkpoint_loads_are_checked_and_warmed_before_the_window(rcu_case)
     )
 
     assert rcu_case == [
-        ("check", _RCU_PREFIX, "standard_rcu_warm"),
+        ("check", _RCU_PREFIX, "standard_rcu_warm", False),
         ("warm", _RCU_PREFIX, "standard_rcu_warm"),
         "monitor_enter",
         "monitor_exit",
@@ -508,7 +532,9 @@ def test_rcu_checkpoint_loads_are_checked_and_warmed_before_the_window(rcu_case)
 
 
 def test_rcu_z_checkpoint_saves_are_checked_after_the_window(rcu_case):
-    params = _params(scenario="checkpoint_write", bucket_type="standard_rcu_z")
+    params = _params(
+        scenario="checkpoint_write", bucket_type="standard_rcu_z", rounds=1
+    )
 
     checkpoint_case.run_checkpoint_case(
         _Bench(),
@@ -521,7 +547,7 @@ def test_rcu_z_checkpoint_saves_are_checked_after_the_window(rcu_case):
     assert rcu_case == [
         "monitor_enter",
         "monitor_exit",
-        ("check", _RCU_PREFIX, "standard_rcu_z"),
+        ("check", _RCU_PREFIX, "standard_rcu_z", True),
     ]
 
 
@@ -575,7 +601,7 @@ def test_throughput_uses_bytes_transferred(tmp_path, monkeypatch):
     _memory_checkpoint(monkeypatch, size)
 
     bench = _Bench()
-    params = _params(scenario="checkpoint_read")
+    params = _params(scenario="checkpoint_read", rounds=1)
     driver = _BytesTransferredReadDriver(
         durations=[d],
         bytes_transferred=10 * size,
@@ -597,24 +623,15 @@ def test_throughput_uses_bytes_transferred(tmp_path, monkeypatch):
     ] == pytest.approx(10 * size / d)
 
 
-@pytest.mark.parametrize(
-    "physical_size, fetched_total, expected_amp",
-    [
-        pytest.param(500, 1250, 2.5, id="nonzero-size"),
-        pytest.param(0, 1250, 0.0, id="zero-size"),
-    ],
-)
-def test_amplification_planned_published(
-    tmp_path, monkeypatch, physical_size, fetched_total, expected_amp
-):
-    _memory_checkpoint(monkeypatch, physical_size)
+def test_amplification_planned_published(tmp_path, monkeypatch):
+    _memory_checkpoint(monkeypatch, 500)
 
     bench = _Bench()
-    params = _params(scenario="checkpoint_read")
+    params = _params(scenario="checkpoint_read", rounds=1)
     driver = _BytesTransferredReadDriver(
         durations=[1.0],
-        bytes_transferred=fetched_total,
-        extra_columns={"dcp_read_bytes_fetched_total": fetched_total},
+        bytes_transferred=1250,
+        extra_columns={"dcp_read_bytes_fetched_total": 1250},
     )
 
     checkpoint_case.run_checkpoint_case(
@@ -625,10 +642,99 @@ def test_amplification_planned_published(
         bucket_ctx=_local_bucket_ctx(tmp_path),
     )
 
-    assert bench.extra_info["checkpoint_physical_size_bytes"] == physical_size
-    assert bench.extra_info["dcp_read_amplification_planned"] == pytest.approx(
-        expected_amp
+    assert bench.extra_info["checkpoint_physical_size_bytes"] == 500
+    assert bench.extra_info["dcp_read_amplification_planned"] == pytest.approx(2.5)
+
+
+def test_run_checkpoint_case_rejects_zero_physical_size(tmp_path, monkeypatch):
+    _memory_checkpoint(monkeypatch, 0)
+    params = _params(scenario="checkpoint_read", rounds=1)
+    driver = _BytesTransferredReadDriver(
+        durations=[1.0],
+        bytes_transferred=1250,
+        extra_columns={"dcp_read_bytes_fetched_total": 1250},
     )
+    with pytest.raises(RuntimeError, match="No non-empty checkpoint files"):
+        checkpoint_case.run_checkpoint_case(
+            _Bench(),
+            _Monitor(),
+            params,
+            driver,
+            bucket_ctx=_local_bucket_ctx(tmp_path),
+        )
+
+
+class _RecordingRoundsDriver(CheckpointDriver):
+    def __init__(self, seen_rounds):
+        self._seen_rounds = seen_rounds
+
+    def setup(self, prefix, params):
+        pass
+
+    def run(self, prefix, params):
+        self._seen_rounds.append(params.rounds)
+        return _FakeWriteResult(durations=[1.0] * params.rounds)
+
+
+@pytest.mark.parametrize(
+    "bucket_type, scenario, expected_rounds",
+    [
+        ("rapid_cache_cold", "checkpoint_read", 1),
+        ("standard_rcu_cold", "checkpoint_read", 3),
+        ("hns_rcu_cold", "checkpoint_read", 3),
+        ("rapid_cache_warm", "checkpoint_read", 3),
+        ("standard_rcu_warm", "checkpoint_read", 3),
+        ("regional", "checkpoint_read", 3),
+        ("rapid_cache_cold", "checkpoint_write", 3),
+    ],
+)
+def test_cold_read_clamps_rounds_to_one(
+    monkeypatch, rcu_case, bucket_type, scenario, expected_rounds
+):
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading import rapid_cache
+
+    monkeypatch.setattr(rapid_cache, "warm_if_needed", lambda *a, **kw: None)
+    seen_rounds = []
+    bench = _Bench()
+    params = _params(scenario=scenario, bucket_type=bucket_type, rounds=3)
+    checkpoint_case.run_checkpoint_case(
+        bench,
+        _Monitor(),
+        params,
+        _RecordingRoundsDriver(seen_rounds),
+        bucket_ctx=_rcu_case_ctx,
+    )
+    assert seen_rounds == [expected_rounds]
+    assert bench.extra_info["measurement_round_count"] == expected_rounds
+    assert params.rounds == 3
+
+
+def test_cold_read_clamps_rounds_for_multinode_follower(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import nodes
+
+    monkeypatch.setattr(checkpoint_case, "assert_fsspec_gcsfs", lambda p: None)
+    monkeypatch.setattr(
+        nodes.NodeGroup,
+        "from_env",
+        classmethod(lambda cls: nodes.NodeGroup(1, 2, "leader", 29400)),
+    )
+    seen_rounds = []
+
+    class _FollowerDriver(CheckpointDriver):
+        def setup(self, prefix, params):
+            pass
+
+        def run(self, prefix, params):
+            seen_rounds.append(params.rounds)
+            return _FakeWriteResult(durations=[])
+
+    checkpoint_case.run_checkpoint_case(
+        _Bench(),
+        _Monitor(),
+        _params(scenario="checkpoint_read", bucket_type="rapid_cache_cold", rounds=3),
+        _FollowerDriver(),
+    )
+    assert seen_rounds == [1]
 
 
 def _write_pid_atomic(pid_file):
@@ -755,6 +861,62 @@ def test_setup_process_tree_is_reaped_when_interrupted(tmp_path, monkeypatch):
                         proc.kill()
 
 
+def _child_wait_and_cleanup(ready_path: str, cleaned_path: str) -> None:
+    try:
+        with open(ready_path, "w", encoding="utf-8") as fh:
+            fh.write("ready")
+        time.sleep(60)
+    finally:
+        with open(cleaned_path, "w", encoding="utf-8") as fh:
+            fh.write("cleaned")
+
+
+def _parent_run_in_child(ready_path: str, cleaned_path: str, done_path: str) -> None:
+    # Restore Python's default SIGINT handler in case pytest started under a
+    # background shell where SIGINT is ignored (matching test_launcher).
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        checkpoint_case.run_in_child(_child_wait_and_cleanup, ready_path, cleaned_path)
+    except KeyboardInterrupt:
+        with open(done_path, "w", encoding="utf-8") as fh:
+            fh.write("KeyboardInterrupt")
+
+
+@pytest.mark.timeout(60)
+def test_run_in_child_runs_child_cleanup_on_parent_interrupt(tmp_path):
+    ready = tmp_path / "ready"
+    cleaned = tmp_path / "cleaned"
+    done = tmp_path / "done"
+    ctx = mp.get_context("spawn")
+    parent = ctx.Process(
+        target=_parent_run_in_child, args=(str(ready), str(cleaned), str(done))
+    )
+    parent.start()
+    try:
+        deadline = time.monotonic() + 30.0
+        while not ready.exists():
+            assert parent.is_alive(), f"parent exited early with {parent.exitcode}"
+            assert time.monotonic() < deadline, "child never became ready"
+            time.sleep(0.02)
+        assert parent.pid is not None
+        os.kill(parent.pid, signal.SIGINT)
+        parent.join(timeout=30.0)
+        assert not parent.is_alive()
+    finally:
+        if parent.is_alive():
+            try:
+                proc = psutil.Process(parent.pid)
+                for target in proc.children(recursive=True) + [proc]:
+                    with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                        if target.is_running():
+                            target.kill()
+            except psutil.NoSuchProcess:
+                pass
+            parent.join(timeout=10.0)
+    assert done.read_text(encoding="utf-8") == "KeyboardInterrupt"
+    assert cleaned.exists()
+
+
 def test_multinode_leader_creates_deterministic_bucket_and_publishes(monkeypatch):
     from gcsfs.tests.perf.subsystembenchmarks._common import nodes
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (
@@ -825,7 +987,7 @@ def test_multinode_leader_creates_deterministic_bucket_and_publishes(monkeypatch
     bench1 = _Bench()
     driver1 = _LeaderDriver(window=(1000.0, 1050.0), resource_metrics=snap)
     checkpoint_case.run_checkpoint_case(
-        bench1, _Monitor(), _params(name="mn-case"), driver1
+        bench1, _Monitor(), _params(name="mn-case", rounds=1), driver1
     )
 
     assert len(bucket_calls) == 1
@@ -845,7 +1007,7 @@ def test_multinode_leader_creates_deterministic_bucket_and_publishes(monkeypatch
     bench2 = _Bench()
     driver2 = _LeaderDriver(window=None, resource_metrics=None)
     checkpoint_case.run_checkpoint_case(
-        bench2, _Monitor(), _params(name="mn-case"), driver2
+        bench2, _Monitor(), _params(name="mn-case", rounds=1), driver2
     )
 
     assert bench2.extra_info["memory_usage_peak_bytes"] == int(_Monitor.max_mem)
@@ -988,7 +1150,7 @@ def test_load_rows_omit_parallel_upload(tmp_path, monkeypatch):
     bench = _run_case_with_500_byte_checkpoint(
         tmp_path,
         monkeypatch,
-        _params(scenario="checkpoint_read"),
+        _params(scenario="checkpoint_read", rounds=1),
         _FakeReadDriver(durations=[1.0]),
     )
     assert "parallel_upload" not in bench.extra_info
