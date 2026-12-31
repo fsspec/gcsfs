@@ -1,4 +1,7 @@
-# CPU-only torch pin used by Cloud Build CPU VMs and GitHub CI.
-# GPU/TPU images preinstall torch with accelerator support, so group requirements
-# files exclude torch to avoid overwriting the preinstalled build.
+# CPU-only torch pin used by Cloud Build CPU VMs (setup.sh, run-ci.sh),
+# Cloud Build GKE case-listing venvs (gke-run.sh), and GitHub CI.
+# Pre-install with --no-deps --index-url https://download.pytorch.org/whl/cpu
+# so Linux hosts skip ~3 GB CUDA wheels while non-torch deps resolve from PyPI.
+# GPU/TPU pod images preinstall torch with accelerator support, so group
+# requirements files exclude torch to avoid overwriting the preinstalled build.
 torch==2.15.0
