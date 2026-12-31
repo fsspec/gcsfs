@@ -46,7 +46,8 @@ def create(fs, bucket, zone):
     try:
         fs.call(
             "POST",
-            f"b/{bucket}/rapidCaches",
+            "b/{}/rapidCaches",
+            bucket,
             json={
                 "zone": zone,
                 "cacheType": "rapid-cache-ultra",
@@ -62,7 +63,7 @@ def create(fs, bucket, zone):
 def disable(fs, bucket, zone):
     """Best-effort disable of the RCU cache of bucket in zone."""
     try:
-        fs.call("POST", f"b/{bucket}/rapidCaches/{zone}/disable", json_out=True)
+        fs.call("POST", "b/{}/rapidCaches/{}/disable", bucket, zone, json_out=True)
     except Exception as exc:
         logging.warning(
             "could not disable the RCU cache on bucket %s (%s): %s", bucket, zone, exc
@@ -153,6 +154,31 @@ def assert_storage_class(prefix, bucket_type):
         )
 
 
+def warm_read_objects(fs, sizes):
+    """Read up to ``_WARM_READ_BYTES`` of each non-empty object concurrently.
+
+    Returns the number of non-empty objects read.
+    """
+    non_empty = [(path, size) for path, size in sizes.items() if size > 0]
+    if not non_empty:
+        return 0
+
+    def _warm_one(item):
+        path, size = item
+        fs.cat_file(path, start=0, end=min(size, _WARM_READ_BYTES))
+
+    with concurrent.futures.ThreadPoolExecutor(min(32, len(non_empty))) as pool:
+        list(pool.map(_warm_one, non_empty))
+    return len(non_empty)
+
+
+def warmup_settle_seconds(total_bytes, override=None):
+    """Return seconds to sleep for RCU cache admission after warm-up reads."""
+    if override is not None and override != "":
+        return float(override)
+    return 120.0 + 1.5 * total_bytes / 2**30
+
+
 def warm_if_needed(prefix, bucket_type, *, sleep=time.sleep):
     """For ``*_rcu_warm``, get every object under prefix admitted to the cache.
 
@@ -176,18 +202,15 @@ def warm_if_needed(prefix, bucket_type, *, sleep=time.sleep):
         }
         if not sizes:
             raise RuntimeError(f"no objects found to warm under {prefix!r}")
-        with concurrent.futures.ThreadPoolExecutor(min(32, len(sizes))) as pool:
-            reads = [
-                pool.submit(fs.cat_file, name, 0, min(size, _WARM_READ_BYTES))
-                for name, size in sizes.items()
-            ]
-            for read in reads:
-                read.result()
+        read_count = warm_read_objects(fs, sizes)
     finally:
         _close(fs)
-    override = os.environ.get("GCSFS_SUBSYSTEM_RCU_WARM_SETTLE_SECONDS")
-    settle = float(override) if override else 120 + 1.5 * sum(sizes.values()) / 2**30
-    logging.info(
-        "read %d objects under %s; settling %.0f s", len(sizes), prefix, settle
+    settle = warmup_settle_seconds(
+        sum(sizes.values()),
+        os.environ.get("GCSFS_SUBSYSTEM_RCU_WARM_SETTLE_SECONDS"),
     )
-    sleep(settle)
+    if read_count and settle > 0:
+        logging.info(
+            "read %d objects under %s; settling %.0f s", read_count, prefix, settle
+        )
+        sleep(settle)

@@ -36,8 +36,8 @@ class _ApiFS:
         self.calls = []
         self.error = error
 
-    def call(self, method, path, *, json=None, json_out=False):
-        self.calls.append((method, path, json))
+    def call(self, method, path, *args, json=None, json_out=False):
+        self.calls.append((method, path, args, json))
         if self.error is not None:
             raise self.error
         return {}
@@ -49,7 +49,8 @@ def test_create_asks_for_a_rapid_cache_ultra_cache_in_the_zone():
     assert fs.calls == [
         (
             "POST",
-            "b/bkt/rapidCaches",
+            "b/{}/rapidCaches",
+            ("bkt",),
             {
                 "zone": "us-central1-c",
                 "cacheType": "rapid-cache-ultra",
@@ -76,7 +77,9 @@ def test_create_raises_other_errors():
 def test_disable_posts_the_disable_and_never_raises():
     fs = _ApiFS()
     rcu.disable(fs, "bkt", "us-central1-c")
-    assert fs.calls == [("POST", "b/bkt/rapidCaches/us-central1-c/disable", None)]
+    assert fs.calls == [
+        ("POST", "b/{}/rapidCaches/{}/disable", ("bkt", "us-central1-c"), None)
+    ]
     rcu.disable(_ApiFS(HttpError({"code": 503, "message": "x"})), "bkt", "zone")
 
 
@@ -331,19 +334,21 @@ def url_to_fs(monkeypatch):
 
 
 def test_warm_if_needed_reads_one_mib_of_each_object_then_settles(
-    url_to_fs, monkeypatch
+    url_to_fs, monkeypatch, caplog
 ):
     monkeypatch.delenv("GCSFS_SUBSYSTEM_RCU_WARM_SETTLE_SECONDS", raising=False)
     url_to_fs.fake = _FakeExtendedGCS(
         {
             "b/case/data/big": (3 * 2**30, "STANDARD"),
             "b/case/data/small": (100, "STANDARD"),
+            "b/case/data/empty": (0, "STANDARD"),
             "b/case/data/": (0, "STANDARD"),
         }
     )
     sleeps = []
 
-    rcu.warm_if_needed(_PREFIX, "standard_rcu_warm", sleep=sleeps.append)
+    with caplog.at_level(logging.INFO):
+        rcu.warm_if_needed(_PREFIX, "standard_rcu_warm", sleep=sleeps.append)
 
     # A fresh instance: a handle opened before admission keeps reading regional
     # storage, so the timed reads must not reuse it.
@@ -355,16 +360,41 @@ def test_warm_if_needed_reads_one_mib_of_each_object_then_settles(
     assert url_to_fs.fake.closed == ["grpc", "session"]
     # 120 s + 1.5 s per staged GiB.
     assert sleeps == [pytest.approx(124.5)]
+    assert any(f"read 2 objects under {_PREFIX}" in r.message for r in caplog.records)
 
 
-def test_warm_if_needed_settle_can_be_overridden(url_to_fs, monkeypatch):
-    monkeypatch.setenv("GCSFS_SUBSYSTEM_RCU_WARM_SETTLE_SECONDS", "5")
+@pytest.mark.parametrize(
+    "override, expected",
+    [("5", [5.0]), ("0", []), ("-5", []), ("", [pytest.approx(121.5)])],
+)
+def test_warm_if_needed_settle_can_be_overridden(
+    url_to_fs, monkeypatch, caplog, override, expected
+):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_RCU_WARM_SETTLE_SECONDS", override)
     url_to_fs.fake = _FakeExtendedGCS({"b/case/data/a": (2**30, "STANDARD")})
     sleeps = []
 
-    rcu.warm_if_needed(_PREFIX, "hns_rcu_warm", sleep=sleeps.append)
+    with caplog.at_level(logging.INFO):
+        rcu.warm_if_needed(_PREFIX, "hns_rcu_warm", sleep=sleeps.append)
 
-    assert sleeps == [5.0]
+    assert sleeps == expected
+    assert any("settling" in r.message for r in caplog.records) is bool(expected)
+
+
+def test_warm_if_needed_skips_reads_when_all_objects_are_empty(
+    url_to_fs, monkeypatch, caplog
+):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_RCU_WARM_SETTLE_SECONDS", raising=False)
+    url_to_fs.fake = _FakeExtendedGCS({"b/case/data/empty": (0, "STANDARD")})
+    sleeps = []
+
+    with caplog.at_level(logging.INFO):
+        rcu.warm_if_needed(_PREFIX, "standard_rcu_warm", sleep=sleeps.append)
+
+    assert url_to_fs.fake.reads == []
+    assert url_to_fs.fake.closed == ["grpc", "session"]
+    assert sleeps == []
+    assert not any("settling" in r.message for r in caplog.records)
 
 
 def test_warm_if_needed_closes_its_instance_when_a_read_fails(url_to_fs):

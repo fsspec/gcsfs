@@ -36,8 +36,8 @@ class _FakeFS:
     def rmdir(self, name):
         self.rmdirs.append(name)
 
-    def call(self, method, path, *, json=None, json_out=False):
-        self.api_calls.append((method, path, json))
+    def call(self, method, path, *args, json=None, json_out=False):
+        self.api_calls.append((method, path, args, json))
         return {"state": "RUNNING"}
 
 
@@ -254,12 +254,19 @@ def test_case_bucket_creates_waits_and_disables_rapid_cache():
         assert (
             "POST",
             f"b/{name}/anywhereCaches",
+            (),
             {"zone": "us-central1-a", "ingestOnWrite": True},
         ) in fs.api_calls
-        assert ("GET", f"b/{name}/anywhereCaches/us-central1-a", None) in fs.api_calls
+        assert (
+            "GET",
+            f"b/{name}/anywhereCaches/us-central1-a",
+            (),
+            None,
+        ) in fs.api_calls
     assert (
         "POST",
         f"b/{name}/anywhereCaches/us-central1-a/disable",
+        (),
         None,
     ) in fs.api_calls
     assert fs.removed == [f"{name}/"]
@@ -304,7 +311,8 @@ def test_rcu_case_creates_its_cache_and_disables_it_on_the_way_out(monkeypatch):
             assert fs.api_calls == [
                 (
                     "POST",
-                    f"b/{name}/rapidCaches",
+                    "b/{}/rapidCaches",
+                    (name,),
                     {
                         "zone": "us-central1-c",
                         "cacheType": "rapid-cache-ultra",
@@ -316,7 +324,7 @@ def test_rcu_case_creates_its_cache_and_disables_it_on_the_way_out(monkeypatch):
             assert waits == [(name, "standard_rcu_warm", "proj")]
             raise RuntimeError("boom")
     assert fs.api_calls[1:] == [
-        ("POST", f"b/{name}/rapidCaches/us-central1-c/disable", None)
+        ("POST", "b/{}/rapidCaches/{}/disable", (name, "us-central1-c"), None)
     ]
     assert fs.removed == [f"{name}/"]
     assert fs.rmdirs == [name]
