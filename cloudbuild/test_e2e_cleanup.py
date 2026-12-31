@@ -8,15 +8,20 @@ from pathlib import Path
 
 import pytest
 
+from gcsfs.tests.perf._common.cloudbuild_helpers import (
+    CLOUDBUILD_BUILTINS,
+    assert_valid_cloudbuild_substitutions,
+    install_bin,
+    load_yaml,
+)
+
 CLOUDBUILD_DIR = Path(__file__).resolve().parent
 E2E_CONFIG = CLOUDBUILD_DIR / "e2e-tests-cloudbuild.yaml"
 CLEANUP_SCRIPT = CLOUDBUILD_DIR / "cleanup.sh"
 
 
 def _load_e2e_config():
-    import yaml
-
-    return yaml.safe_load(E2E_CONFIG.read_text())
+    return load_yaml(E2E_CONFIG)
 
 
 # wait_for_free_slot in cleanup.sh relies on `wait -n -p`, added in Bash 5.1.
@@ -81,11 +86,7 @@ exit 0
 @pytest.fixture
 def cleanup_env(tmp_path):
     """Build an isolated environment with a stubbed gcloud binary on PATH."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    gcloud_stub = bin_dir / "gcloud"
-    gcloud_stub.write_text(GCLOUD_STUB)
-    gcloud_stub.chmod(0o755)
+    bin_dir = install_bin(tmp_path, "gcloud", GCLOUD_STUB)
     return {
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -146,58 +147,18 @@ def test_e2e_cloudbuild_substitutions_avoid_double_dollar_escapes():
 
 def test_e2e_cloudbuild_fields_only_reference_known_substitutions():
     config = _load_e2e_config()
-    subst_re = re.compile(r"\$\$|\$(?:\{([A-Z_][A-Z0-9_]*)\}|([A-Z_][A-Z0-9_]*))")
-    builtin_substitutions = {
-        "PROJECT_ID",
-        "PROJECT_NUMBER",
-        "BUILD_ID",
-        "LOCATION",
-        "COMMIT_SHA",
-        "SHORT_SHA",
-        "REPO_NAME",
-        "REPO_FULL_NAME",
-        "BRANCH_NAME",
-        "TAG_NAME",
-        "REVISION_ID",
-        "TRIGGER_NAME",
-        "TRIGGER_BUILD_CONFIG_PATH",
-        "SERVICE_ACCOUNT_EMAIL",
-        "SERVICE_ACCOUNT",
-    }
     # Supplied by triggers or --substitutions without a default in this YAML.
     external_substitutions = {
         "_GCSFS_KEY_NAME",
         "_GCSFS_KEY_RING_NAME",
         "_ZONAL_VM_SERVICE_ACCOUNT",
     }
+    assert_valid_cloudbuild_substitutions(config, extra_allowed=external_substitutions)
     allowed = (
         set(config.get("substitutions") or {})
-        | builtin_substitutions
+        | CLOUDBUILD_BUILTINS
         | external_substitutions
     )
-    fields = []
-    for step in config["steps"]:
-        step_id = step.get("id", "<unnamed>")
-        # Check all step fields Cloud Build substitutes (script does not undergo
-        # template substitution and receives substitutions via env instead).
-        for field in ("name", "entrypoint", "dir"):
-            if step.get(field) is not None:
-                fields.append((f"step {step_id!r} {field}", str(step[field])))
-        for arg in step.get("args") or []:
-            fields.append((f"step {step_id!r} arg", str(arg)))
-        for env in step.get("env") or []:
-            fields.append((f"step {step_id!r} env", str(env)))
-    pool_name = ((config.get("options") or {}).get("pool") or {}).get("name")
-    if pool_name is not None:
-        fields.append(("options.pool.name", str(pool_name)))
-
-    for label, text in fields:
-        for match in subst_re.finditer(text):
-            name = match.group(1) or match.group(2)
-            if name:
-                assert (
-                    name in allowed
-                ), f"{label} has unknown Cloud Build substitution {name!r}"
 
     # dynamic_substitutions expands braced ${...} refs anywhere and unbraced
     # $VAR at the start of a value, turning unknown names into empty strings.

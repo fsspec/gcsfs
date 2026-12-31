@@ -16,9 +16,18 @@ from pathlib import Path
 import pytest
 import yaml
 
+from gcsfs.tests.perf._common.cloudbuild_helpers import (
+    CLOUDBUILD_BUILTINS,
+    REPO_ROOT,
+    load_yaml,
+    render_cloudbuild,
+    write_exe,
+)
+
 from .test_rcu_scripts import GCLOUD_STUB, HELM_STUB
 
-REPO = Path(__file__).resolve().parents[4]
+REPO = REPO_ROOT
+
 PIPELINE_YAML = REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"
 LIB_SH = REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh"
 LIGHTNING_CHART = (
@@ -173,7 +182,6 @@ def _stub(body):
 def env(tmp_path):
     """Stub plumbing plus default substitution and build vars."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     for name, body in {
         "gcloud": GCLOUD_KUBECONFIG_STUB,
         "kubectl": KUBECTL_SEQ_STUB,
@@ -181,9 +189,7 @@ def env(tmp_path):
         "date": DATE_STUB,
         "sleep": _stub('echo "sleep $*" >> "$STUB_LOG"'),
     }.items():
-        stub = bin_dir / name
-        stub.write_text(body)
-        stub.chmod(0o755)
+        write_exe(bin_dir / name, body)
 
     tmp_dir = tmp_path / "tmp"
     tmp_dir.mkdir()
@@ -1199,23 +1205,26 @@ def test_wait_for_jobset_fast_readmission_anchors_to_eviction_poll(env, tmp_path
 
 
 def _load_pipeline():
-    return yaml.safe_load(PIPELINE_YAML.read_text())
+    return load_yaml(PIPELINE_YAML)
 
 
 def _run_step(step_id, env, **overrides):
     pipeline = _load_pipeline()
     steps = {s["id"]: s for s in pipeline["steps"]}
     step = steps[step_id]
-    values = {**pipeline.get("substitutions", {}), **env, **overrides}
+    values = {
+        **dict.fromkeys(CLOUDBUILD_BUILTINS, ""),
+        **pipeline.get("substitutions", {}),
+        **env,
+        **overrides,
+    }
     log = Path(values["STUB_LOG"])
     before = len(log.read_text().splitlines()) if log.exists() else 0
     run_env = {k: values[k] for k in PLUMBING if k in values}
     run_env.update({k: v for k, v in values.items() if k.startswith("STUB_")})
     for entry in step.get("env", []):
         name, template = entry.split("=", 1)
-        run_env[name] = re.sub(
-            r"\$\{(\w+)\}", lambda m: values.get(m.group(1), ""), template
-        )
+        run_env[name] = render_cloudbuild(template, values)
     proc = subprocess.run(
         ["bash", *step["args"]],
         cwd=REPO,
@@ -1870,10 +1879,10 @@ def test_scrape_uses_cluster_project_and_gpu_workload_name(
     env, tmp_path, workload, accelerator, parser_mod, expected_workload_name, node_names
 ):
     bin_dir = Path(env["PATH"].split(":", 1)[0])
-    (bin_dir / "python3").write_text(
-        '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n'
+    write_exe(
+        bin_dir / "python3",
+        '#!/usr/bin/env bash\necho "python3 $*" >> "$STUB_LOG"\n',
     )
-    (bin_dir / "python3").chmod(0o755)
     (tmp_path / "start_time.txt").write_text("2026-12-15T00:00:00Z")
     (tmp_path / "end_time.txt").write_text("2026-12-15T01:00:00Z")
     Path(env["BUILD_VARS_FILE"]).write_text(

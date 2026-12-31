@@ -11,9 +11,16 @@ import time
 import pytest
 import yaml
 
-_REPO_ROOT = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "..")
+from gcsfs.tests.perf._common.cloudbuild_helpers import (
+    REPO_ROOT,
+    clean_env,
+    install_bin,
+    load_yaml,
+    write_exe,
 )
+
+_REPO_ROOT = REPO_ROOT
+
 _CHART_DIR = os.path.join(_REPO_ROOT, "cloudbuild", "subsystembenchmarks", "helm_chart")
 _LAUNCHER = os.path.join(_CHART_DIR, "launcher.sh")
 _RUN_GKE = os.path.join(
@@ -385,7 +392,7 @@ def test_chart_caps_ingest_threads_on_pods(args, expected):
 
 
 def test_chart_defaults_to_upstream_gcsfs_repo():
-    values = yaml.safe_load(open(os.path.join(_CHART_DIR, "values.yaml")))
+    values = load_yaml(os.path.join(_CHART_DIR, "values.yaml"))
     assert values["gcsfsRepo"] == "https://github.com/fsspec/gcsfs.git"
     for knob in ("rdzvPort", "network", "pinZone"):
         assert knob not in values, knob
@@ -400,18 +407,9 @@ def test_chart_defaults_to_upstream_gcsfs_repo():
 # --------------------------------------------------------------------------
 
 
-def _fake_bin(tmp_path, name, body):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    path = bin_dir / name
-    path.write_text("#!/usr/bin/env bash\n" + body)
-    path.chmod(0o755)
-    return bin_dir
-
-
 def test_launcher_tpu_slice_env_uses_four_dim_topology(tmp_path):
     seen = tmp_path / "seen.txt"
-    bin_dir = _fake_bin(
+    bin_dir = install_bin(
         tmp_path,
         "python3",
         f"""if [[ "$1" == "-m" && "$2" == "torch.tpu.distributed" ]]; then
@@ -459,7 +457,7 @@ exec "{sys.executable}" "$@"
 def test_launcher_gpu_leaves_nccl_env_to_node_and_image(tmp_path):
     """NCCL comes from the node (/usr/local/nvidia) and the image's gcp plugins."""
     seen = tmp_path / "seen.txt"
-    bin_dir = _fake_bin(
+    bin_dir = install_bin(
         tmp_path,
         "python3",
         f'echo "LD=${{LD_LIBRARY_PATH-unset}} CONF=${{NCCL_CONF_FILE-unset}}" > "{seen}"\nexit 3\n',
@@ -545,7 +543,7 @@ def test_launcher_forwards_sigterm_as_sigint_to_benchmark_group(tmp_path):
 def test_launcher_sigterm_during_setup_exits_before_benchmark(tmp_path):
     """Pod deletion during checkout/pip must not go on to create a case bucket."""
     calls = tmp_path / "python_calls.txt"
-    bin_dir = _fake_bin(
+    bin_dir = install_bin(
         tmp_path,
         "python3",
         f'echo "$*" >> "{calls}"\nsleep 2\n',
@@ -589,7 +587,7 @@ def test_launcher_run_forwarding_signals_restores_caller_trap():
 
 
 def test_launcher_rejects_unknown_accelerator(tmp_path):
-    bin_dir = _fake_bin(tmp_path, "python3", "exit 0\n")
+    bin_dir = install_bin(tmp_path, "python3", "exit 0\n")
     env = dict(
         os.environ,
         PATH=f"{bin_dir}:{os.environ['PATH']}",
@@ -610,8 +608,7 @@ def _launcher_run_args(**pod_env):
     block = text[text.index("RUN_ARGS=(\n") : text.index("RUN_RC=0\n")]
     proc = subprocess.run(
         ["bash", "-c", f'set -euo pipefail\n{block}printf "%s\\n" "${{RUN_ARGS[@]}}"'],
-        env=dict(
-            PATH=os.environ["PATH"],
+        env=clean_env(
             DEVICE_FLAG="cuda",
             SSB_GROUP="checkpointing/pytorch_lightning",
             SSB_BUCKET_PREFIX="ssb-gpu-abcd1234",
@@ -690,7 +687,7 @@ def test_launcher_requirements_override_exports_normalized_override(tmp_path):
     pip_log = tmp_path / "pip.log"
     constraint_file = tmp_path / "constraints.txt"
     constraint_file.write_text("torch==2.15.0\n")
-    bin_dir = _fake_bin(
+    bin_dir = install_bin(
         tmp_path, "pip", f'echo "${{PIP_CONSTRAINT:-}}|$*" >> "{pip_log}"\n'
     )
     proc = subprocess.run(
@@ -883,15 +880,14 @@ def _stub_env(tmp_path, cases=None, **extra):
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
     (state / "installed").touch()
-    _fake_bin(tmp_path, "helm", _HELM_STUB)
-    bin_dir = _fake_bin(tmp_path, "kubectl", _KUBECTL_STUB)
+    install_bin(tmp_path, "helm", _HELM_STUB)
+    bin_dir = install_bin(tmp_path, "kubectl", _KUBECTL_STUB)
     list_log = state / "list_args.txt"
-    stub_py = state / "stub_python.sh"
-    stub_py.write_text(
+    stub_py = write_exe(
+        state / "stub_python.sh",
         f'#!/usr/bin/env bash\necho "$@" > "{list_log}"\n'
-        f"printf '%s\\n' {shlex.quote(cases or _cases_json(1))}\n"
+        f"printf '%s\\n' {shlex.quote(cases or _cases_json(1))}\n",
     )
-    stub_py.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k != "HELM_DRIVER"}
     env.update(
         PATH=f"{bin_dir}:{os.environ['PATH']}",
@@ -1151,9 +1147,10 @@ def test_run_gke_fails_on_empty_or_unparseable_plan(tmp_path, stdout):
 
 def test_run_gke_fails_when_listing_fails(tmp_path):
     env = _stub_env(tmp_path)
-    failing_py = tmp_path / "failing_python.sh"
-    failing_py.write_text("#!/usr/bin/env bash\necho 'Traceback' >&2\nexit 2\n")
-    failing_py.chmod(0o755)
+    failing_py = write_exe(
+        tmp_path / "failing_python.sh",
+        "#!/usr/bin/env bash\necho 'Traceback' >&2\nexit 2\n",
+    )
     env["SSB_PYTHON"] = str(failing_py)
     proc = subprocess.run(
         ["bash", _RUN_GKE, *_GPU_ARGS, "--group", "dataloading/webdataset"],
@@ -1263,7 +1260,7 @@ def test_run_gke_queues_every_release_before_waiting(tmp_path):
 def test_run_gke_helm_driver_defaults_to_configmap(tmp_path):
     env = _stub_env(tmp_path)
     driver_log = tmp_path / "driver.log"
-    _fake_bin(
+    install_bin(
         tmp_path,
         "helm",
         f'echo "$1:$HELM_DRIVER" >> "{driver_log}"\n' + _HELM_STUB,
