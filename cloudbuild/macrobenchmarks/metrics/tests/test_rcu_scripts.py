@@ -18,6 +18,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from gcsfs.tests.perf._common import helm_test_utils as htu
+
 from .test_create_cluster import firewall_rule_rows
 
 REPO = Path(__file__).resolve().parents[4]
@@ -1394,7 +1396,6 @@ def test_workload_releases_pass_requirements_via_set_literal(env, step):
     assert "--set workload.requirements=" not in install
 
 
-@pytest.mark.skipif(shutil.which("helm") is None, reason="needs helm")
 def test_shared_workload_helm_args_preserves_comma_requirements_with_helm():
     comma_reqs = "google-adk[fsspec,eval]==2.15.1 gcsfs>=2026.9.0,<2027"
     chart = (
@@ -1425,24 +1426,22 @@ def test_shared_workload_helm_args_preserves_comma_requirements_with_helm():
             "bash",
             "-c",
             (
-                "source cloudbuild/macrobenchmarks/scripts/lib.sh "
-                "&& shared_workload_helm_args "
-                '&& helm template test "$1" -f "$1/values_base.yaml" '
-                '"${SHARED_HELM_ARGS[@]}"'
+                "set -e\n"
+                "source cloudbuild/macrobenchmarks/scripts/lib.sh\n"
+                "shared_workload_helm_args\n"
+                'if (( ${#SHARED_HELM_ARGS[@]} )); then printf "%s\\0" "${SHARED_HELM_ARGS[@]}"; fi'
             ),
-            "_",
-            str(chart),
         ],
         cwd=REPO,
         env=helm_env,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    docs = [doc for doc in yaml.safe_load_all(proc.stdout) if doc]
-    (jobset,) = [doc for doc in docs if doc["kind"] == "JobSet"]
-    container = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"][
-        "spec"
-    ]["containers"][0]
-    env_map = {item["name"]: item.get("value") for item in container["env"]}
+    helm_args = proc.stdout.split("\0")[:-1]
+    docs = htu.render(
+        chart, "test", values_files=("values_base.yaml",), extra_args=helm_args
+    )
+    env_map = htu.container_env(htu.container(htu.jobset(docs)))
     assert env_map["REQUIREMENTS"] == comma_reqs

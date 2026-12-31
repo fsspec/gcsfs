@@ -1,11 +1,10 @@
 import importlib.util
 import logging
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
+
+from gcsfs.tests.perf._common import helm_test_utils as htu
 
 MODULE_PATH = Path(__file__).parents[1] / "helm_chart" / "metric_logging.py"
 CHART_PATH = MODULE_PATH.parent
@@ -60,37 +59,14 @@ def test_tiny_metric_values_stay_regex_parseable(tmp_path):
 
 
 def test_helm_chart_mounts_metric_logging_module():
-    helm = shutil.which("helm")
-    if helm is None:
-        pytest.skip("helm is required to render the workload chart")
-    rendered = subprocess.run(
-        [
-            helm,
-            "template",
-            "ray-metrics-test",
-            str(CHART_PATH),
-            "-f",
-            str(CHART_PATH / "values_base.yaml"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    resources = list(yaml.safe_load_all(rendered))
-    config_map = next(
-        resource
-        for resource in resources
-        if resource.get("kind") == "ConfigMap"
-        and resource["metadata"]["name"].endswith("-config")
+    resources = htu.render(
+        CHART_PATH, "ray-metrics-test", values_files=("values_base.yaml",)
     )
-    jobset = next(
-        resource for resource in resources if resource.get("kind") == "JobSet"
-    )
+    config_map = htu.config_map(resources, "-config")
+    jobset = htu.jobset(resources)
 
     compile(config_map["data"]["metric_logging.py"], "metric_logging.py", "exec")
-    items = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"][
-        "volumes"
-    ][0]["configMap"]["items"]
+    items = htu.pod_spec(jobset)["volumes"][0]["configMap"]["items"]
     assert {"key": "metric_logging.py", "path": "metric_logging.py"} in items
 
 

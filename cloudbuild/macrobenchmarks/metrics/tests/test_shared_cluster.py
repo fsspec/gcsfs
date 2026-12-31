@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from gcsfs.tests.perf._common import helm_test_utils as htu
+
 from .test_rcu_scripts import GCLOUD_STUB, HELM_STUB
 
 REPO = Path(__file__).resolve().parents[4]
@@ -262,22 +264,11 @@ def _failures(env):
 
 
 def _render_jobset(chart, helm_args):
-    helm = shutil.which("helm")
-    if not helm:
-        pytest.skip("helm binary not available")
-    cmd = [
-        helm,
-        "template",
-        "rel-test",
-        str(chart),
-        "-f",
-        str(chart / "values_base.yaml"),
-        *helm_args,
-    ]
-    rendered = subprocess.run(
-        cmd, check=True, capture_output=True, text=True, timeout=60
-    ).stdout
-    return next(d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "JobSet")
+    return htu.jobset(
+        htu.render(
+            chart, "rel-test", values_files=("values_base.yaml",), extra_args=helm_args
+        )
+    )
 
 
 def _render_lightning_jobset(helm_args):

@@ -1,11 +1,9 @@
 """Checks for the adk-agent Helm chart and launcher that need no ADK install."""
 
-import shutil
 import subprocess
 from pathlib import Path
 
-import pytest
-import yaml
+from gcsfs.tests.perf._common import helm_test_utils as htu
 
 HELM_CHART_DIR = Path(__file__).resolve().parents[1] / "helm_chart"
 REQUEST_COUNTER = (
@@ -14,23 +12,12 @@ REQUEST_COUNTER = (
 
 
 def _render(*sets: str) -> list:
-    helm_bin = shutil.which("helm")
-    if not helm_bin:
-        pytest.skip("helm binary not available")
-    command = [
-        helm_bin,
-        "template",
+    return htu.render(
+        HELM_CHART_DIR,
         "buildid-test",
-        str(HELM_CHART_DIR),
-        "-f",
-        str(HELM_CHART_DIR / "values_base.yaml"),
-    ]
-    for value in sets:
-        command += ["--set-literal", value]
-    rendered = subprocess.run(
-        command, check=True, capture_output=True, text=True
-    ).stdout
-    return [doc for doc in yaml.safe_load_all(rendered) if doc]
+        values_files=("values_base.yaml",),
+        set_literal=sets,
+    )
 
 
 def test_request_counter_is_the_microbenchmark_module():
@@ -50,11 +37,7 @@ def test_chart_ships_the_driver_and_passes_the_scenario():
         "gcsfs.ckptWritePath=gs://ckpt-bucket/checkpoints",
     )
 
-    config = next(
-        r
-        for r in resources
-        if r["kind"] == "ConfigMap" and r["metadata"]["name"].endswith("-config")
-    )
+    config = htu.config_map(resources, "-config")
     assert config["data"]["adk_bench.py"].strip() == (
         (HELM_CHART_DIR / "adk_bench.py").read_text().strip()
     )
@@ -64,14 +47,14 @@ def test_chart_ships_the_driver_and_passes_the_scenario():
     assert config["data"]["requirements.txt"].strip() == (
         (HELM_CHART_DIR / "requirements.txt").read_text().strip()
     )
-    jobset = next(r for r in resources if r["kind"] == "JobSet")
-    job = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
+    jobset = htu.jobset(resources)
+    job = htu.job_spec(jobset)
     assert job["parallelism"] == 1
     assert job["template"]["spec"]["nodeSelector"] == {
         "cloud.google.com/gke-nodepool": "c4-standard-48"
     }
-    (container,) = job["template"]["spec"]["containers"]
-    env = {item["name"]: item.get("value") for item in container["env"]}
+    container = htu.container(jobset)
+    env = htu.container_env(container)
     assert env["SCENARIO"] == "hitl-handoff"
     assert env["REQUIREMENTS"] == "google-adk[fsspec,eval]==9.9.9 gcsfs>=2026.9.0,<2027"
     assert "ADK_REQUIREMENTS" not in env

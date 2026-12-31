@@ -13,7 +13,6 @@ import importlib.metadata
 import logging
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -22,6 +21,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from gcsfs.tests.perf._common import helm_test_utils as htu
 
 HELM_CHART_DIR = Path(__file__).resolve().parents[1] / "helm_chart"
 LAUNCHER = HELM_CHART_DIR / "launcher.sh"
@@ -36,35 +37,20 @@ TPU_REQUIRED_SETS = (
 )
 
 
-def _helm_bin() -> str:
-    helm_bin = shutil.which("helm") or os.environ.get("HELM_BIN", "")
-    if not helm_bin or not os.path.isfile(helm_bin):
-        pytest.skip("helm binary not available")
-    return helm_bin
-
-
 def _render_raw(
     *sets: str,
     release: str = "tt-llama70b",
     values_files: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
-    cmd = [
-        _helm_bin(),
-        "template",
+    return htu.render_raw(
+        HELM_CHART_DIR,
         release,
-        str(HELM_CHART_DIR),
-        "-f",
-        str(HELM_CHART_DIR / "values_base.yaml"),
-    ]
-    for filename in values_files:
-        cmd += ["-f", str(HELM_CHART_DIR / filename)]
-    for value in sets:
-        # "string:key=value" passes the value with --set-string.
-        if value.startswith("string:"):
-            cmd += ["--set-string", value.removeprefix("string:")]
-        else:
-            cmd += ["--set", value]
-    return subprocess.run(cmd, capture_output=True, text=True)
+        values_files=("values_base.yaml", *values_files),
+        set_values=tuple(v for v in sets if not v.startswith("string:")),
+        set_string=tuple(
+            v.removeprefix("string:") for v in sets if v.startswith("string:")
+        ),
+    )
 
 
 def _render(
@@ -72,31 +58,31 @@ def _render(
     release: str = "tt-llama70b",
     values_files: tuple[str, ...] = (),
 ) -> list[dict]:
-    result = _render_raw(*sets, release=release, values_files=values_files)
-    assert result.returncode == 0, result.stderr
-    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
-
-
-def _config_map(resources: list[dict], suffix: str) -> dict:
-    return next(
-        r
-        for r in resources
-        if r.get("kind") == "ConfigMap" and r["metadata"]["name"].endswith(suffix)
+    return htu.render(
+        HELM_CHART_DIR,
+        release,
+        values_files=("values_base.yaml", *values_files),
+        set_values=tuple(v for v in sets if not v.startswith("string:")),
+        set_string=tuple(
+            v.removeprefix("string:") for v in sets if v.startswith("string:")
+        ),
     )
 
 
+def _config_map(resources: list[dict], suffix: str) -> dict:
+    return htu.config_map(resources, suffix)
+
+
 def _pod_spec(resources: list[dict]) -> dict:
-    jobset = next(r for r in resources if r.get("kind") == "JobSet")
-    return jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
+    return htu.pod_spec(htu.jobset(resources))
 
 
 def _container(resources: list[dict]) -> dict:
-    pod = _pod_spec(resources)
-    return next(c for c in pod["containers"] if "command" in c)
+    return htu.container(htu.jobset(resources))
 
 
-def _container_env(resources: list[dict]) -> dict[str, str]:
-    return {e["name"]: e.get("value") for e in _container(resources)["env"]}
+def _container_env(resources: list[dict]) -> dict[str, str | None]:
+    return htu.container_env(_container(resources))
 
 
 class TestHelmChartRendering:
