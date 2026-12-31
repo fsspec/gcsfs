@@ -366,6 +366,29 @@ class TestExtendedGcsFileSystemMv:
             ]
             mocks["info"].assert_has_awaits(expected_info_calls)
 
+    def test_file_mv_into_directory_delegates_to_super_mv(
+        self,
+        gcs_hns,
+        gcs_hns_mocks,
+    ):
+        """Test that a trailing-slash destination is expanded by the parent class."""
+        gcsfs = gcs_hns
+        path1 = f"{TEST_HNS_BUCKET}/dir/file.txt"
+        path2 = f"{TEST_HNS_BUCKET}/dir/"
+        with (
+            gcs_hns_mocks(layouts.STANDARD_HIERARCHICAL, gcsfs) as mocks,
+            mock.patch.object(
+                gcsfs, "_mv_file", new_callable=mock.AsyncMock
+            ) as mock_mv_file,
+        ):
+            mocks["info"].return_value = {"type": "file"}
+
+            gcsfs.mv(path1, path2)
+
+            mock_mv_file.assert_not_called()
+            mocks["control_client"].rename_folder.assert_not_called()
+            mocks["super_mv"].assert_awaited_once_with(path1, path2)
+
     @pytest.mark.parametrize(
         "bucket_type, info_return, path1, path2, reason",
         [

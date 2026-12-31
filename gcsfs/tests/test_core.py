@@ -4777,6 +4777,26 @@ def test_mv_file_raises_error_for_specific_generation(gcs):
         gcs.version_aware = original_version_aware
 
 
+def test_mv_file_same_object_with_source_generation(gcs, monkeypatch):
+    # Moving an old generation onto the live object restores it.
+    monkeypatch.setattr(gcs, "version_aware", True)
+    path = f"{TEST_BUCKET}/file1"
+
+    with mock.patch.object(
+        gcs, "_call", new_callable=mock.AsyncMock, return_value={}
+    ) as mock_call:
+        gcs.mv_file(f"{path}#123456", path)
+
+    mock_call.assert_awaited_once()
+    assert mock_call.await_args.args[1:] == (
+        "b/{}/o/{}/moveTo/o/{}",
+        TEST_BUCKET,
+        "file1",
+        "file1",
+    )
+    assert mock_call.await_args.kwargs["sourceGeneration"] == "123456"
+
+
 def test_cat_file_routing_and_thresholds(gcs, skip_if_grpc_read, monkeypatch):
     monkeypatch.setattr(gcs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 5)
     fn = f"{TEST_BUCKET}/core_routing.txt"
