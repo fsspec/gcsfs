@@ -127,10 +127,7 @@ while read -r name creation_time; do
   AGE=$((CURRENT_TIME - CREATED))
   if is_leaked "$name" "$AGE"; then
     echo "Deleting firewall rules on leaked network $name"
-    FIREWALLS=$(gcloud compute firewall-rules list --project="${PROJECT_ID}" --filter="network=$name" --format="value(name)" | tr '\n' ' ')
-    if [ -n "$FIREWALLS" ]; then
-      gcloud compute firewall-rules delete $FIREWALLS --project="${PROJECT_ID}" --quiet || true
-    fi
+    delete_network_firewalls "$name"
     echo "Deleting leaked VPC network $name"
     gcloud compute networks delete "$name" --project="${PROJECT_ID}" --quiet || true
   fi

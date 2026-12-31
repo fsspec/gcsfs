@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from .test_create_cluster import firewall_rule_rows
+
 REPO = Path(__file__).resolve().parents[4]
 STEP_LIST = yaml.safe_load(
     (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text()
@@ -62,6 +64,8 @@ case "$*" in
     b="${6#gs://}"; [ -n "$STUB_CACHES" ] && printf '%s\n' "${STUB_CACHES//BUCKET/$b}" ;;
   "storage buckets list"*) [ -n "$STUB_BUCKETS" ] && printf '%s\n' "$STUB_BUCKETS" ;;
   "container clusters list"*) [ -n "$STUB_CLUSTERS" ] && printf '%s\n' "$STUB_CLUSTERS" ;;
+  "compute networks list"*) [ -n "$STUB_NETWORKS" ] && printf '%s\n' "$STUB_NETWORKS" ;;
+  "compute firewall-rules list"*) [ -n "$STUB_FIREWALLS" ] && printf '%s\n' "$STUB_FIREWALLS" ;;
   "builds list"*) [ -n "$STUB_ONGOING_BUILDS" ] && printf '%s\n' "$STUB_ONGOING_BUILDS" ;;
   "storage du"*) [ -n "$STUB_DU" ] && printf '%s\n' "$STUB_DU" ;;
   "storage ls"*) [ -n "$STUB_LS" ] && printf '%s\n' "$STUB_LS" ;;
@@ -586,6 +590,40 @@ def test_reaper_deletes_old_run_buckets_and_disables_their_caches(env):
         "gs://pfx-macrobench-checkpoint-aaaaaaaa",
         "gs://pfx-macrobench-dataset-bbbbbbbb",
     ]
+
+
+def test_reaper_filters_firewall_rules_by_exact_network_name(env):
+    old = (datetime.now(timezone.utc) - timedelta(hours=7)).strftime(
+        "%Y-%m-%dT%H:%M:%S+0000"
+    )
+    all_rows, non_matching_rows = firewall_rule_rows("bench-net-12345678")
+    proc, calls = _run_step(
+        "cleanup-leaked-resources",
+        env,
+        _INFRA_PREFIX="bench",
+        STUB_NETWORKS=f"bench-net-12345678\t{old}",
+        STUB_FIREWALLS="\n".join(all_rows),
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    (fw_list,) = _calls(calls, "gcloud compute firewall-rules list")
+    assert "--filter=network~'/networks/bench-net-12345678$'" in fw_list
+    assert "--format=value(name,network)" in fw_list
+    assert _calls(calls, "gcloud compute firewall-rules delete") == [
+        "gcloud compute firewall-rules delete fw-keep-bare fw-keep-url --project=test-project --quiet"
+    ]
+
+    Path(env["STUB_LOG"]).unlink()
+    proc, calls = _run_step(
+        "cleanup-leaked-resources",
+        env,
+        _INFRA_PREFIX="bench",
+        STUB_NETWORKS=f"bench-net-12345678\t{old}",
+        STUB_FIREWALLS="\n".join(non_matching_rows),
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert _calls(calls, "gcloud compute firewall-rules delete") == []
 
 
 # --- rcu-stage / rcu-prepare-reads ----------------------------------------
