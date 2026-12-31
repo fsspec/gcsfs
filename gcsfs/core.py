@@ -1364,7 +1364,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             except OSError:
                 # GET bucket failed, try ls; will have no metadata
                 exists = await self._ls(path)
-                if exists:
+                _, _, path_generation = self.split_path(path)
+                if exists or (path and path_generation is None):
                     out = {"name": path, "size": 0, "type": "directory"}
                 else:
                     raise FileNotFoundError(path)
@@ -2001,34 +2002,6 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 [self._rm_file(f) for f in files], return_exceptions=True, batch_size=5
             )
 
-    def _extract_literal_bucket_paths(self, paths):
-        bucket_paths = []
-        for p in paths:
-            stripped = self._strip_protocol(p)
-            if has_magic(stripped) or stripped.startswith("/"):
-                return []
-            bucket, key, generation = self.split_path(stripped.rstrip("/"))
-            if not (bucket and not key and generation is None):
-                return []
-            if self.version_aware and ("#" in bucket or "generation=" in bucket):
-                return []
-            bucket_paths.append(bucket)
-        return list(dict.fromkeys(bucket_paths))
-
-    async def _expand_empty_literal_buckets(self, paths):
-        candidates = self._extract_literal_bucket_paths(paths)
-        if not candidates:
-            return []
-        empty_buckets = []
-        for bucket in candidates:
-            # Verify the bucket is listable and actually empty before issuing
-            # DELETE, so missing buckets (404) or non-empty buckets are never
-            # misclassified as empty buckets lacking storage.buckets.get.
-            listing = await self._ls(bucket)
-            if not listing:
-                empty_buckets.append(bucket)
-        return empty_buckets
-
     async def _rm(
         self, path, recursive=False, maxdepth=None, batchsize=100, concurrency=None
     ):
@@ -2041,17 +2014,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         _validate_rm_concurrency(concurrency)
         if concurrency is None:
             concurrency = DEFAULT_RM_CONCURRENCY
-        raw_paths = [path] if isinstance(path, (str, os.PathLike)) else list(path)
-        try:
-            paths = await self._expand_path(
-                raw_paths, recursive=recursive, maxdepth=maxdepth
-            )
-        except FileNotFoundError:
-            if not recursive:
-                raise
-            paths = await self._expand_empty_literal_buckets(raw_paths)
-            if not paths:
-                raise
+        paths = await self._expand_path(path, recursive=recursive, maxdepth=maxdepth)
         files = []
         dirs = {}
         for p in paths:
