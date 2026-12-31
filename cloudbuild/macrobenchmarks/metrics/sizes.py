@@ -6,19 +6,43 @@ import tempfile
 from metrics import schema
 
 
-def _split_gs_path(gs_path: str):
-    """(bucket, prefix) for ``gs://bucket[/prefix]`` (scheme optional)."""
-    rest = gs_path[len("gs://") :] if gs_path.startswith("gs://") else gs_path
-    bucket_name, _, prefix = rest.partition("/")
+def strip_gs_scheme(gs_path: str) -> str:
+    """Remove a leading ``gs://`` or ``gcs://`` scheme if present."""
+    for scheme in ("gs://", "gcs://"):
+        if gs_path.startswith(scheme):
+            return gs_path[len(scheme) :]
+    return gs_path
+
+
+def split_gs_path(gs_path: str):
+    """(bucket, prefix) for ``gs://bucket[/prefix]`` or ``gcs://...`` (scheme optional)."""
+    bucket_name, _, prefix = strip_gs_scheme(gs_path).partition("/")
     return bucket_name, prefix
+
+
+def _iter_matching_blobs(storage_client, gs_path: str):
+    """Yield blobs matching ``gs_path`` at a path-segment boundary."""
+    bucket_name, prefix = split_gs_path(gs_path)
+    normalized = prefix.rstrip("/")
+    dir_only = bool(normalized) and prefix.endswith("/")
+    list_prefix = f"{normalized}/" if dir_only else normalized
+    for blob in storage_client.list_blobs(bucket_name, prefix=list_prefix):
+        if dir_only:
+            if blob.name.startswith(list_prefix):
+                yield blob
+        elif (
+            not normalized
+            or blob.name == normalized
+            or blob.name.startswith(normalized + "/")
+        ):
+            yield blob
 
 
 def gcs_du(storage_client, gs_path: str):
     """Sum blob sizes under ``gs_path`` (gs://bucket[/prefix]); None if empty."""
-    bucket_name, prefix = _split_gs_path(gs_path)
     total = 0
     found = False
-    for blob in storage_client.list_blobs(bucket_name, prefix=prefix):
+    for blob in _iter_matching_blobs(storage_client, gs_path):
         total += blob.size or 0
         found = True
     return total if found else None
@@ -46,7 +70,7 @@ def _hf_num_rows(local_dir: str, filename: str) -> int:
     return sum(1 for _ in ds)
 
 
-def _download_and_count(storage_client, blob) -> int:
+def _download_and_count(blob) -> int:
     """Download one shard to a temp dir and count its rows via ``datasets``."""
     with tempfile.TemporaryDirectory() as d:
         name = blob.name.rsplit("/", 1)[-1]
@@ -74,8 +98,7 @@ def dataset_du_and_sample_count(
     largest). Counting is best-effort: on failure ``du`` is still returned and
     only the count is dropped. Both are None when the path holds no objects.
     """
-    bucket_name, prefix = _split_gs_path(gs_path)
-    blobs = list(storage_client.list_blobs(bucket_name, prefix=prefix))
+    blobs = list(_iter_matching_blobs(storage_client, gs_path))
     if not blobs:
         return None, None
     du = sum(b.size or 0 for b in blobs)
@@ -83,7 +106,7 @@ def dataset_du_and_sample_count(
     shard = _largest_shard(blobs)
     if du and shard is not None:
         try:
-            rows = count_shard(storage_client, shard)
+            rows = count_shard(shard)
         except Exception as e:  # noqa: BLE001 - best-effort metric
             print(f"Warning: dataset sample count failed, ratio N/A: {e}")
             rows = None

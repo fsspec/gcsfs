@@ -135,6 +135,21 @@ def test_build_filter_matches_every_pod_of_the_release():
     assert 'resource.labels.pod_name:"buildid-1-workload-"' in filter_string
     for prefix in adk.METRIC_PREFIXES:
         assert f'textPayload:"{prefix}"' in filter_string
+    assert "cluster_name" not in filter_string
+    assert "namespace_name" not in filter_string
+
+    scoped_filter = adk.build_filter(
+        project="proj",
+        run_id="buildid-1",
+        start_time="t0",
+        end_time="t1",
+        cluster_name="c1",
+        namespace="ns1",
+    )
+    assert (
+        'resource.labels.cluster_name="c1" resource.labels.namespace_name="ns1"'
+        in scoped_filter
+    )
 
 
 def _write_raw(tmp_path, entries, system_rows=()):

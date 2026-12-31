@@ -1,5 +1,5 @@
 import pytest
-from metrics.parsers import hf
+from metrics.parsers import common, hf
 
 # Log lines exactly as train_pytorch_lightning.py emits them (the strings whose
 # format these regexes must match). These double as a workload<->parser
@@ -56,17 +56,20 @@ def test_step_metrics_parsed():
     assert row.step_end_time == 0.0  # timestamp of the entry
 
 
-def test_step_metrics_parsed_with_nan_loss():
-    # TorchTitan prints "nan" on rank 0 when PP > 1 puts it off the last stage.
+@pytest.mark.parametrize("loss", ["nan", "inf", "-inf", "+inf", "-0.0000", "-1.2500"])
+def test_step_metrics_parsed_with_special_or_signed_loss(loss):
+    # TorchTitan prints "nan" on rank 0 when PP > 1 puts it off the last stage;
+    # diverged/signed losses must also stay matched by STEP_METRICS_PATTERN.
     parsed = _parse(
         [
-            "Global Rank: 0 | Step: 9 | Loss: nan | Step Time: 0.2500s | "
+            f"Global Rank: 0 | Step: 9 | Loss: {loss} | Step Time: 0.2500s | "
             "Throughput: 20.51 samples/s"
         ]
     )
     assert len(parsed.step_metrics) == 1
     assert parsed.step_metrics[0].step == 9
     assert parsed.step_metrics[0].step_duration == 0.25
+    assert parsed.step_metrics[0].samples_per_second == 20.51
 
 
 def test_checkpoint_write_pairing():
@@ -256,7 +259,7 @@ class _FakeClient:
         )
 
         def _list_log_entries(request):
-            assert request["page_size"] == hf._MAX_PAGE_SIZE
+            assert request["page_size"] == common.MAX_PAGE_SIZE
             fail = self.calls == 0
             self.calls += 1
             return _FakeGapicPager([page1], fail=fail)
@@ -277,7 +280,7 @@ def test_iter_log_entries_retries_on_quota_error():
     )
     client = _FakeClient()
     entries = list(
-        hf.iter_log_entries(client, "test-proj", "some-filter", retry=fast_retry)
+        common.iter_log_entries(client, "test-proj", "some-filter", retry=fast_retry)
     )
 
     assert client.calls == 2

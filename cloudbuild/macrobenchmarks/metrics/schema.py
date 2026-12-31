@@ -51,12 +51,11 @@ class StepMetrics:
 # from the log to compute ``end_time`` where the log carries only a duration.
 @dataclass(kw_only=True)
 class WriteDurationMetrics:
-    checkpoint_step: float
+    checkpoint_step: int
     checkpoint_location: str
     start_time: float
     end_time: float
     global_rank: int = None
-    local_rank: int = None
 
 
 @dataclass(kw_only=True)
@@ -64,22 +63,20 @@ class RestoreDurationMetrics:
     # checkpoint_location is the path that was restored (captured by the parser),
     # so all ranks restoring one checkpoint share it and collapse into a single
     # distributed datapoint, while two distinct restores stay separate.
-    checkpoint_step: float = None
+    checkpoint_step: int = None
     checkpoint_location: str
     start_time: float
     end_time: float
     global_rank: int = None
-    local_rank: int = None
 
 
 @dataclass(kw_only=True)
 class DeleteDurationMetrics:
-    checkpoint_step: float = None
+    checkpoint_step: int = None
     checkpoint_location: str
     start_time: float
     end_time: float
     global_rank: int = None
-    local_rank: int = None
 
 
 @dataclass
@@ -88,7 +85,6 @@ class DataLoadingMetrics:
     epoch_idx: int = None
     accelerator_blocked_time: float = None
     accelerator_blocked_percent: float = None
-    update_timestamp: str = None
 
 
 @dataclass(kw_only=True)

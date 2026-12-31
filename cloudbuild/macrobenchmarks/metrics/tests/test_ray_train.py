@@ -228,7 +228,6 @@ def test_conflicting_duplicate_event_fails():
             "Global Rank: 0 | Step: 1 | Loss: 1.0 | Step Time: 1.0s | "
             "Throughput: 2.0 samples/s trailing-junk"
         ),
-        "unmarked",
     ],
 )
 def test_malformed_metric_records_fail(message):
@@ -237,51 +236,85 @@ def test_malformed_metric_records_fail(message):
 
 
 @pytest.mark.parametrize(
-    "payload,missing_field",
+    "message",
     [
-        ({}, "event"),
+        "",
+        "unmarked",
+        "global rank: 0 | Step: 1",
+        "checkpoint save : unrelated lowercase line",
+    ],
+)
+def test_ignores_unrelated_and_wrong_case_lines(message):
+    assert (
+        parse([ray_train.LogEntry(timestamp=0.0, message=message)])
+        == ray_train.ParsedRawMetrics()
+    )
+
+
+@pytest.mark.parametrize("suffix", ["\n", "\r\n"])
+def test_trailing_newlines_are_stripped_before_fullmatch(suffix):
+    parsed = parse(
+        [
+            ray_train.LogEntry(
+                timestamp=10.0,
+                message=(
+                    "Global Rank: 0 | Step: 1 | Loss: 1.0000 | "
+                    f"Step Time: 1.0s | Throughput: 2.0 samples/s{suffix}"
+                ),
+            )
+        ]
+    )
+    assert len(parsed.step_metrics) == 1
+    assert parsed.step_metrics[0].step == 1
+
+
+@pytest.mark.parametrize("loss", ["nan", "inf", "-inf", "+inf", "-0.0000", "-1.2500"])
+def test_step_metrics_accepts_special_or_signed_loss(loss):
+    parsed = parse(
+        [
+            ray_train.LogEntry(
+                timestamp=10.0,
+                message=(
+                    f"Global Rank: 0 | Step: 1 | Loss: {loss} | "
+                    "Step Time: 1.0s | Throughput: 2.0 samples/s"
+                ),
+            )
+        ]
+    )
+    assert len(parsed.step_metrics) == 1
+    assert parsed.step_metrics[0].step == 1
+    assert parsed.step_metrics[0].step_duration == 1.0
+    assert parsed.step_metrics[0].samples_per_second == 2.0
+
+
+@pytest.mark.parametrize(
+    "message,match",
+    [
+        (None, "unrecognized"),
         (
-            {
-                "event": "step",
-                "duration_s": 1.0,
-                "samples_per_second": 2.0,
-            },
-            "step",
+            "Dataset Build : Rank : 0 : Duration : 1.0 seconds : Path: ",
+            "must be nonempty",
         ),
         (
-            {
-                "event": "step",
-                "step": 1,
-                "samples_per_second": 2.0,
-            },
-            "duration_s",
+            "Global Rank: 0 | Step: 1 | Loss: 1.0 | Step Time: 1.2.3s | "
+            "Throughput: 2.0 samples/s",
+            "invalid numeric",
         ),
         (
-            {
-                "event": "dataset_build",
-                "global_rank": 0,
-                "duration_s": 1.0,
-            },
-            "dataset_path",
+            "Finished restoring checkpoint : Rank : 0 : Duration: 1.2.3 seconds : "
+            "End Time: 2.0 seconds : Path: gs://bucket/checkpoint",
+            "invalid numeric",
         ),
         (
-            {
-                "event": "checkpoint_deleted",
-                "checkpoint_step": 1,
-                "checkpoint_location": "gs://bucket/checkpoint",
-                "duration_s": 1.0,
-            },
-            "success",
+            "Finished restoring checkpoint : Rank : 0 : Duration: . seconds : "
+            "End Time: 2.0 seconds : Path: gs://bucket/checkpoint",
+            "invalid numeric",
         ),
     ],
 )
-def test_missing_structured_event_fields_raise_metric_event_error(
-    payload, missing_field
-):
-    with pytest.raises(
-        ray_train.MetricEventError, match=rf"^Missing field {missing_field}$"
-    ):
-        ray_train._validate_event_fields(payload)
+def test_none_empty_path_or_bad_float_raise_metric_event_error(message, match):
+    with pytest.raises(ray_train.MetricEventError, match=match):
+        parse([ray_train.LogEntry(timestamp=0.0, message=message)])
 
 
 @pytest.mark.parametrize(

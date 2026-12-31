@@ -9,14 +9,25 @@ import argparse
 import csv
 import math
 import os
+import re
 import sys
+import tempfile
 from collections import Counter, defaultdict
+from pathlib import Path
 
 import numpy as np
 from metrics import raw_store, stats, summary_schema
 
 PER_STEP_STABILIZATION_STEPS = 0
 STABLE_WINDOW_STABILIZATION_STEPS = 10
+
+_URL_USERINFO_RE = re.compile(r"""(://)[^/?#\s"']+@""")
+_URL_QUERY_RE = re.compile(r"""\?[^\s"'#]+""")
+
+
+def _redact_urls(text: str) -> str:
+    """Redact embedded URL credentials and query strings while keeping fragments."""
+    return _URL_QUERY_RE.sub("?...", _URL_USERINFO_RE.sub(r"\1***@", text))
 
 
 def calc_step_time_metrics(step_rows: list) -> dict:
@@ -535,7 +546,7 @@ def build_summary_row(
     row = {
         "run_id": run_id,
         "workload_name": workload_name,
-        "requirements": requirements,
+        "requirements": _redact_urls(requirements),
     }
     if dimensions:
         row.update({k: v for k, v in dimensions.items() if v is not None})
@@ -672,10 +683,11 @@ def validate_required_metrics(
 
     if require_data_wait:
         # Data Wait lines are emitted throughout the run, but the setup span
-        # exists only when the image runs the zhixiangli/pytorch-lightning fork
-        # (the `setup_train_dataloader` profiler action + epoch-boundary fix).
+        # exists only when the image runs lightning >= 2.7.0 (or upstream
+        # Lightning-AI/pytorch-lightning@422bfa2b4fe7409c91f4d1ae79f8e923761bebb2
+        # with the `setup_train_dataloader` profiler action + epoch-boundary fix).
         # Requiring both span kinds fails loudly when an image was built with
-        # stock lightning, which would otherwise silently undercount
+        # older lightning, which would otherwise silently undercount
         # data_wait_total_time by every worker-spawn/first-prefetch span.
         rows = data_wait_rows or []
         has_setup = any(
@@ -692,8 +704,8 @@ def validate_required_metrics(
             _fail_validation(
                 "required data-wait metrics missing: need at least one "
                 f"'{_DATA_WAIT_SETUP_ACTION}' and one '{_DATA_WAIT_FETCH_ACTION}' "
-                "Data Wait span (is the image running the patched lightning "
-                "fork and the DataWaitProfiler workload?)"
+                "Data Wait span (is the image running lightning >= 2.7.0 or "
+                "the pinned upstream Lightning commit with DataWaitProfiler?)"
             )
 
 
@@ -882,8 +894,8 @@ def validate_required_ray_metrics(
     elif restore_rows:
         _fail_validation("unexpected Ray restore metrics for a fresh run")
 
-    # A failed deletion is rejected by parsers/ray_train.py, which refuses to
-    # emit a row for it at all, so there is deliberately no second check here.
+    # Failed deletions raise RuntimeError in timed_delete before logging a
+    # metric row, and any missing deletion fails the expected_deletes check.
     expected_deletes = max(0, len(scheduled_steps) - checkpoints_to_keep)
     delete_keys = {
         (row.get("checkpoint_step"), row.get("checkpoint_location"))
@@ -1061,7 +1073,7 @@ def build_artifact_summary_row(
     row = {
         "run_id": run_id,
         "workload_name": workload_name,
-        "requirements": requirements,
+        "requirements": _redact_urls(requirements),
     }
     row.update({k: v for k, v in dimensions.items() if v is not None})
     row.update(calc_artifact_metrics(op_rows, probe_rows, workload_rows))
@@ -1096,7 +1108,6 @@ def main(argv=None) -> None:
     parser.add_argument("--requirements", required=True)
     parser.add_argument("--in-dir", required=True)
     parser.add_argument("--out-file", required=True)
-    parser.add_argument("--run-type", default="perf_optimization")
     parser.add_argument("--expected-steps", type=int, default=0)
     parser.add_argument("--min-write-datapoints", type=int, default=0)
     parser.add_argument("--min-restore-datapoints", type=int, default=0)
@@ -1152,7 +1163,7 @@ def main(argv=None) -> None:
     parser.add_argument("--parallel-upload", choices=("", "true", "false"), default="")
     args = parser.parse_args(argv)
 
-    tables = raw_store.read_raw_metrics(args.in_dir, run_type=args.run_type)
+    tables = raw_store.read_raw_metrics(args.in_dir)
     if args.require_artifact_metrics:
         validate_required_artifact_metrics(
             op_rows=tables.artifact_op_rows,
@@ -1301,13 +1312,33 @@ def main(argv=None) -> None:
 
 
 def _write_summary(out_file: str, row: dict) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
-    with open(out_file, "w", newline="") as fh:
-        writer = csv.DictWriter(
-            fh, fieldnames=SUMMARY_FIELDNAMES, restval="N/A", extrasaction="ignore"
-        )
-        writer.writeheader()
-        writer.writerow(row)
+    out_path = Path(os.path.abspath(out_file))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            newline="",
+            encoding="utf-8",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            writer = csv.DictWriter(
+                fh, fieldnames=SUMMARY_FIELDNAMES, restval="N/A", extrasaction="ignore"
+            )
+            writer.writeheader()
+            writer.writerow(row)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     print(f"Wrote summary to {out_file}")
 
 

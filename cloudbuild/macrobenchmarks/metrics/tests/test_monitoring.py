@@ -363,7 +363,7 @@ def test_assemble_rows_combines_pod_bucket_and_sizes():
             data = {"ds": [("f", 1000)], "ckpt": [("checkpoints/s/x", 400)]}
             for name, size in data.get(bucket_name, []):
                 if name.startswith(prefix):
-                    yield SimpleNamespace(size=size)
+                    yield SimpleNamespace(name=name, size=size)
 
     restore_rows = [{"checkpoint_location": "gs://ckpt/checkpoints/s", "end_time": 1.0}]
     rows = monitoring.assemble_rows(
