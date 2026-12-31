@@ -229,9 +229,77 @@ def test_config_env_var_missing_file_names_the_path(tmp_path, monkeypatch):
         _configurator(tmp_path).generate_cases()
 
 
-def test_empty_filtered_scenarios_do_not_fail_sweep_axis_validation(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setenv("GCSFS_BENCHMARK_FILTER", "nonexistent")
+def test_empty_scenarios_do_not_fail_sweep_axis_validation(tmp_path, monkeypatch):
     monkeypatch.setenv("GCSFS_SUBSYSTEM_SWEEP_AXES", "color")
-    assert _configurator(tmp_path).generate_cases() == []
+    empty_yaml = "common:\n  size: 3\n  baseline:\n    color: 'red'\nscenarios: []\n"
+    assert _configurator(tmp_path, empty_yaml).generate_cases() == []
+
+
+def test_null_variants_treated_as_empty(tmp_path):
+    yaml_text = (
+        "common:\n  size: 3\n  baseline:\n    color: 'red'\n"
+        "scenarios:\n  - name: 's'\n    variants: null\n"
+    )
+    cases = _configurator(tmp_path, yaml_text).generate_cases()
+    assert [(c.name, c.sweep_axis) for c in cases] == [("case-red-3", "baseline")]
+
+
+@pytest.mark.parametrize(
+    "raw_variants", ["false", "0", "''", "{}", "'color'", "123", "true"]
+)
+def test_non_list_variants_are_rejected(tmp_path, raw_variants):
+    yaml_text = (
+        "common:\n  size: 3\n  baseline:\n    color: 'red'\n"
+        f"scenarios:\n  - name: 's'\n    variants: {raw_variants}\n"
+    )
+    with pytest.raises(ValueError, match="variants: must be a list or null"):
+        _configurator(tmp_path, yaml_text).generate_cases()
+
+
+@pytest.mark.parametrize(
+    ("s1_enabled", "s2_enabled", "include_disabled"),
+    [
+        (True, True, False),
+        (False, True, False),
+        (True, False, False),
+        (False, False, False),
+        (False, False, True),
+    ],
+)
+def test_cross_scenario_duplicate_ids_are_rejected_including_disabled(
+    tmp_path, s1_enabled, s2_enabled, include_disabled
+):
+    @dataclasses.dataclass
+    class _ScenarioP:
+        name: str
+        bucket_name: str
+        framework: str
+        sweep_axis: str
+        scenario: str
+        alias: str = ""
+
+        def benchmark_name(self):
+            return self.alias or f"base-{self.scenario}"
+
+    class _ScenarioC(OneFactorConfigurator):
+        FRAMEWORK = "fake"
+        PARAMS_CLASS = _ScenarioP
+
+        def shared_keys(self, scenario, common_config):
+            return {"scenario": scenario["name"]}
+
+    yaml_text = (
+        "common:\n  baseline: {}\n"
+        "scenarios:\n"
+        "  - name: 's1'\n"
+        "    variants:\n"
+        f"      - {{axis: 'a', alias: 'dup', enabled: {str(s1_enabled).lower()}}}\n"
+        "  - name: 's2'\n"
+        "    variants:\n"
+        f"      - {{axis: 'a', alias: 'dup', enabled: {str(s2_enabled).lower()}}}\n"
+    )
+    (tmp_path / "configs.yaml").write_text(yaml_text)
+    with pytest.raises(ValueError, match="share the benchmark id 'dup'"):
+        _ScenarioC(str(tmp_path / "configs.py")).generate_cases(
+            include_disabled=include_disabled
+        )

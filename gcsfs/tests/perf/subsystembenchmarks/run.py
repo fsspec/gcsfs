@@ -40,6 +40,8 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading.rcu import (
 # single-file saves write with fs.pipe().
 PARALLEL_UPLOAD_GROUPS = ("checkpointing/pytorch_lightning",)
 
+_DEFAULT_RUN_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "__run__")
+
 
 def discover_groups():
     """Return runnable ``<subsystem>/<engine>`` benchmark groups."""
@@ -79,6 +81,8 @@ def _setup_environment(args):
     if args.parallel_upload == "true" and args.bucket_type == "zonal":
         # Zonal writes use parallel upload only when they are finalized.
         os.environ["FSSPEC_GCS_FINALIZE_ON_CLOSE"] = "true"
+    else:
+        os.environ.pop("FSSPEC_GCS_FINALIZE_ON_CLOSE", None)
     if args.list_cases:
         return
     os.environ["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] = args.bucket_prefix
@@ -231,6 +235,8 @@ def parse_args(argv=None):
                 f"--bucket-type={args.bucket_type}"
             )
     if args.list_cases:
+        if args.nodes is not None:
+            parser.error("--nodes cannot be combined with --list-cases")
         return args
     missing = [
         flag
@@ -355,7 +361,7 @@ def main(argv=None):
         results_dir = args.results_dir
     else:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        results_dir = os.path.join(os.path.dirname(__file__), "__run__", timestamp)
+        results_dir = os.path.join(_DEFAULT_RUN_ROOT, timestamp)
     os.makedirs(results_dir, exist_ok=True)
 
     rc, csv_path = cli.run_suite(suite_dir, results_dir, filter_expr=args.filter)

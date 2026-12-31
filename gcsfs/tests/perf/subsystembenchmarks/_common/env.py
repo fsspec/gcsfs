@@ -13,4 +13,4 @@ def machine_type() -> str:
 
 def benchmark_source_commit_sha() -> str:
     """Commit containing the benchmark harness and configuration."""
-    return os.environ.get("COMMIT_SHA", "unknown")
+    return os.environ.get("COMMIT_SHA", "").strip() or "unknown"

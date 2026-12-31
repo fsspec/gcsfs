@@ -545,7 +545,7 @@ def test_setup_environment_exports_parallel_upload(
     with mock.patch.dict(os.environ):
         os.environ["GCSFS_SUBSYSTEM_PARALLEL_UPLOAD"] = "stale"
         os.environ["FSSPEC_GCS_PARALLEL_UPLOAD"] = "stale"
-        os.environ.pop("FSSPEC_GCS_FINALIZE_ON_CLOSE", None)
+        os.environ["FSSPEC_GCS_FINALIZE_ON_CLOSE"] = "stale"
         run._setup_environment(args)
         assert os.environ.get("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD") == parallel_upload
         assert os.environ.get("FSSPEC_GCS_PARALLEL_UPLOAD") == parallel_upload
@@ -707,14 +707,21 @@ def test_main_uses_and_creates_results_dir(monkeypatch, tmp_path):
     assert target.is_dir()
 
 
-def test_main_defaults_to_timestamped_run_dir(monkeypatch):
+def test_main_defaults_to_timestamped_run_dir(monkeypatch, tmp_path):
+    run_root = tmp_path / "__run__"
+    monkeypatch.setattr(run, "_DEFAULT_RUN_ROOT", str(run_root))
     results_dir = _run_main_capturing_results_dir(monkeypatch, [])
-    try:
-        assert os.path.dirname(results_dir) == os.path.join(
-            os.path.dirname(run.__file__), "__run__"
+    assert os.path.dirname(results_dir) == str(run_root)
+    assert os.path.isdir(results_dir)
+
+
+def test_parse_args_rejects_nodes_with_list_cases(capsys):
+    with pytest.raises(SystemExit) as exc:
+        run.parse_args(
+            ["--group=checkpointing/pytorch_save", "--list-cases", "--nodes=2"]
         )
-    finally:
-        os.rmdir(results_dir)
+    assert exc.value.code == 2
+    assert "--nodes" in capsys.readouterr().err
 
 
 def test_ci_workflow_subsystembenchmark_requirements_exist():

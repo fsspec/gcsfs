@@ -2,6 +2,8 @@ import json
 import pathlib
 import types
 
+import pytest
+
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     benchmark_publish,
@@ -50,39 +52,31 @@ def _case_params(**overrides):
     return types.SimpleNamespace(**defaults)
 
 
+def _publish_nodes(params):
+    bench = types.SimpleNamespace(extra_info={}, group=None)
+    benchmark_publish.publish_case_metadata(bench, params, 100.0, 200.0)
+    return bench.extra_info["nodes"]
+
+
 def test_publish_case_metadata_sets_nodes(monkeypatch):
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(placement.NODES_ENV, "2")
 
     # Multi-node timed phase: 16 ranks at 8 devices/node -> 2 active nodes.
-    bench_multi = types.SimpleNamespace(extra_info={}, group=None)
-    benchmark_publish.publish_case_metadata(
-        bench_multi, _case_params(world_size=16), 100.0, 200.0
-    )
-    assert bench_multi.extra_info["nodes"] == 2
-
+    assert _publish_nodes(_case_params(world_size=16)) == 2
+    # Host-only multi-node case runs on 1 node regardless of world_size.
+    assert _publish_nodes(_case_params(world_size=16, host_only=lambda: True)) == 1
     # Asymmetric reshard inside a 2-node job: 16-rank save -> 8-rank timed load -> 1 active node.
-    bench_asym = types.SimpleNamespace(extra_info={}, group=None)
-    benchmark_publish.publish_case_metadata(
-        bench_asym,
-        _case_params(world_size=8, max_world_size=lambda: 16),
-        100.0,
-        200.0,
-    )
-    assert bench_asym.extra_info["nodes"] == 1
-
+    assert _publish_nodes(_case_params(world_size=8, max_world_size=lambda: 16)) == 1
     # Single-node case always reports 1 node even if job_nodes env is set.
-    bench_single = types.SimpleNamespace(extra_info={}, group=None)
-    benchmark_publish.publish_case_metadata(
-        bench_single,
-        _case_params(MULTI_NODE=False, world_size=4, max_world_size=lambda: 4),
-        100.0,
-        200.0,
+    assert (
+        _publish_nodes(
+            _case_params(MULTI_NODE=False, world_size=4, max_world_size=lambda: 4)
+        )
+        == 1
     )
-    assert bench_single.extra_info["nodes"] == 1
-
-    # Minimal stub without max_world_size defaults cleanly to 1 node.
+    # Minimal stub without world_size or max_world_size defaults cleanly to 1 node.
     stub = types.SimpleNamespace(
         framework="fake",
         bucket_name="bkt",
@@ -90,11 +84,12 @@ def test_publish_case_metadata_sets_nodes(monkeypatch):
         rounds=1,
         scenario="read",
         sweep_axis="baseline",
-        world_size=2,
+        MULTI_NODE=True,
     )
-    bench_stub = types.SimpleNamespace(extra_info={}, group=None)
-    benchmark_publish.publish_case_metadata(bench_stub, stub, 100.0, 200.0)
-    assert bench_stub.extra_info["nodes"] == 1
+    assert _publish_nodes(stub) == 1
+    # Indivisible multi-node timed phase fails loudly instead of silently returning 1.
+    with pytest.raises(ValueError, match="not evenly divisible"):
+        _publish_nodes(_case_params(world_size=12))
 
 
 def test_publish_case_metadata_omits_nodes_without_nodes_flag(monkeypatch):
@@ -114,11 +109,7 @@ def test_publish_case_metadata_omits_nodes_without_nodes_flag(monkeypatch):
 
     # Explicit NODES_ENV=1 -> single-node run publishes nodes == 1.
     monkeypatch.setenv(placement.NODES_ENV, "1")
-    bench_one = types.SimpleNamespace(extra_info={}, group=None)
-    benchmark_publish.publish_case_metadata(
-        bench_one, _case_params(world_size=16), 100.0, 200.0
-    )
-    assert bench_one.extra_info["nodes"] == 1
+    assert _publish_nodes(_case_params(world_size=16)) == 1
 
 
 def test_machine_info_records_image_only_when_set(monkeypatch):
@@ -172,6 +163,20 @@ def test_cpu_rows_keep_main_columns(monkeypatch):
 
     assert "accelerator_model" not in bench.extra_info
     assert "ssb_image" not in bench.extra_info
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, "unknown"), ("", "unknown"), ("   \t ", "unknown"), (" abc123 ", "abc123")],
+)
+def test_benchmark_source_commit_sha_normalizes_blank_env(monkeypatch, raw, expected):
+    from gcsfs.tests.perf.subsystembenchmarks._common import env
+
+    if raw is None:
+        monkeypatch.delenv("COMMIT_SHA", raising=False)
+    else:
+        monkeypatch.setenv("COMMIT_SHA", raw)
+    assert env.benchmark_source_commit_sha() == expected
 
 
 def test_schema_has_accelerator_model_and_image_columns():
