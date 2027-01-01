@@ -10,8 +10,8 @@ import transformers
 from lightning.pytorch.strategies import FSDPStrategy, ModelParallelStrategy
 from torch.utils.data import Dataset
 
+from gcsfs.tests.perf._common.llama import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing._llama_tp import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import model_dir
 
 _WORKER_MODULE = (
