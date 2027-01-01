@@ -241,6 +241,7 @@ Contents
    rapid_storage_support
    retries
    fuse
+   Read Caching <caching>
    Read Optimization: Prefetching <prefetcher>
    telemetry
    release

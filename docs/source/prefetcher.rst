@@ -80,6 +80,8 @@ To use a different cache or disable prefetching, specify ``cache_type`` when ope
     gcs = gcsfs.GCSFileSystem(cache_type="readahead")
     gcs.open("bucket/file.txt", "rb")
 
+See :doc:`caching` for details on all available cache types and recommendations on when to use each.
+
 Limiting Prefetch Memory
 ------------------------
 
