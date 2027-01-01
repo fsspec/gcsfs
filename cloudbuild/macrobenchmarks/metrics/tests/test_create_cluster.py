@@ -15,9 +15,15 @@ from pathlib import Path
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+_LIB_SH_TEXT = (SCRIPTS / "lib.sh").read_text(encoding="utf-8")
 PINNED_JOBSET_VERSION = re.search(
     r'^JOBSET_PINNED_VERSION="([^"]+)"',
-    (SCRIPTS / "lib.sh").read_text(encoding="utf-8"),
+    _LIB_SH_TEXT,
+    re.M,
+).group(1)
+PINNED_JOBSET_SHA256 = re.search(
+    r'^JOBSET_PINNED_SHA256="([^"]+)"',
+    _LIB_SH_TEXT,
     re.M,
 ).group(1)
 
@@ -155,57 +161,69 @@ def test_create_succeeds_in_preferred_zone(env):
     (apply_call,) = _calls(calls, "kubectl apply --server-side -f ")
     # Applied from verified local temp file, never directly from https://.
     assert "https://" not in apply_call
+    (network_call,) = _calls(calls, "gcloud compute networks create")
+    assert calls.index(curl_call) < calls.index(network_call)
     assert list(Path(env["TMPDIR"]).iterdir()) == []
 
 
 @pytest.mark.parametrize(
-    ("overrides", "expected_stderr", "before_provisioning"),
+    ("overrides", "expected_stderr", "expect_curl", "forbid_pinned_word"),
     [
         pytest.param(
             {"_JOBSET_MANIFEST_SHA256": "0" * 64},
-            "does not match the pinned SHA-256 checksum",
-            False,
+            f"SHA-256 mismatch (source: _JOBSET_MANIFEST_SHA256): expected {'0' * 64}, got ",
+            True,
+            True,
             id="checksum-mismatch",
         ),
         pytest.param(
             {"_JOBSET_VERSION": "v9.9.9", "_JOBSET_MANIFEST_SHA256": ""},
             "has no pinned SHA-256",
-            True,
+            False,
+            False,
             id="unpinned-version-without-sha256",
         ),
         pytest.param(
             {"_JOBSET_MANIFEST_SHA256": "not-a-valid-sha256"},
             "64-character hex SHA-256",
-            True,
+            False,
+            False,
             id="malformed-sha256",
         ),
         pytest.param(
             # Stub manifest does not match the real pinned digest, proving the
             # script enforces the pinned checksum when the override is empty.
             {"_JOBSET_VERSION": PINNED_JOBSET_VERSION, "_JOBSET_MANIFEST_SHA256": ""},
-            "does not match the pinned SHA-256 checksum",
+            f"SHA-256 mismatch (source: pinned): expected {PINNED_JOBSET_SHA256}, got ",
+            True,
             False,
             id="pinned-version-mismatch-when-empty",
         ),
     ],
 )
 def test_create_rejects_invalid_or_mismatched_jobset_manifest(
-    env, overrides, expected_stderr, before_provisioning
+    env, overrides, expected_stderr, expect_curl, forbid_pinned_word
 ):
     proc, calls = _run("create_cluster.sh", env, **overrides)
 
     assert proc.returncode == 1
-    assert expected_stderr in proc.stderr
+    if expect_curl:
+        assert f"{expected_stderr}{env['_JOBSET_MANIFEST_SHA256']}." in proc.stderr
+        assert len(_calls(calls, "curl ")) == 1
+    else:
+        assert expected_stderr in proc.stderr
+        assert _calls(calls, "curl ") == []
+    if forbid_pinned_word:
+        assert "pinned" not in proc.stderr
     assert _failures(env) == ["create-cluster"]
     assert _calls(calls, "kubectl apply") == []
     assert list(Path(env["TMPDIR"]).iterdir()) == []
-    if before_provisioning:
-        for prefix in (
-            "gcloud compute networks create",
-            "gcloud container clusters create",
-            "curl ",
-        ):
-            assert _calls(calls, prefix) == []
+    for prefix in (
+        "gcloud compute networks create",
+        "gcloud container clusters create",
+        "gcloud container node-pools create",
+    ):
+        assert _calls(calls, prefix) == []
 
 
 def test_create_records_failure_and_cleans_up_tmpdir_when_curl_fails(env):
@@ -213,6 +231,8 @@ def test_create_records_failure_and_cleans_up_tmpdir_when_curl_fails(env):
 
     assert proc.returncode == 22
     assert _failures(env) == ["create-cluster"]
+    assert _calls(calls, "gcloud compute networks create") == []
+    assert _calls(calls, "gcloud container clusters create") == []
     assert _calls(calls, "kubectl apply") == []
     assert list(Path(env["TMPDIR"]).iterdir()) == []
 

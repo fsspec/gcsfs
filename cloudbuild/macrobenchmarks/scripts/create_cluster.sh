@@ -21,6 +21,24 @@ if ! resolve_jobset_manifest_sha256 "${_JOBSET_VERSION:-}" "${_JOBSET_MANIFEST_S
   exit 1
 fi
 
+JOBSET_MANIFEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/jobset-manifest.XXXXXX")
+trap 'rm -rf "${JOBSET_MANIFEST_DIR}"' EXIT
+JOBSET_MANIFEST="${JOBSET_MANIFEST_DIR}/manifests.yaml"
+curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 \
+  -o "${JOBSET_MANIFEST}" \
+  "https://github.com/kubernetes-sigs/jobset/releases/download/${_JOBSET_VERSION}/manifests.yaml"
+JOBSET_ACTUAL_LINE=$(sha256sum < "${JOBSET_MANIFEST}")
+JOBSET_ACTUAL_SHA256="${JOBSET_ACTUAL_LINE%%[[:space:]]*}"
+if [[ "${JOBSET_ACTUAL_SHA256,,}" != "${JOBSET_SHA256}" ]]; then
+  JOBSET_SHA256_SOURCE="pinned"
+  if [[ -n "${_JOBSET_MANIFEST_SHA256:-}" ]]; then
+    JOBSET_SHA256_SOURCE="_JOBSET_MANIFEST_SHA256"
+  fi
+  echo "ERROR: JobSet ${_JOBSET_VERSION} manifests.yaml SHA-256 mismatch (source: ${JOBSET_SHA256_SOURCE}): expected ${JOBSET_SHA256}, got ${JOBSET_ACTUAL_SHA256:-unknown}." >&2
+  record_failure create-cluster
+  exit 1
+fi
+
 echo "--- Creating dedicated VPC network: ${NETWORK_NAME} ---"
 gcloud compute networks create "${NETWORK_NAME}" \
   --project="${PROJECT_ID}" \
@@ -93,17 +111,6 @@ fi
 gcloud container node-pools create "${_MACHINE_TYPE}" "${NODE_POOL_ARGS[@]}"
 gcloud container clusters get-credentials "$CLUSTER_NAME" --zone="${CLUSTER_LOCATION}" --project="${PROJECT_ID}"
 
-JOBSET_MANIFEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/jobset-manifest.XXXXXX")
-trap 'rm -rf "${JOBSET_MANIFEST_DIR}"' EXIT
-JOBSET_MANIFEST="${JOBSET_MANIFEST_DIR}/manifests.yaml"
-curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 \
-  -o "${JOBSET_MANIFEST}" \
-  "https://github.com/kubernetes-sigs/jobset/releases/download/${_JOBSET_VERSION}/manifests.yaml"
-if ! printf '%s  %s\n' "${JOBSET_SHA256}" "${JOBSET_MANIFEST}" | sha256sum -c --quiet - >/dev/null 2>&1; then
-  echo "ERROR: JobSet ${_JOBSET_VERSION} manifests.yaml does not match the pinned SHA-256 checksum." >&2
-  record_failure create-cluster
-  exit 1
-fi
 kubectl apply --server-side -f "${JOBSET_MANIFEST}"
 kubectl rollout status deployment/jobset-controller-manager -n jobset-system --timeout=300s
 
