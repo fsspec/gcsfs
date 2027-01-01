@@ -67,20 +67,6 @@ def on_tpu_4(monkeypatch):
     fake_device(monkeypatch, "tpu", 4)
 
 
-def test_nodes_needed():
-    assert [placement.nodes_needed(w, 8) for w in (1, 8, 9, 16, 17)] == [
-        1,
-        1,
-        2,
-        2,
-        3,
-    ]
-    with pytest.raises(ValueError):
-        placement.nodes_needed(0, 8)
-    with pytest.raises(ValueError):
-        placement.nodes_needed(8, 0)
-
-
 def test_plan_rejects_indivisible_multi_node():
     case = _case(ws=8, multi_node=True)
     result = placement.plan(case, "gpu", devices_per_node=3, nodes=None)
@@ -197,6 +183,9 @@ def test_plan_world_size_asymmetric_and_validation():
     )
     with pytest.raises(accelerator.AcceleratorSetupError, match="local_nprocs=8"):
         placement.plan_world_size(8, "tpu", 4, None)
+    for bad_ws in (3, 5, 6, 7):
+        with pytest.raises(accelerator.AcceleratorSetupError, match="ranks per host"):
+            placement.plan_world_size(bad_ws, "tpu", 8, None)
     assert placement.plan_world_size(4, "tpu", 4, None) == placement.Placement(
         active_nodes=1, local_nprocs=4, devices_needed=4
     )

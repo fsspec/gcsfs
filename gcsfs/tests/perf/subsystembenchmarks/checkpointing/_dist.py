@@ -3,10 +3,14 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
-import time
 from typing import TYPE_CHECKING
 
+from gcsfs.tests.perf._common.subprocess_utils import defer_interrupt_signals
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher, nodes
+from gcsfs.tests.perf.subsystembenchmarks._common.mp_utils import (
+    shutdown_spawned,
+    terminate_context,
+)
 from gcsfs.tests.perf.subsystembenchmarks._common.ports import (  # noqa: F401
     PORT_BLOCK_SIZE,
     _port_is_free,
@@ -79,31 +83,7 @@ def run_split(prefix, params, target_fn, world_size_override=None) -> list[float
     return ranks.durations
 
 
-def _terminate(context, grace_s: float = 10.0) -> None:
-    """Terminates worker processes on ``context``, escalating to SIGKILL."""
-    procs = []
-    for proc in getattr(context, "processes", None) or ():
-        try:
-            proc.terminate()
-        except (OSError, ValueError):
-            continue
-        procs.append(proc)
-    deadline = time.monotonic() + grace_s
-    for proc in procs:
-        proc.join(max(0.0, deadline - time.monotonic()))
-
-    survivors = []
-    for proc in procs:
-        if proc.is_alive():
-            try:
-                proc.kill()
-            except (OSError, ValueError):
-                continue
-            survivors.append(proc)
-    if survivors:
-        kill_deadline = time.monotonic() + grace_s
-        for proc in survivors:
-            proc.join(max(0.0, kill_deadline - time.monotonic()))
+_terminate = terminate_context
 
 
 class SpawnedRanks:
@@ -129,20 +109,22 @@ class SpawnedRanks:
             while not self._context.join():
                 pass
         except BaseException:
-            _terminate(self._context)
+            self.close()
             raise
         finally:
-            self._closed = True
-            self._manager.shutdown()
+            if not self._closed:
+                with defer_interrupt_signals(as_keyboard_interrupt=False):
+                    self._closed = True
+                    self._manager.shutdown()
 
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
-        try:
-            _terminate(self._context)
-        finally:
-            self._manager.shutdown()
+        with defer_interrupt_signals(as_keyboard_interrupt=False):
+            if self._closed:
+                return
+            self._closed = True
+            shutdown_spawned(self._context, self._manager)
 
 
 def spawn_split(prefix, params, target_fn, world_size_override=None) -> SpawnedRanks:
@@ -186,10 +168,7 @@ def spawn_split(prefix, params, target_fn, world_size_override=None) -> SpawnedR
                             ) from None
         durations = reduce_durations(results, world_size, params.rounds)
     except BaseException:
-        try:
-            _terminate(context)
-        finally:
-            manager.shutdown()
+        shutdown_spawned(context, manager)
         raise
 
     return SpawnedRanks(durations, context, manager)

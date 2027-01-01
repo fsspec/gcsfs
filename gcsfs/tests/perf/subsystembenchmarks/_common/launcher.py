@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import psutil
 
+from gcsfs.tests.perf._common.subprocess_utils import defer_interrupt_signals
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     child_env,
@@ -107,7 +108,7 @@ def _killpg_quiet(pgid: int, sig: signal.Signals) -> None:
         pass
 
 
-def _signal_session(sid: int, sig: signal.Signals) -> None:
+def signal_session(sid: int, sig: signal.Signals) -> None:
     """Send ``sig`` to every live process in session ``sid`` (excluding self)."""
     self_pid = os.getpid()
     for proc in psutil.process_iter():
@@ -131,14 +132,14 @@ def _terminate_process_group(proc: subprocess.Popen[bytes], pgid: int) -> None:
     # Sweep the whole session after killpg so grandchildren that moved into
     # their own process group (e.g. Ray workers) are also torn down.
     _killpg_quiet(pgid, signal.SIGTERM)
-    _signal_session(pgid, signal.SIGTERM)
+    signal_session(pgid, signal.SIGTERM)
     try:
         proc.wait(timeout=_SHUTDOWN_GRACE_S)
     except subprocess.TimeoutExpired:
         pass
     finally:
         _killpg_quiet(pgid, signal.SIGKILL)
-        _signal_session(pgid, signal.SIGKILL)
+        signal_session(pgid, signal.SIGKILL)
         proc.wait()
 
 
@@ -169,20 +170,14 @@ def _owned_process_group(
         pgid = proc.pid
         yield proc
     finally:
-        old_mask = signal.pthread_sigmask(
-            signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
+        restore = (
+            {signal.SIGTERM: prev_sigterm}
+            if is_main and prev_sigterm is not None
+            else None
         )
-        try:
-            try:
-                if proc is not None:
-                    _terminate_process_group(
-                        proc, pgid if pgid is not None else proc.pid
-                    )
-            finally:
-                if is_main and prev_sigterm is not None:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        with defer_interrupt_signals(restore=restore):
+            if proc is not None:
+                _terminate_process_group(proc, pgid if pgid is not None else proc.pid)
 
 
 def _run_managed(cmd: Sequence[str], env: Mapping[str, str]) -> None:
@@ -229,8 +224,6 @@ def run_torchrun(
     kind = "cpu" if cpu_only else accelerator.device_kind()
     per_node = _resolve_devices_per_node(devices_per_node, cpu_only=cpu_only)
     plan = placement.plan_world_size(world_size, kind, per_node, node_group)
-    if kind == "tpu":
-        accelerator.check_tpu_local_world_size(plan.local_nprocs or per_node)
 
     if plan.active_nodes == 1:
         if plan.local_nprocs == 0:
@@ -240,7 +233,6 @@ def run_torchrun(
             world_size=world_size,
             local_nprocs=plan.local_nprocs,
             active_nodes=1,
-            node_group=node_group,
         )
         launch_env = _launch_env(spec, env)
         torchrun_args = ["--standalone", f"--nproc_per_node={plan.local_nprocs}"]
@@ -253,7 +245,6 @@ def run_torchrun(
             world_size=world_size,
             local_nprocs=plan.local_nprocs or plan.devices_needed,
             active_nodes=plan.active_nodes,
-            node_group=node_group,
         )
         launch_env = _launch_env(spec, env)
         port = next_rdzv_port(node_group)

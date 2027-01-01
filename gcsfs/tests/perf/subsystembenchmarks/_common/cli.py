@@ -1,10 +1,14 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 
-from gcsfs.tests.perf.subsystembenchmarks._common import nodes, placement
+import psutil
+
+from gcsfs.tests.perf._common.subprocess_utils import run_interruptible_subprocess
+from gcsfs.tests.perf.subsystembenchmarks._common import launcher, nodes, placement
 
 # Per-case timeout (in seconds) overriding pyproject.toml's 1800s default.
 CASE_TIMEOUT_SECONDS = 7200
@@ -95,6 +99,12 @@ def run_suite(suite_dir, results_dir, filter_expr=None):
     node_group = nodes.NodeGroup.from_env()
     is_follower = node_group is not None and not node_group.is_leader
     json_path = os.path.join(results_dir, "results.json")
+    if not is_follower:
+        for stale in (json_path, os.path.join(results_dir, "results.csv")):
+            try:
+                os.unlink(stale)
+            except FileNotFoundError:
+                pass
     cmd = [sys.executable, "-m", "pytest"] + build_pytest_args(
         suite_dir,
         json_path,
@@ -111,22 +121,51 @@ def run_suite(suite_dir, results_dir, filter_expr=None):
     return rc, csv_path
 
 
+def _kill_process_tree(pid: int) -> None:
+    """SIGKILL ``pid``'s descendants, including detached worker sessions."""
+    try:
+        my_sid = os.getsid(os.getpid())
+    except OSError:
+        my_sid = None
+    try:
+        children = psutil.Process(pid).children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return
+    detached_sids: set[int] = set()
+    for child in children:
+        try:
+            sid = os.getsid(child.pid)
+        except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
+            sid = None
+        if my_sid is not None and sid is not None and sid != my_sid:
+            detached_sids.add(sid)
+    for sid in detached_sids:
+        try:
+            os.killpg(sid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        launcher.signal_session(sid, signal.SIGKILL)
+    for child in children:
+        try:
+            child.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+
 def _run_pytest(cmd, env) -> int:
     """Run the pytest child and return its exit code.
 
-    Ctrl-C reaches pytest too (same process group). Unlike ``subprocess.run``, which
-    kills the child 0.25 s after ``KeyboardInterrupt``, this waits up to
-    ``INTERRUPT_GRACE_SECONDS`` so pytest can tear down launched worker sessions
-    (their own process groups) and delete the case bucket; a second Ctrl-C or the
-    timeout kills it.
+    Pytest stays in the caller's process group so Ctrl-C reaches it directly
+    (and ``SIGTERM`` on the main thread is forwarded as ``SIGINT``). Unlike
+    ``subprocess.run``, which kills the child 0.25 s after ``KeyboardInterrupt``,
+    this waits up to ``INTERRUPT_GRACE_SECONDS`` so pytest can tear down launched
+    worker sessions (their own process groups) and delete the case bucket; a
+    second interrupt or the timeout kills pytest along with any detached worker
+    sessions and descendants.
     """
-    proc = subprocess.Popen(cmd, env=env, text=True)
-    try:
-        return proc.wait()
-    except KeyboardInterrupt:
-        try:
-            proc.wait(timeout=INTERRUPT_GRACE_SECONDS)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            proc.kill()
-            proc.wait()
-        raise
+    return run_interruptible_subprocess(
+        cmd,
+        env=env,
+        grace_seconds=INTERRUPT_GRACE_SECONDS,
+        kill_tree=_kill_process_tree,
+    )

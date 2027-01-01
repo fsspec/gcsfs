@@ -87,7 +87,7 @@ def capture_popen(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
     monkeypatch.setattr(os, "killpg", lambda pid, sig: None)
-    monkeypatch.setattr(launcher, "_signal_session", lambda sid, sig: None)
+    monkeypatch.setattr(launcher, "signal_session", lambda sid, sig: None)
     return calls
 
 
@@ -408,7 +408,7 @@ def test_launcher_terminates_process_group_on_keyboard_interrupt(on_cpu, monkeyp
 
     monkeypatch.setattr(subprocess, "Popen", HangingPopen)
     monkeypatch.setattr(os, "killpg", lambda pid, sig: signals_sent.append((pid, sig)))
-    monkeypatch.setattr(launcher, "_signal_session", lambda sid, sig: None)
+    monkeypatch.setattr(launcher, "signal_session", lambda sid, sig: None)
 
     with pytest.raises(KeyboardInterrupt):
         launcher.run_subprocess("pkg.worker", [])
@@ -483,7 +483,7 @@ def test_run_managed_raises_runtime_error_with_exit_code(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", FailingPopen)
     monkeypatch.setattr(os, "killpg", lambda pid, sig: signals_sent.append((pid, sig)))
-    monkeypatch.setattr(launcher, "_signal_session", lambda sid, sig: None)
+    monkeypatch.setattr(launcher, "signal_session", lambda sid, sig: None)
 
     with pytest.raises(RuntimeError, match="status 2"):
         launcher._run_managed([sys.executable, "-m", "pkg.worker"], {})
@@ -513,6 +513,30 @@ def test_run_torchrun_rejects_tpu_hosts_with_odd_devices_per_node(
             "pkg.worker", [], world_size=12, rdzv_id="bad", node_group=group
         )
     assert capture_popen == []
+
+
+def test_run_torchrun_single_node_tpu_phase_checks_devices_needed_on_inactive_node(
+    capture_popen, monkeypatch
+):
+    fake_device(monkeypatch, "tpu", 6)
+    node0 = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    node1 = nodes.NodeGroup(
+        node_rank=1, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    assert (
+        launcher.run_torchrun(
+            "pkg.worker", [], world_size=4, rdzv_id="single", node_group=node0
+        )
+        is True
+    )
+    assert (
+        launcher.run_torchrun(
+            "pkg.worker", [], world_size=4, rdzv_id="single", node_group=node1
+        )
+        is False
+    )
 
 
 def test_run_torchrun_raises_when_local_nprocs_exceeds_device_count(
@@ -890,7 +914,12 @@ gc_ignore_term = mode in ("gc_ignores_term", "both_ignore_term")
 leader_ignore_term = mode == "both_ignore_term"
 
 if leader_ignore_term:
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    term_seen = pid_file.with_suffix(".term_seen")
+
+    def _on_term(_signum, _frame):
+        term_seen.touch()
+
+    signal.signal(signal.SIGTERM, _on_term)
 
 gc_code = (
     "import pathlib, signal, sys, time\\n"
@@ -926,11 +955,25 @@ time.sleep(60)
 """
 
 
-def _mp_run_managed(cmd: list[str], env: dict[str, str], result_file: str) -> None:
+def _mp_run_managed(
+    cmd: list[str],
+    env: dict[str, str],
+    result_file: str,
+    shutdown_grace_s: float | None = None,
+    *,
+    start_daemon: bool = False,
+    custom_sigterm: bool = False,
+) -> None:
     # The tests send SIGINT as a Ctrl-C stand-in. A pytest started as a background
     # job of a non-interactive shell (`pytest &`) has SIGINT ignored, and this spawn
     # child would inherit SIG_IGN and never see it, so restore Python's default.
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    if custom_sigterm:
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: None)
+    if shutdown_grace_s is not None:
+        launcher._SHUTDOWN_GRACE_S = shutdown_grace_s
+    if start_daemon:
+        threading.Thread(target=time.sleep, args=(60,), daemon=True).start()
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     outcome = "ok"
     try:
@@ -938,9 +981,20 @@ def _mp_run_managed(cmd: list[str], env: dict[str, str], result_file: str) -> No
     except BaseException as exc:
         outcome = type(exc).__name__
     restored = signal.getsignal(signal.SIGTERM) == prev_sigterm
-    pathlib.Path(result_file).write_text(
-        json.dumps({"outcome": outcome, "sigterm_restored": restored})
-    )
+    sigint_restored = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        pathlib.Path(result_file).write_text(
+            json.dumps(
+                {
+                    "outcome": outcome,
+                    "sigterm_restored": restored,
+                    "sigint_restored": sigint_restored,
+                }
+            )
+        )
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def _write_pg_helper(tmp_path: pathlib.Path) -> pathlib.Path:
@@ -982,7 +1036,12 @@ _PARENT_EXIT_BUDGET_S = launcher._SHUTDOWN_GRACE_S + 30
 
 
 def _spawn_managed_parent(
-    tmp_path: pathlib.Path, mode: str
+    tmp_path: pathlib.Path,
+    mode: str,
+    *,
+    shutdown_grace_s: float | None = None,
+    start_daemon: bool = False,
+    custom_sigterm: bool = False,
 ) -> tuple[multiprocessing.Process, pathlib.Path, pathlib.Path]:
     helper = _write_pg_helper(tmp_path)
     pid_file = tmp_path / "pids.json"
@@ -991,7 +1050,8 @@ def _spawn_managed_parent(
     ctx = multiprocessing.get_context("spawn")
     parent = ctx.Process(
         target=_mp_run_managed,
-        args=(cmd, dict(os.environ), str(result_file)),
+        args=(cmd, dict(os.environ), str(result_file), shutdown_grace_s),
+        kwargs={"start_daemon": start_daemon, "custom_sigterm": custom_sigterm},
     )
     parent.start()
     return parent, pid_file, result_file
@@ -1098,7 +1158,7 @@ def test_signal_session_skips_inaccessible_processes(monkeypatch):
     )
     monkeypatch.setattr(os, "getsid", fake_getsid)
 
-    launcher._signal_session(target_sid, signal.SIGTERM)
+    launcher.signal_session(target_sid, signal.SIGTERM)
 
     assert signaled == [(1005, signal.SIGTERM)]
 
@@ -1131,8 +1191,19 @@ def test_grandchild_ignoring_sigterm_is_killed(tmp_path):
 
 
 @pytest.mark.timeout(120)
-def test_second_interrupt_during_grace_still_kills(tmp_path):
-    parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "both_ignore_term")
+@pytest.mark.parametrize(
+    ("first_sig", "second_sig"),
+    [
+        pytest.param(signal.SIGINT, signal.SIGINT, id="sigint-then-sigint"),
+        pytest.param(signal.SIGINT, signal.SIGTERM, id="sigint-then-sigterm"),
+        pytest.param(signal.SIGTERM, signal.SIGINT, id="sigterm-then-sigint"),
+        pytest.param(signal.SIGTERM, signal.SIGTERM, id="sigterm-then-sigterm"),
+    ],
+)
+def test_second_interrupt_during_grace_still_kills(tmp_path, first_sig, second_sig):
+    parent, pid_file, result_file = _spawn_managed_parent(
+        tmp_path, "both_ignore_term", shutdown_grace_s=2.0
+    )
     tracked: list[int] = []
     try:
         leader_pid, gc_pid = _wait_pid_file(pid_file)
@@ -1141,11 +1212,16 @@ def test_second_interrupt_during_grace_still_kills(tmp_path):
         assert psutil.pid_exists(gc_pid)
 
         assert parent.pid is not None
-        os.kill(parent.pid, signal.SIGINT)
-        time.sleep(1.0)
-        os.kill(parent.pid, signal.SIGINT)
+        term_seen = pid_file.with_suffix(".term_seen")
+        os.kill(parent.pid, first_sig)
+        deadline = time.monotonic() + _PARENT_EXIT_BUDGET_S
+        while not term_seen.exists():
+            assert time.monotonic() < deadline, "leader never received SIGTERM"
+            time.sleep(0.02)
+        assert psutil.pid_exists(leader_pid)
+        os.kill(parent.pid, second_sig)
 
-        parent.join(timeout=_PARENT_EXIT_BUDGET_S)
+        parent.join(timeout=30)
         assert not parent.is_alive()
 
         survivors = _wait_pids_gone([leader_pid, gc_pid], timeout=2.0)
@@ -1153,6 +1229,58 @@ def test_second_interrupt_during_grace_still_kills(tmp_path):
         result = json.loads(result_file.read_text())
         assert result["outcome"] == "KeyboardInterrupt"
         assert result["sigterm_restored"] is True
+        assert result["sigint_restored"] is True
+    finally:
+        if parent.is_alive():
+            parent.kill()
+        parent.join(timeout=5)
+        _force_kill_pids(tracked)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize(
+    ("grace_sigs", "custom_sigterm"),
+    [
+        pytest.param((signal.SIGTERM, signal.SIGINT), False, id="term-then-int-dfl"),
+        pytest.param((signal.SIGINT, signal.SIGTERM), True, id="int-then-term-custom"),
+    ],
+)
+def test_dual_interrupt_during_grace_with_daemon_thread_keeps_grace_and_restores(
+    tmp_path, grace_sigs, custom_sigterm
+):
+    """Dual SIGTERM/SIGINT with a daemon thread must not abort grace or leak handlers."""
+    grace_s = 1.0
+    parent, pid_file, result_file = _spawn_managed_parent(
+        tmp_path,
+        "both_ignore_term",
+        shutdown_grace_s=grace_s,
+        start_daemon=True,
+        custom_sigterm=custom_sigterm,
+    )
+    tracked: list[int] = []
+    try:
+        leader_pid, gc_pid = _wait_pid_file(pid_file)
+        tracked.extend([leader_pid, gc_pid])
+        assert parent.pid is not None
+        term_seen = pid_file.with_suffix(".term_seen")
+        t0 = time.monotonic()
+        os.kill(parent.pid, signal.SIGTERM)
+        deadline = time.monotonic() + _PARENT_EXIT_BUDGET_S
+        while not term_seen.exists():
+            assert time.monotonic() < deadline, "leader never received SIGTERM"
+            time.sleep(0.02)
+        os.kill(parent.pid, grace_sigs[0])
+        time.sleep(0.05)
+        os.kill(parent.pid, grace_sigs[1])
+
+        parent.join(timeout=30)
+        assert not parent.is_alive()
+        assert _wait_pids_gone([leader_pid, gc_pid], timeout=2.0) == []
+        result = json.loads(result_file.read_text())
+        assert result["outcome"] == "KeyboardInterrupt"
+        assert result["sigterm_restored"] is True
+        assert result["sigint_restored"] is True
+        assert time.monotonic() - t0 >= grace_s * 0.8
     finally:
         if parent.is_alive():
             parent.kill()

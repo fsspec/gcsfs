@@ -2,6 +2,7 @@ import glob
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -1016,16 +1017,21 @@ def test_collect_cases_raises_on_unmatched_filter():
 class _FakePytest:
     """Stand-in for the pytest ``subprocess.Popen`` in ``cli.run_suite``."""
 
-    def __init__(self, cmd, rc=0, write_json=False, waits=()):
+    def __init__(self, cmd, rc=0, write_json=False, waits=(), process_group=None):
         self.cmd = cmd
         self.rc = rc
         self.waits = list(waits)  # exceptions raised by successive wait() calls
         self.wait_timeouts = []
+        self.signals = []
+        self.process_group = process_group
         self.killed = False
         if write_json:
             json_arg = next(a for a in cmd if a.startswith("--benchmark-json="))
             with open(json_arg.split("=", 1)[1], "w") as f:
                 json.dump({"benchmarks": [{"name": "c", "stats": {}}]}, f)
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
 
     def wait(self, timeout=None):
         self.wait_timeouts.append(timeout)
@@ -1041,8 +1047,10 @@ def _fake_pytest_run(monkeypatch, *, rc=0, write_json=False, waits=()):
     """Stub the pytest subprocess in cli.run_suite; return the started fakes."""
     started = []
 
-    def fake_popen(cmd, env=None, text=None):
-        started.append(_FakePytest(cmd, rc, write_json, waits))
+    def fake_popen(cmd, env=None, text=None, process_group=None):
+        started.append(
+            _FakePytest(cmd, rc, write_json, waits, process_group=process_group)
+        )
         return started[-1]
 
     monkeypatch.setattr(run.cli.subprocess, "Popen", fake_popen)
@@ -1050,16 +1058,57 @@ def _fake_pytest_run(monkeypatch, *, rc=0, write_json=False, waits=()):
 
 
 def test_run_suite_lets_pytest_tear_down_after_ctrl_c(monkeypatch, tmp_path):
-    """Ctrl-C reaches pytest too; killing it at once (subprocess.run) would orphan
-    launched worker sessions (own process groups) and leak the case bucket."""
+    """Ctrl-C reaches pytest in the same process group without forwarding a
+    duplicate SIGINT; killing pytest at once (subprocess.run) would orphan
+    launched worker sessions (own process groups) and leak the bucket."""
     from gcsfs.tests.perf.subsystembenchmarks._common import placement
 
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
     started = _fake_pytest_run(monkeypatch, waits=[KeyboardInterrupt()])
     with pytest.raises(KeyboardInterrupt):
         run.cli.run_suite("suite", str(tmp_path))
+    assert started[0].process_group is None
+    assert started[0].signals == []
     assert started[0].wait_timeouts == [None, run.cli.INTERRUPT_GRACE_SECONDS]
     assert not started[0].killed
+
+
+def test_run_pytest_forwards_sigterm_as_sigint_and_restores_handler(monkeypatch):
+    """SIGTERM on the main thread forwards SIGINT to pytest and restores the prior handler."""
+    original = signal.getsignal(signal.SIGTERM)
+    sentinel_handler = lambda _sig, _frame: None  # noqa: E731
+    signal.signal(signal.SIGTERM, sentinel_handler)
+    started = []
+    try:
+
+        class _SigtermFake(_FakePytest):
+            def wait(self, timeout=None):
+                self.wait_timeouts.append(timeout)
+                if len(self.wait_timeouts) == 1:
+                    installed = signal.getsignal(signal.SIGTERM)
+                    assert installed is not sentinel_handler
+                    installed(signal.SIGTERM, None)
+                return -signal.SIGINT
+
+        def fake_popen(cmd, env=None, text=None, process_group=None):
+            proc = _SigtermFake(cmd, process_group=process_group)
+            started.append(proc)
+            return proc
+
+        monkeypatch.setattr(run.cli.subprocess, "Popen", fake_popen)
+        with pytest.raises(KeyboardInterrupt):
+            run.cli._run_pytest(["pytest"], os.environ.copy())
+
+        assert started[0].process_group is None
+        assert started[0].signals == [signal.SIGINT]
+        assert started[0].wait_timeouts == [None, run.cli.INTERRUPT_GRACE_SECONDS]
+        assert signal.getsignal(signal.SIGTERM) is sentinel_handler
+
+        _fake_pytest_run(monkeypatch, rc=0)
+        assert run.cli._run_pytest(["pytest"], os.environ.copy()) == 0
+        assert signal.getsignal(signal.SIGTERM) is sentinel_handler
+    finally:
+        signal.signal(signal.SIGTERM, original)
 
 
 @pytest.mark.parametrize(
@@ -1093,6 +1142,119 @@ def test_run_suite_keeps_rc_when_rows_written(monkeypatch, tmp_path):
     _fake_pytest_run(monkeypatch, write_json=True)
     rc, csv_path = run.cli.run_suite("suite", str(tmp_path))
     assert rc == 0 and csv_path == str(tmp_path / "results.csv")
+
+
+def test_run_suite_unlinks_stale_results_before_running_pytest(monkeypatch, tmp_path):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    stale_json = tmp_path / "results.json"
+    stale_csv = tmp_path / "results.csv"
+    stale_json.write_text(json.dumps({"benchmarks": [{"name": "stale", "stats": {}}]}))
+    stale_csv.write_text("stale\n")
+
+    _fake_pytest_run(monkeypatch, rc=2, write_json=False)
+    rc, csv_path = run.cli.run_suite("suite", str(tmp_path))
+
+    assert rc == 2
+    assert csv_path is None
+    assert not stale_json.exists()
+    assert not stale_csv.exists()
+
+
+def test_run_pytest_kills_detached_worker_sessions_on_grace_timeout(
+    monkeypatch, tmp_path
+):
+    import psutil
+
+    def _is_alive(proc) -> bool:
+        try:
+            return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return False
+
+    pid_file = tmp_path / "detached.pid"
+    helper = tmp_path / "spawn_detached.py"
+    helper.write_text(
+        "import pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+        f"tmp = pathlib.Path({str(pid_file.with_suffix('.tmp'))!r})\n"
+        "tmp.write_text(str(gc.pid))\n"
+        f"tmp.replace({str(pid_file)!r})\n"
+        "time.sleep(60)\n"
+    )
+    real_popen = subprocess.Popen
+    started = []
+    gc_proc = None
+    gc_exited = False
+
+    class _InterruptingPopen:
+        def __init__(self, cmd, env=None, text=None, process_group=None):
+            self._proc = real_popen(
+                cmd, env=env, text=text, process_group=process_group
+            )
+            self.pid = self._proc.pid
+            self._waits = 0
+            started.append(self._proc)
+
+        def send_signal(self, sig):
+            self._proc.send_signal(sig)
+
+        def wait(self, timeout=None):
+            nonlocal gc_proc, gc_exited
+            self._waits += 1
+            if self._waits == 1:
+                deadline = time.monotonic() + 10.0
+                while not pid_file.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                gc_pid = int(pid_file.read_text().strip())
+                try:
+                    gc_proc = psutil.Process(gc_pid)
+                except psutil.NoSuchProcess:
+                    gc_exited = True
+                    raise
+                raise KeyboardInterrupt
+            if self._waits == 2:
+                raise subprocess.TimeoutExpired(cmd="pytest", timeout=timeout)
+            return self._proc.wait(timeout=timeout)
+
+        def kill(self):
+            self._proc.kill()
+
+    monkeypatch.setattr(run.cli.subprocess, "Popen", _InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run.cli._run_pytest([sys.executable, str(helper)], os.environ.copy())
+        assert gc_proc is not None
+        deadline = time.monotonic() + 5.0
+        while _is_alive(gc_proc) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        gc_exited = not _is_alive(gc_proc)
+        assert gc_exited
+    finally:
+        for proc in started:
+            if proc.returncode is None:
+                run.cli._kill_process_tree(proc.pid)
+                proc.kill()
+                proc.wait(timeout=5)
+        if gc_proc is not None:
+            try:
+                if gc_proc.is_running():
+                    gc_proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        elif not gc_exited and pid_file.exists():
+            try:
+                gc_pid = int(pid_file.read_text().strip())
+            except (OSError, ValueError):
+                gc_pid = None
+            if gc_pid is not None:
+                try:
+                    os.killpg(gc_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
 
 
 def test_build_pytest_args_exitfirst():
