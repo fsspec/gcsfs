@@ -83,6 +83,17 @@ def filter_cases_by_sweep_axis(cases):
     return [case for case in cases if case.sweep_axis in selected]
 
 
+def _record_unique_ids(cases, seen):
+    for case in cases:
+        if case.name in seen:
+            raise ValueError(
+                f"two cases share the benchmark id {case.name!r}; either two scenarios "
+                "share a case id, the variant changes nothing, or it sweeps an axis "
+                "benchmark_name() does not encode"
+            )
+        seen.add(case.name)
+
+
 class BaseBenchmarkConfigurator:
     def __init__(self, module_file):
         # GCSFS_SUBSYSTEM_CONFIG names an alternate config file in the group directory,
@@ -96,14 +107,6 @@ class BaseBenchmarkConfigurator:
 
         common = config["common"]
         scenarios = config["scenarios"]
-
-        benchmark_filter = os.environ.get("GCSFS_BENCHMARK_FILTER", "")
-        if benchmark_filter:
-            filter_names = [
-                name.strip().lower() for name in benchmark_filter.split(",")
-            ]
-            scenarios = [s for s in scenarios if s["name"].lower() in filter_names]
-
         return common, scenarios
 
     def generate_cases(self, include_disabled=False):
@@ -114,11 +117,13 @@ class BaseBenchmarkConfigurator:
         """
         common_config, scenarios = self._load_config()
         all_cases = []
+        seen = set()
 
         for scenario in scenarios:
             cases = self.build_cases(
                 scenario, common_config, include_disabled=include_disabled
             )
+            _record_unique_ids(cases, seen)
             all_cases.extend(cases)
 
         if all_cases:
@@ -163,6 +168,15 @@ class OneFactorConfigurator(BaseBenchmarkConfigurator):
     # key -> env var. A variant that sets such a key is skipped while the env var
     # is set, so a run-level override (e.g. --model-id) applies to every case.
     ENV_OVERRIDE_KEYS = {}
+    _seen_ids = None
+
+    def generate_cases(self, include_disabled=False):
+        prev_seen = self._seen_ids
+        self._seen_ids = set()
+        try:
+            return super().generate_cases(include_disabled=include_disabled)
+        finally:
+            self._seen_ids = prev_seen
 
     def shared_keys(self, scenario, common_config):
         """Family-shared keys merged into every case (may read the run env)."""
@@ -184,7 +198,15 @@ class OneFactorConfigurator(BaseBenchmarkConfigurator):
                 "also sets; set these under common:, not baseline:"
             )
         cases = [(self._make(base, {}, shared, sweep_axis="baseline"), True)]
-        for variant in scenario.get("variants", []):
+        variants = scenario.get("variants")
+        if variants is None:
+            variants = []
+        elif not isinstance(variants, list):
+            raise ValueError(
+                f"scenario {scenario.get('name')!r} variants: must be a list or null, "
+                f"got {variants!r}"
+            )
+        for variant in variants:
             if "axis" not in variant:
                 raise ValueError(
                     f"variant {variant!r} has no axis: name; every variant must say which "
@@ -211,14 +233,8 @@ class OneFactorConfigurator(BaseBenchmarkConfigurator):
             case = self._make(base, over, shared, sweep_axis=variant["axis"])
             cases.append((case, enabled))
 
-        seen = set()
-        for c, _ in cases:
-            if c.name in seen:
-                raise ValueError(
-                    f"two cases share the benchmark id {c.name!r}; either the variant "
-                    "changes nothing, or it sweeps an axis benchmark_name() does not encode"
-                )
-            seen.add(c.name)
+        seen = self._seen_ids if self._seen_ids is not None else set()
+        _record_unique_ids((c for c, _ in cases), seen)
         return [c for c, enabled in cases if enabled or include_disabled]
 
     def _make(self, base, over, shared, sweep_axis):

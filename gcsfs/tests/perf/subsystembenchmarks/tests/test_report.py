@@ -1,18 +1,29 @@
 import csv
 import json
+import logging
 
 import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks._common import report
 
 
-def test_generate_csv_returns_none_for_empty_json(tmp_path):
+def test_generate_csv_returns_none_for_empty_json(tmp_path, caplog):
     # pytest-benchmark 5.x creates the --benchmark-json file even when every case was
     # skipped, leaving it EMPTY. run_suite must get csv_path=None back (the signal run.py's
     # no-results guard consumes), not a JSONDecodeError crash that buries the real problem.
     p = tmp_path / "results.json"
     p.write_text("")
-    assert report.generate_csv(str(p), str(tmp_path)) is None
+    with caplog.at_level(logging.WARNING):
+        assert report.generate_csv(str(p), str(tmp_path)) is None
+    assert any("Failed to parse benchmark JSON" in r.message for r in caplog.records)
+
+
+def test_generate_csv_logs_malformed_json(tmp_path, caplog):
+    p = tmp_path / "results.json"
+    p.write_text("{not-json")
+    with caplog.at_level(logging.WARNING):
+        assert report.generate_csv(str(p), str(tmp_path)) is None
+    assert any("Failed to parse benchmark JSON" in r.message for r in caplog.records)
 
 
 def test_generate_csv_returns_none_when_no_benchmarks(tmp_path):

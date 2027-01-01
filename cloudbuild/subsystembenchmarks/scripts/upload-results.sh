@@ -8,7 +8,7 @@ if [[ -f env/bin/activate ]]; then
   source env/bin/activate
 fi
 
-DATE_DIR=$(date +%Y%m%d)
+DATE_DIR=$(date -u +%Y%m%d)
 RESULTS_DIR="gcsfs/tests/perf/subsystembenchmarks/__run__"
 # BigQuery ingestion reads gs://<prefix>-run-results/subsystembenchmarks/*.csv, so _MODE=ci
 # and non-scheduled (_RUN_SOURCE!=scheduled) artifacts go to sibling prefixes it never reads,
@@ -21,7 +21,7 @@ else
   ARTIFACT_ROOT="subsystembenchmarks"
 fi
 DEST="gs://$RESULTS_BUCKET/$ARTIFACT_ROOT/branch=$BRANCH_NAME/$DATE_DIR/$RUN_ID/"
-if [[ -d "$RESULTS_DIR" ]]; then
+if [[ -d "$RESULTS_DIR" ]] && compgen -G "$RESULTS_DIR/*" >/dev/null; then
   echo "Uploading subsystem benchmark result artifacts to $DEST"
   gcloud storage cp --recursive "$RESULTS_DIR"/* "$DEST"
 fi

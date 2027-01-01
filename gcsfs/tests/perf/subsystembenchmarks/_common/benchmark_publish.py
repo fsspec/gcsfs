@@ -6,7 +6,6 @@ pytest registers them.
 """
 
 import os
-import types
 
 from gcsfs.tests.perf._common import benchmark_stats
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, env, placement
@@ -93,27 +92,22 @@ def _timed_phase_nodes(params) -> int:
         return 1
     if not getattr(params, "MULTI_NODE", False):
         return 1
+    if placement.is_host_only(params):
+        return 1
     world_size = getattr(params, "world_size", None)
     if world_size is None:
         if not hasattr(params, "max_world_size"):
             return 1
         world_size = params.max_world_size()
-    accel = accelerator.accelerator_type()
     dpn = placement.devices_per_node()
-    timed_params = types.SimpleNamespace(
-        MULTI_NODE=True,
-        host_only=getattr(params, "host_only", False),
-        max_world_size=lambda: world_size,
-    )
-    result = placement.plan(
-        timed_params,
-        accel,
-        dpn,
-        nodes=None,
-    )
-    if isinstance(result, placement.Skip):
+    if world_size <= dpn:
         return 1
-    return result.active_nodes
+    if world_size % dpn != 0:
+        raise ValueError(
+            f"timed phase world_size={world_size} is not evenly divisible by "
+            f"devices_per_node={dpn}"
+        )
+    return world_size // dpn
 
 
 def publish_case_metadata(benchmark, params, window_start, window_end):

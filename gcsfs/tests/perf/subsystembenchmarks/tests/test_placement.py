@@ -34,19 +34,6 @@ def _case(name="c", ws=8, *, multi_node=False, host_only=False):
     )
 
 
-@pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
-    for key in (
-        accelerator.DEVICE_ENV,
-        placement.NODES_ENV,
-        placement.DEVICES_PER_NODE_ENV,
-        placement.COLLECTED_CASES_FILE_ENV,
-        placement.GROUP_ENV,
-    ):
-        monkeypatch.delenv(key, raising=False)
-    yield
-
-
 @pytest.fixture
 def on_cpu(monkeypatch):
     fake_device(monkeypatch, "cpu", 0)
@@ -210,6 +197,21 @@ def test_plan_world_size_asymmetric_and_validation():
         placement.plan_world_size(24, "gpu", 8, pod0)
     with pytest.raises(ValueError, match="needs 16 devices; host has 8"):
         placement.plan_world_size(16, "gpu", 8, pod0, multi_node_ok=False)
+
+
+def test_pytest_collection_finish_skips_write_without_run_benchmarks(
+    monkeypatch, tmp_path
+):
+    from gcsfs.tests.perf.subsystembenchmarks import conftest
+
+    out_file = tmp_path / "collected.json"
+    monkeypatch.setenv(placement.COLLECTED_CASES_FILE_ENV, str(out_file))
+    session = types.SimpleNamespace(
+        config=types.SimpleNamespace(getoption=lambda name, default=False: False),
+        items=[],
+    )
+    conftest.pytest_collection_finish(session)
+    assert not out_file.exists()
 
 
 def test_plan_normalizes_cuda_to_gpu():

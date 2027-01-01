@@ -35,7 +35,6 @@ _CI_DATALOADING_GROUPS = {
 def test_ci_config_yields_one_lifecycle_case(group, monkeypatch):
     monkeypatch.setenv("GCSFS_SUBSYSTEM_CONFIG", "configs.ci.yaml")
     monkeypatch.setenv("GCSFS_SUBSYSTEM_SWEEP_AXES", "baseline")  # run-ci.sh passes it
-    monkeypatch.delenv("GCSFS_BENCHMARK_FILTER", raising=False)
     configs = importlib.import_module(
         f"gcsfs.tests.perf.subsystembenchmarks.dataloading.{group}.configs"
     )
@@ -155,11 +154,7 @@ _CI_CHECKPOINT_GROUPS = {
 def test_ci_checkpoint_config_yields_multi_rank_save_and_load(group, monkeypatch):
     monkeypatch.setenv("GCSFS_SUBSYSTEM_CONFIG", "configs.ci.yaml")
     monkeypatch.setenv("GCSFS_SUBSYSTEM_SWEEP_AXES", "baseline")  # run-ci.sh passes it
-    for key in (
-        "GCSFS_BENCHMARK_FILTER",
-        "GCSFS_SUBSYSTEM_MODEL_ID",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_MODEL_ID", raising=False)
     configs = importlib.import_module(
         f"gcsfs.tests.perf.subsystembenchmarks.checkpointing.{group}.configs"
     )
@@ -298,6 +293,39 @@ def test_upload_results_works_without_nightly_venv():
     with open(path) as f:
         text = f.read()
     assert "if [[ -f env/bin/activate ]]; then" in text
+
+
+def test_upload_results_skips_empty_run_directory_and_uses_utc_date(tmp_path):
+    home = tmp_path / "home"
+    (home / "gcsfs/gcsfs/tests/perf/subsystembenchmarks/__run__").mkdir(parents=True)
+    (home / "ssb_cloudbuild.env").write_text(
+        "export MODE=nightly\nexport RUN_SOURCE=manual\n"
+        "export RESULTS_BUCKET=b-run-results\nexport BRANCH_NAME=main\n"
+        "export RUN_ID=b1\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "gcloud_calls"
+    (bin_dir / "gcloud").write_text('#!/bin/sh\necho "$@" >> "$GCLOUD_CALLS"\n')
+    (bin_dir / "gcloud").chmod(0o755)
+    script = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "upload-results.sh"
+    )
+    with open(script) as f:
+        assert "date -u +%Y%m%d" in f.read()
+    proc = subprocess.run(
+        ["bash", script],
+        env={
+            "HOME": str(home),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "GCLOUD_CALLS": str(calls),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not calls.exists()
 
 
 # --- run_case_with_timeout (run-ci.sh) ----------------------------------------------

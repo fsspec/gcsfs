@@ -12,8 +12,6 @@ import pytest
 from gcsfs.tests.perf._common.resource_monitor import ResourceMonitor
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 from gcsfs.tests.perf.subsystembenchmarks._common.benchmark_publish import (  # noqa: F401
-    publish_resource_metrics,
-    publish_round_stats,
     pytest_benchmark_generate_json,
     pytest_benchmark_update_machine_info,
 )
@@ -64,6 +62,8 @@ def pytest_collection_modifyitems(config, items):
 
 
 def pytest_collection_finish(session):
+    if not session.config.getoption("--run-benchmarks", default=False):
+        return
     out_path = os.environ.get(placement.COLLECTED_CASES_FILE_ENV)
     if not out_path:
         return
@@ -93,6 +93,20 @@ def pytest_collection_finish(session):
     entries = [cases_by_id[k] for k in sorted(cases_by_id)]
     with open(out_path, "w") as f:
         json.dump(entries, f)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _clean_subsystem_env(request):
+    """Isolate subsystem unit tests from caller ``GCSFS_SUBSYSTEM_*`` env."""
+    if request.config.getoption("--run-benchmarks", default=False):
+        yield
+        return
+    with pytest.MonkeyPatch.context() as mp:
+        for key in list(os.environ):
+            if key.startswith("GCSFS_SUBSYSTEM_"):
+                mp.delenv(key, raising=False)
+        mp.setenv(accelerator.DEVICE_ENV, "cpu")
+        yield
 
 
 @pytest.fixture

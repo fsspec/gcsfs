@@ -3,17 +3,6 @@ import pytest
 from gcsfs.tests.perf.subsystembenchmarks._common import nodes
 
 
-@pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
-    for key in (
-        nodes.NODES_ENV,
-        nodes.NODE_RANK_ENV,
-        nodes.LEADER_ADDR_ENV,
-        nodes.RDZV_PORT_ENV,
-    ):
-        monkeypatch.delenv(key, raising=False)
-
-
 def test_node_group_from_env_none_when_unset_or_one(monkeypatch):
     assert nodes.NodeGroup.from_env() is None
 

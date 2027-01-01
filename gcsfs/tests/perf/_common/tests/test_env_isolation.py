@@ -5,7 +5,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[5]
+SUBSYSTEM_CONFTEST = "gcsfs.tests.perf.subsystembenchmarks.conftest"
 CHECKPOINTING_CONFTEST = "gcsfs.tests.perf.subsystembenchmarks.checkpointing.conftest"
 
 
@@ -159,12 +162,24 @@ def test_env_guard_tolerates_fixtureless_tests_skipped_in_setup(tmp_path):
     assert "2 passed, 1 skipped" in proc.stdout, proc.stdout
 
 
-def test_checkpointing_conftest_skips_under_run_benchmarks(tmp_path):
+@pytest.fixture
+def require_psutil():
+    pytest.importorskip("psutil")
+
+
+def _clean_subsystem_env(**overrides):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GCSFS_SUBSYSTEM_")}
+    env.update(overrides)
+    return env
+
+
+def test_checkpointing_conftest_skips_under_run_benchmarks(tmp_path, require_psutil):
     """Under --run-benchmarks, checkpointing conftest leaves device/nodes/cache untouched."""
-    env = dict(os.environ)
-    env["GCSFS_SUBSYSTEM_DEVICE"] = "cuda"
-    env["GCSFS_SUBSYSTEM_NODES"] = "2"
-    env["GCSFS_SUBSYSTEM_MODEL_CACHE_DIR"] = "/custom/model/cache"
+    env = _clean_subsystem_env(
+        GCSFS_SUBSYSTEM_DEVICE="cuda",
+        GCSFS_SUBSYSTEM_NODES="2",
+        GCSFS_SUBSYSTEM_MODEL_CACHE_DIR="/custom/model/cache",
+    )
     test_source = (
         "import os\n"
         "def test_benchmark_env_unchanged():\n"
@@ -175,20 +190,21 @@ def test_checkpointing_conftest_skips_under_run_benchmarks(tmp_path):
     proc = _run_conftest_probe(
         tmp_path,
         test_source,
-        plugins=(CHECKPOINTING_CONFTEST,),
+        plugins=(SUBSYSTEM_CONFTEST, CHECKPOINTING_CONFTEST),
         env=env,
         extra_args=("--run-benchmarks",),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def test_checkpointing_conftest_pins_cpu_and_persists_session_cache(tmp_path):
+def test_checkpointing_conftest_pins_cpu_and_persists_session_cache(
+    tmp_path, require_psutil
+):
     """In infra mode, device is pinned to cpu, nodes unset, and session cache persists."""
-    env = {
-        k: v for k, v in os.environ.items() if k != "GCSFS_SUBSYSTEM_MODEL_CACHE_DIR"
-    }
-    env["GCSFS_SUBSYSTEM_DEVICE"] = "cuda"
-    env["GCSFS_SUBSYSTEM_NODES"] = "2"
+    env = _clean_subsystem_env(
+        GCSFS_SUBSYSTEM_DEVICE="cuda",
+        GCSFS_SUBSYSTEM_NODES="2",
+    )
     test_source = (
         "import os\n"
         "SEEN = []\n"
@@ -206,7 +222,71 @@ def test_checkpointing_conftest_pins_cpu_and_persists_session_cache(tmp_path):
     proc = _run_conftest_probe(
         tmp_path,
         test_source,
-        plugins=(CHECKPOINTING_CONFTEST,),
+        plugins=(SUBSYSTEM_CONFTEST, CHECKPOINTING_CONFTEST),
         env=env,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_subsystem_conftest_scrubs_session_before_module_fixtures_and_skips_in_benchmarks(
+    tmp_path, require_psutil
+):
+    """Session-scoped subsystem conftest cleans GCSFS_SUBSYSTEM_* before module fixtures
+    in infra mode and is a no-op under --run-benchmarks."""
+    dirty = _clean_subsystem_env(
+        GCSFS_SUBSYSTEM_DEVICE="cuda",
+        GCSFS_SUBSYSTEM_BUCKET_TYPE="hns",
+        GCSFS_SUBSYSTEM_SWEEP_AXES="workers",
+        GCSFS_SUBSYSTEM_CONFIG="configs.ci.yaml",
+        GCSFS_SUBSYSTEM_NODES="4",
+        GCSFS_SUBSYSTEM_CASES="bogus-case",
+    )
+    infra_src = (
+        "import os\n"
+        "import pytest\n"
+        "@pytest.fixture(scope='module')\n"
+        "def mod_env():\n"
+        "    return {\n"
+        "        k: os.environ.get(k)\n"
+        "        for k in (\n"
+        "            'GCSFS_SUBSYSTEM_DEVICE',\n"
+        "            'GCSFS_SUBSYSTEM_BUCKET_TYPE',\n"
+        "            'GCSFS_SUBSYSTEM_SWEEP_AXES',\n"
+        "            'GCSFS_SUBSYSTEM_CONFIG',\n"
+        "            'GCSFS_SUBSYSTEM_NODES',\n"
+        "            'GCSFS_SUBSYSTEM_CASES',\n"
+        "        )\n"
+        "    }\n"
+        "def test_clean(mod_env):\n"
+        "    assert mod_env['GCSFS_SUBSYSTEM_DEVICE'] == 'cpu'\n"
+        "    for k, v in mod_env.items():\n"
+        "        if k != 'GCSFS_SUBSYSTEM_DEVICE':\n"
+        "            assert v is None, (k, v)\n"
+    )
+    infra_dir = tmp_path / "infra"
+    infra_dir.mkdir()
+    infra = _run_conftest_probe(
+        infra_dir, infra_src, plugins=(SUBSYSTEM_CONFTEST,), env=dirty
+    )
+    assert infra.returncode == 0, infra.stdout + infra.stderr
+
+    bench_env = {k: v for k, v in dirty.items() if k != "GCSFS_SUBSYSTEM_CASES"}
+    bench_src = (
+        "import os\n"
+        "def test_preserved():\n"
+        "    assert os.environ.get('GCSFS_SUBSYSTEM_DEVICE') == 'cuda'\n"
+        "    assert os.environ.get('GCSFS_SUBSYSTEM_BUCKET_TYPE') == 'hns'\n"
+        "    assert os.environ.get('GCSFS_SUBSYSTEM_SWEEP_AXES') == 'workers'\n"
+        "    assert os.environ.get('GCSFS_SUBSYSTEM_CONFIG') == 'configs.ci.yaml'\n"
+        "    assert os.environ.get('GCSFS_SUBSYSTEM_NODES') == '4'\n"
+    )
+    bench_dir = tmp_path / "bench"
+    bench_dir.mkdir()
+    bench = _run_conftest_probe(
+        bench_dir,
+        bench_src,
+        plugins=(SUBSYSTEM_CONFTEST,),
+        env=bench_env,
+        extra_args=("--run-benchmarks",),
+    )
+    assert bench.returncode == 0, bench.stdout + bench.stderr

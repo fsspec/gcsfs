@@ -53,7 +53,8 @@ def generate_csv(json_path: str, results_dir: str):
     with open(json_path, "r") as f:
         try:
             data = json.load(f)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            logging.warning("Failed to parse benchmark JSON at %s: %s", json_path, exc)
             data = None
     if not data or not data.get("benchmarks"):
         logging.error("No benchmarks found in %s", json_path)
