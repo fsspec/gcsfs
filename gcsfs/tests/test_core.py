@@ -5042,6 +5042,65 @@ def fake_fs():
 
 
 @pytest.mark.parametrize(
+    "path",
+    ["bucket/file.pdf", "bucket/nested/file with space.txt"],
+)
+def test_gcsfile_name_matches_opened_path(fake_fs, path):
+    fake_fs.split_path.side_effect = CoreGCSFileSystem._split_path
+    with GCSFile(fake_fs, path, mode="rb", size=100, cache_type="none") as f:
+        assert f.name == f.path == path
+        # A text-mode wrapper exposes the underlying buffer's name as well.
+        wrapper = io.TextIOWrapper(f)
+        try:
+            assert wrapper.name == path
+        finally:
+            wrapper.detach()
+    assert f.name == path
+
+
+def test_gcsfile_name_preserves_subclass_property(fake_fs):
+    class LegacyNamedFile(GCSFile):
+        @property
+        def name(self):
+            return self.path
+
+    with LegacyNamedFile(
+        fake_fs, "bucket/file.txt", mode="rb", size=100, cache_type="none"
+    ) as f:
+        assert f.name == f.path
+
+
+def test_gcsfile_name_preserves_late_initialized_property(fake_fs):
+    class LegacyNamedFile(GCSFile):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._display_name = "custom.txt"
+
+        @property
+        def name(self):
+            return self._display_name
+
+    with LegacyNamedFile(
+        fake_fs, "bucket/file.txt", mode="rb", size=100, cache_type="none"
+    ) as f:
+        assert f.name == "custom.txt"
+
+
+def test_gcsfile_name_preserves_instance_attribute(fake_fs):
+    class LegacyNamedFile(GCSFile):
+        def __init__(self, *args, **kwargs):
+            self.name = "custom.txt"
+            super().__init__(*args, **kwargs)
+
+    with LegacyNamedFile(
+        fake_fs, "bucket/file.txt", mode="rb", size=100, cache_type="none"
+    ) as f:
+        assert f.name == "custom.txt"
+        f.name = "renamed.txt"
+        assert f.name == "renamed.txt"
+
+
+@pytest.mark.parametrize(
     "env_setting,open_kwarg,cache_type_arg,expected_cache,expected_source",
     [
         (None, None, None, "adaptive", "default"),
