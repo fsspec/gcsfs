@@ -4,6 +4,7 @@ Google Cloud Storage pythonic interface
 
 import asyncio
 import contextlib
+import inspect
 import io
 import json
 import logging
@@ -3083,8 +3084,12 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
                 cache_options=effective_cache_options,
                 **kwargs,
             )
-            # Preserve the standard file-like name attribute used by readers.
-            self.name = self.path
+            # Some file-like consumers use name rather than path. Do not
+            # overwrite a subclass workaround or evaluate its descriptor.
+            try:
+                inspect.getattr_static(self, "name")
+            except AttributeError:
+                self.name = self.path
             self.gcsfs = gcsfs
             self.bucket = bucket
             self.key = key

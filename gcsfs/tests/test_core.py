@@ -5058,6 +5058,48 @@ def test_gcsfile_name_matches_opened_path(fake_fs, path):
     assert f.name == path
 
 
+def test_gcsfile_name_preserves_subclass_property(fake_fs):
+    class LegacyNamedFile(GCSFile):
+        @property
+        def name(self):
+            return self.path
+
+    with LegacyNamedFile(
+        fake_fs, "bucket/file.txt", mode="rb", size=100, cache_type="none"
+    ) as f:
+        assert f.name == f.path
+
+
+def test_gcsfile_name_preserves_late_initialized_property(fake_fs):
+    class LegacyNamedFile(GCSFile):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._display_name = "custom.txt"
+
+        @property
+        def name(self):
+            return self._display_name
+
+    with LegacyNamedFile(
+        fake_fs, "bucket/file.txt", mode="rb", size=100, cache_type="none"
+    ) as f:
+        assert f.name == "custom.txt"
+
+
+def test_gcsfile_name_preserves_instance_attribute(fake_fs):
+    class LegacyNamedFile(GCSFile):
+        def __init__(self, *args, **kwargs):
+            self.name = "custom.txt"
+            super().__init__(*args, **kwargs)
+
+    with LegacyNamedFile(
+        fake_fs, "bucket/file.txt", mode="rb", size=100, cache_type="none"
+    ) as f:
+        assert f.name == "custom.txt"
+        f.name = "renamed.txt"
+        assert f.name == "renamed.txt"
+
+
 @pytest.mark.parametrize(
     "env_setting,open_kwarg,cache_type_arg,expected_cache,expected_source",
     [
