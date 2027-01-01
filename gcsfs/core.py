@@ -1364,7 +1364,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             except OSError:
                 # GET bucket failed, try ls; will have no metadata
                 exists = await self._ls(path)
-                if exists:
+                _, _, path_generation = self.split_path(path)
+                if exists or (path and path_generation is None):
                     out = {"name": path, "size": 0, "type": "directory"}
                 else:
                     raise FileNotFoundError(path)
@@ -2014,8 +2015,15 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         if concurrency is None:
             concurrency = DEFAULT_RM_CONCURRENCY
         paths = await self._expand_path(path, recursive=recursive, maxdepth=maxdepth)
-        files = [p for p in paths if self.split_path(p)[1]]
-        dirs = [p for p in paths if not self.split_path(p)[1]]
+        files = []
+        dirs = {}
+        for p in paths:
+            bucket, key, generation = self.split_path(p)
+            if key or generation is not None:
+                files.append(p)
+            elif bucket:
+                dirs[bucket] = None
+        dirs = list(dirs)
         exs = await self._delete_files(files, batchsize, concurrency=concurrency)
 
         # buckets
