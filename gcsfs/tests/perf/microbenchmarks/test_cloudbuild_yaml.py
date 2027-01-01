@@ -4,6 +4,8 @@ import pathlib
 import re
 import stat
 import subprocess
+import sys
+import time
 
 import pytest
 import yaml
@@ -642,3 +644,185 @@ sys.exit(0)
     )
     assert leak_res.returncode == 0
     assert "rapid-caches list permission denied" in leak_res.stderr
+
+
+def test_run_benchmarks_ssh_timeout_records_failure_once(tmp_path):
+    doc = _load_cloudbuild()
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "gcloud_calls.jsonl"
+    calls_file.write_text("", encoding="utf-8")
+
+    _write_executable(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    _write_executable(
+        bin_dir / "gcloud",
+        f"""#!/usr/bin/env python3
+import fcntl
+import json
+import sys
+
+args = sys.argv[1:]
+with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.write(json.dumps(args) + "\\n")
+
+if args[:2] == ["compute", "ssh"]:
+    sys.exit(255)
+if args[:3] == ["compute", "instances", "get-serial-port-output"]:
+    print("microbench-serial-port-tail")
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    overrides = {
+        "_INFRA_PREFIX": "test-pfx",
+        "_ZONE": "us-central1-c",
+        "_BENCHMARK_TYPE": "IO",
+        "_BUCKET_TYPES": "regional",
+        "_BENCHMARK_CONFIG": "pipe:",
+    }
+    assert (
+        _run_step(doc, "init-variables", workspace_dir, bin_dir, overrides).returncode
+        == 0
+    )
+
+    res = _run_step(
+        doc,
+        "run-benchmarks",
+        workspace_dir,
+        bin_dir,
+        overrides,
+        extra_env={"SSH_MAX_ATTEMPTS": "2", "SSH_SLEEP_SECONDS": "0"},
+    )
+    assert res.returncode == 1
+    assert "Timeout waiting for SSH." in res.stdout
+    assert "microbench-serial-port-tail" in res.stderr
+    failed = (workspace_dir / "FAILED").read_text(encoding="utf-8").splitlines()
+    assert failed == ["run-benchmarks"]
+
+    calls = [
+        json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()
+    ]
+    ssh_calls = [c for c in calls if c[:2] == ["compute", "ssh"]]
+    assert len(ssh_calls) == 2
+    assert "--project=test-project-101" in ssh_calls[0]
+    assert "--ssh-flag=-oConnectTimeout=15" in ssh_calls[0]
+    assert "--ssh-flag=-oBatchMode=yes" in ssh_calls[0]
+    assert any(
+        c[:3] == ["compute", "instances", "get-serial-port-output"] for c in calls
+    )
+
+
+def test_run_benchmarks_ssh_kills_hung_probe_and_records_failure_once(tmp_path):
+    doc = _load_cloudbuild()
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "gcloud_calls.jsonl"
+    calls_file.write_text("", encoding="utf-8")
+    child_pids_file = tmp_path / "child_pids"
+
+    _write_executable(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    _write_executable(
+        bin_dir / "gcloud",
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> {str(calls_file)!r}
+if [[ "$1 $2" == "compute ssh" ]]; then
+  {sys.executable!r} -c "import time; time.sleep(60)" &
+  echo "$!" >> {str(child_pids_file)!r}
+  wait
+  exit 0
+fi
+if [[ "$1 $2 $3" == "compute instances get-serial-port-output" ]]; then
+  echo "microbench-hung-probe-serial-tail"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    overrides = {
+        "_INFRA_PREFIX": "test-pfx",
+        "_ZONE": "us-central1-c",
+        "_BENCHMARK_TYPE": "IO",
+        "_BUCKET_TYPES": "regional",
+        "_BENCHMARK_CONFIG": "pipe:",
+    }
+    assert (
+        _run_step(doc, "init-variables", workspace_dir, bin_dir, overrides).returncode
+        == 0
+    )
+
+    start = time.monotonic()
+    res = _run_step(
+        doc,
+        "run-benchmarks",
+        workspace_dir,
+        bin_dir,
+        overrides,
+        extra_env={
+            "SSH_MAX_ATTEMPTS": "2",
+            "SSH_SLEEP_SECONDS": "0",
+            "SSH_ATTEMPT_TIMEOUT": "1",
+        },
+    )
+    elapsed = time.monotonic() - start
+
+    assert res.returncode == 1
+    assert elapsed < 10, f"hung SSH probe took {elapsed:.1f}s"
+    assert "Timeout waiting for SSH." in res.stdout
+    assert "microbench-hung-probe-serial-tail" in res.stderr
+    assert (workspace_dir / "FAILED").read_text(encoding="utf-8").splitlines() == [
+        "run-benchmarks"
+    ]
+    calls = calls_file.read_text(encoding="utf-8").splitlines()
+    assert sum(c.startswith("compute ssh ") for c in calls) == 2
+
+    child_pids = [int(p) for p in child_pids_file.read_text(encoding="utf-8").split()]
+    assert len(child_pids) == 2
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        alive = []
+        for pid in child_pids:
+            try:
+                os.kill(pid, 0)
+                alive.append(pid)
+            except ProcessLookupError:
+                pass
+        if not alive:
+            break
+        time.sleep(0.1)
+    assert not alive, f"hung child processes survived timeout: {alive}"
+
+
+def test_cloudbuild_worker_steps_do_not_execute_repo_scripts():
+    """Preserve the --inline-config trust boundary: never run repo scripts on the worker."""
+    raw = CLOUDBUILD_YAML_PATH.read_text(encoding="utf-8")
+    assert "wait_for_ssh.sh" not in raw
+
+    doc = _load_cloudbuild()
+    local_script_re = re.compile(
+        r"(?:^|[\s;&|!])(?:bash|sh|source|\.|python3?)\s+(?:\./)?(?:cloudbuild|gcsfs)/"
+        r"|(?:^|[\s;&|!])\./(?:cloudbuild|gcsfs)/"
+    )
+    for step in doc["steps"]:
+        script = step["args"][-1]
+        in_remote_block = False
+        for raw_line in script.splitlines():
+            line = raw_line.strip()
+            if re.match(r"^(?:SETUP|RUN|UPLOAD)_SCRIPT=\"$", line):
+                in_remote_block = True
+                continue
+            if in_remote_block:
+                if line == '"':
+                    in_remote_block = False
+                continue
+            if not line or line.startswith("#") or "--command=" in line:
+                continue
+            assert not local_script_re.search(
+                line
+            ), f"step {step['id']!r} executes repo script on Cloud Build worker: {line}"

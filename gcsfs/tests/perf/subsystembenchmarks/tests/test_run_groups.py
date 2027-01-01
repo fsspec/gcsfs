@@ -619,7 +619,10 @@ def test_cloudbuild_disables_leaked_rapid_caches_before_deleting_buckets():
     assert cb_yaml.index("TOKEN=$$(gcloud auth print-access-token") < cb_yaml.index(
         "gcloud storage buckets list"
     )
-    assert 'gcloud storage rm --recursive "gs://$$CLEAN_NAME" < /dev/null' in cb_yaml
+    assert (
+        'gcloud storage rm --recursive "gs://$$CLEAN_NAME" --quiet < /dev/null'
+        in cb_yaml
+    )
     assert (
         'gcloud storage buckets delete "gs://$$CLEAN_NAME" --quiet < /dev/null'
         in cb_yaml

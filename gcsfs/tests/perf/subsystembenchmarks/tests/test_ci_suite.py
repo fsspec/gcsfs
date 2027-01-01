@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -762,10 +763,19 @@ def test_cloudbuild_reaps_leaked_ci_and_nightly_case_buckets_only():
     assert not reaped("gcsfs-ci-ssb-models")
 
 
-def _run_step_with_fake_gcloud(tmp_path, step_id, build_vars, gcloud_body=""):
+def _run_step_with_fake_gcloud_result(
+    tmp_path,
+    step_id,
+    build_vars,
+    gcloud_body="",
+    *,
+    extra_env=None,
+    extra_bins=None,
+    allow_failure=False,
+):
     """Runs a cloud-sdk step against a fake gcloud (and a no-op sleep).
 
-    The step must succeed. Returns the gcloud calls in order.
+    Returns ``(proc, calls, workspace)``. Asserts success unless ``allow_failure`` is True.
     """
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -783,6 +793,10 @@ def _run_step_with_fake_gcloud(tmp_path, step_id, build_vars, gcloud_body=""):
     (bin_dir / "gcloud").chmod(0o755)
     (bin_dir / "sleep").write_text("#!/bin/sh\n")
     (bin_dir / "sleep").chmod(0o755)
+    for name, body in (extra_bins or {}).items():
+        tool = bin_dir / name
+        tool.write_text(body)
+        tool.chmod(0o755)
     script = (
         _cloudbuild_step_script(step_id)
         .replace("$$", "$")
@@ -794,12 +808,30 @@ def _run_step_with_fake_gcloud(tmp_path, step_id, build_vars, gcloud_body=""):
         "PROJECT_ID": "proj",
         "_INFRA_PREFIX": "gcsfs-ci-ssb",
     }
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
-        ["bash", "-c", script], env=env, capture_output=True, text=True
+        ["bash", "-c", script],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert not (workspace / "FAILED").exists(), proc.stdout + proc.stderr
-    return calls.read_text().splitlines()
+    if not allow_failure:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert not (workspace / "FAILED").exists(), proc.stdout + proc.stderr
+    return proc, calls.read_text().splitlines(), workspace
+
+
+def _run_step_with_fake_gcloud(tmp_path, step_id, build_vars, gcloud_body=""):
+    """Runs a cloud-sdk step against a fake gcloud (and a no-op sleep).
+
+    The step must succeed. Returns the gcloud calls in order.
+    """
+    _, calls, _ = _run_step_with_fake_gcloud_result(
+        tmp_path, step_id, build_vars, gcloud_body
+    )
+    return calls
 
 
 _LEAKED_RCU_BUCKET = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-hf-x-a2bbe381"
@@ -1346,3 +1378,860 @@ def test_ci_runs_common_and_subsystem_tests(tmp_path):
             assert (
                 expr in registered_markers
             ), f"unregistered pytest marker {expr!r} in pyproject.toml"
+
+
+def test_wait_for_ssh_retries_supports_optional_project_and_dumps_serial_on_timeout(
+    tmp_path,
+):
+    script = os.path.join(_REPO_ROOT, "cloudbuild", "wait_for_ssh.sh")
+    subprocess.run(["bash", "-n", script], check=True)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "gcloud_calls"
+    counter = tmp_path / "ssh_count"
+    (bin_dir / "sleep").write_text("#!/bin/sh\n")
+    (bin_dir / "sleep").chmod(0o755)
+    (bin_dir / "gcloud").write_text(
+        f"#!/bin/bash\n"
+        f'echo "$*" >> {calls}\n'
+        f'if [[ "$1 $2" == "compute ssh" ]]; then\n'
+        f"  n=$(cat {counter} 2>/dev/null || echo 0)\n"
+        f"  n=$((n + 1))\n"
+        f'  echo "$n" > {counter}\n'
+        f'  if [[ "${{FAIL_SSH_TIMES:-0}}" -ge "$n" ]]; then exit 255; fi\n'
+        f"  exit 0\n"
+        f"fi\n"
+        f'if [[ "$1 $2 $3" == "compute instances get-serial-port-output" ]]; then\n'
+        f'  echo "serial-boot-diagnostic-line"\n'
+        f"  exit 0\n"
+        f"fi\n"
+    )
+    (bin_dir / "gcloud").chmod(0o755)
+
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SSH_KEY_FILE": str(tmp_path / "key"),
+        "SSH_MAX_ATTEMPTS": "3",
+        "SSH_SLEEP_SECONDS": "0",
+    }
+
+    # 1. Succeeds on attempt 2 with explicit project and ConnectTimeout/BatchMode flags.
+    calls.write_text("")
+    counter.write_text("0")
+    proc = subprocess.run(
+        ["bash", script, "test-vm", "us-central1-a", "my-proj"],
+        env={**base_env, "FAIL_SSH_TIMES": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    recorded = calls.read_text().splitlines()
+    assert len(recorded) == 2
+    assert "--project=my-proj" in recorded[0]
+    assert "--ssh-flag=-oConnectTimeout=15" in recorded[0]
+    assert "--ssh-flag=-oBatchMode=yes" in recorded[0]
+
+    # 2. Works with 2 args (backward compatibility with e2e-tests-cloudbuild.yaml).
+    calls.write_text("")
+    counter.write_text("0")
+    proc = subprocess.run(
+        ["bash", script, "test-vm", "us-central1-a"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "--project=" not in calls.read_text()
+
+    # 3. On timeout, dumps serial port 1 tail and exits 1.
+    calls.write_text("")
+    counter.write_text("0")
+    proc = subprocess.run(
+        ["bash", script, "test-vm", "us-central1-a", "my-proj"],
+        env={**base_env, "FAIL_SSH_TIMES": "99"},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "serial-boot-diagnostic-line" in proc.stderr
+    recorded = calls.read_text().splitlines()
+    assert any(
+        "compute instances get-serial-port-output test-vm --project=my-proj --zone=us-central1-a --port=1"
+        in c
+        for c in recorded
+    )
+
+
+def test_wait_for_ssh_kills_hung_ssh_probe_and_child_processes(tmp_path):
+    script = os.path.join(_REPO_ROOT, "cloudbuild", "wait_for_ssh.sh")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "gcloud_calls"
+    child_pids_file = tmp_path / "child_pids"
+    (bin_dir / "sleep").write_text("#!/bin/sh\n")
+    (bin_dir / "sleep").chmod(0o755)
+    (bin_dir / "gcloud").write_text(
+        f"#!/bin/bash\n"
+        f'echo "$*" >> {calls}\n'
+        f'if [[ "$1 $2" == "compute ssh" ]]; then\n'
+        f'  "{sys.executable}" -c "import time; time.sleep(60)" &\n'
+        f'  echo "$!" >> {child_pids_file}\n'
+        f"  wait\n"
+        f"  exit 0\n"
+        f"fi\n"
+        f'if [[ "$1 $2 $3" == "compute instances get-serial-port-output" ]]; then\n'
+        f'  echo "hung-probe-serial-tail"\n'
+        f"  exit 0\n"
+        f"fi\n"
+    )
+    (bin_dir / "gcloud").chmod(0o755)
+
+    start = time.monotonic()
+    proc = subprocess.run(
+        ["bash", script, "test-vm", "us-central1-a", "my-proj"],
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SSH_KEY_FILE": str(tmp_path / "key"),
+            "SSH_MAX_ATTEMPTS": "2",
+            "SSH_SLEEP_SECONDS": "0",
+            "SSH_ATTEMPT_TIMEOUT": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    elapsed = time.monotonic() - start
+
+    assert proc.returncode == 1
+    assert elapsed < 10, f"hung SSH probe took {elapsed:.1f}s"
+    assert "hung-probe-serial-tail" in proc.stderr
+    recorded = calls.read_text().splitlines()
+    assert sum(c.startswith("compute ssh test-vm ") for c in recorded) == 2
+    child_pids = [int(p) for p in child_pids_file.read_text().split()]
+    assert len(child_pids) == 2
+    assert _wait_until_gone(child_pids, timeout_s=5) == []
+
+
+def test_subsystem_ssh_timeout_records_failed_step(tmp_path):
+    """SSH timeout in run-subsystembenchmarks must record FAILED once."""
+    fake_gcloud = """
+if [[ "$1 $2" == "compute ssh" ]]; then
+  exit 255
+fi
+if [[ "$1 $2 $3" == "compute instances get-serial-port-output" ]]; then
+  echo "vm-boot-log-tail"
+  exit 0
+fi
+exit 0
+"""
+    proc, calls, workspace = _run_step_with_fake_gcloud_result(
+        tmp_path,
+        "run-subsystembenchmarks",
+        {"VM_NAME": "ssb-vm-1234", "ZONE": "us-central1-a", "MODE": "nightly"},
+        fake_gcloud,
+        extra_env={"SSH_MAX_ATTEMPTS": "2", "SSH_SLEEP_SECONDS": "0"},
+        allow_failure=True,
+    )
+    assert proc.returncode != 0
+    failed = (workspace / "FAILED").read_text().splitlines()
+    assert failed == ["run-subsystembenchmarks"]
+    assert "vm-boot-log-tail" in proc.stderr
+    ssh_calls = [c for c in calls if c.startswith("compute ssh ssb-vm-1234 ")]
+    assert len(ssh_calls) == 2
+    assert "--ssh-flag=-oConnectTimeout=15" in ssh_calls[0]
+    assert "--ssh-flag=-oBatchMode=yes" in ssh_calls[0]
+
+
+def test_subsystem_ssh_kills_hung_probe_and_records_failure(tmp_path):
+    child_pids_file = tmp_path / "child_pids"
+    fake_gcloud = f"""
+if [[ "$1 $2" == "compute ssh" ]]; then
+  "{sys.executable}" -c "import time; time.sleep(60)" &
+  echo "$!" >> {child_pids_file}
+  wait
+  exit 0
+fi
+if [[ "$1 $2 $3" == "compute instances get-serial-port-output" ]]; then
+  echo "ssb-hung-probe-serial-tail"
+  exit 0
+fi
+exit 0
+"""
+    start = time.monotonic()
+    proc, calls, workspace = _run_step_with_fake_gcloud_result(
+        tmp_path,
+        "run-subsystembenchmarks",
+        {"VM_NAME": "ssb-vm-1234", "ZONE": "us-central1-a", "MODE": "nightly"},
+        fake_gcloud,
+        extra_env={
+            "SSH_MAX_ATTEMPTS": "2",
+            "SSH_SLEEP_SECONDS": "0",
+            "SSH_ATTEMPT_TIMEOUT": "1",
+        },
+        allow_failure=True,
+    )
+    elapsed = time.monotonic() - start
+
+    assert proc.returncode == 1
+    assert elapsed < 10, f"hung SSH probe took {elapsed:.1f}s"
+    assert (workspace / "FAILED").read_text().splitlines() == [
+        "run-subsystembenchmarks"
+    ]
+    assert "ssb-hung-probe-serial-tail" in proc.stderr
+    assert sum(c.startswith("compute ssh ssb-vm-1234 ") for c in calls) == 2
+    child_pids = [int(p) for p in child_pids_file.read_text().split()]
+    assert len(child_pids) == 2
+    assert _wait_until_gone(child_pids, timeout_s=5) == []
+
+
+def test_cloudbuild_worker_steps_do_not_execute_repo_scripts():
+    """Preserve the --inline-config trust boundary: never run repo scripts on the worker."""
+    cb_text = _cloudbuild_yaml()
+    assert "wait_for_ssh.sh" not in cb_text
+
+    doc = yaml.safe_load(cb_text)
+    local_script_re = re.compile(
+        r"(?:^|[\s;&|!])(?:bash|sh|source|\.|python3?)\s+(?:\./)?(?:cloudbuild|gcsfs)/"
+        r"|(?:^|[\s;&|!])\./(?:cloudbuild|gcsfs)/"
+    )
+    for step in doc["steps"]:
+        script = step["args"][-1]
+        for raw_line in script.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "--command=" in line:
+                continue
+            assert not local_script_re.search(
+                line
+            ), f"step {step['id']!r} executes repo script on Cloud Build worker: {line}"
+
+
+def test_setup_sh_retries_transient_apt_and_pip_failures(tmp_path):
+    setup_path = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+    )
+    fake_home = tmp_path / "home"
+    (fake_home / "gcsfs").mkdir(parents=True)
+    (fake_home / "ssb_cloudbuild.env").write_text(
+        'export GROUP="dataloading/webdataset"\nexport REQUIREMENTS_OVERRIDE=""\n'
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    apt_count = tmp_path / "apt_count"
+    pip_count = tmp_path / "pip_count"
+    calls = tmp_path / "calls.log"
+    (bin_dir / "sleep").write_text("#!/bin/sh\n")
+    (bin_dir / "sleep").chmod(0o755)
+    (bin_dir / "sudo").write_text(
+        f"#!/bin/bash\n"
+        f'echo "sudo $*" >> {calls}\n'
+        f'if [[ "$*" == *"apt-get install"* ]]; then\n'
+        f"  n=$(cat {apt_count} 2>/dev/null || echo 0)\n"
+        f"  n=$((n + 1))\n"
+        f'  echo "$n" > {apt_count}\n'
+        f'  if [[ "$n" -eq 1 ]]; then exit 100; fi\n'
+        f"fi\n"
+        f"exit 0\n"
+    )
+    (bin_dir / "sudo").chmod(0o755)
+    (bin_dir / "python3").write_text(
+        f"#!/bin/bash\n"
+        f'if [[ "$1 $2" == "-m venv" ]]; then\n'
+        f'  mkdir -p "$3/bin"\n'
+        f'  cat > "$3/bin/activate" << "EOF"\n'
+        f'export PATH="{bin_dir}:$PATH"\n'
+        f"EOF\n"
+        f"fi\n"
+    )
+    (bin_dir / "python3").chmod(0o755)
+    (bin_dir / "pip").write_text(
+        f"#!/bin/bash\n"
+        f'echo "pip($PIP_RETRIES/$PIP_DEFAULT_TIMEOUT) $*" >> {calls}\n'
+        f'if [[ "$1" == "list" ]]; then echo "[]"; exit 0; fi\n'
+        f'if [[ "$*" == *"-e ."* ]]; then\n'
+        f"  n=$(cat {pip_count} 2>/dev/null || echo 0)\n"
+        f"  n=$((n + 1))\n"
+        f'  echo "$n" > {pip_count}\n'
+        f'  if [[ "$n" -eq 1 ]]; then exit 1; fi\n'
+        f"fi\n"
+        f"exit 0\n"
+    )
+    (bin_dir / "pip").chmod(0o755)
+
+    proc = subprocess.run(
+        ["bash", setup_path],
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "HOME": str(fake_home),
+            "SETUP_RETRY_SLEEP_SECONDS": "0",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    recorded = calls.read_text().splitlines()
+    # Both apt-get update and apt-get install ran twice after the first install failed.
+    assert sum("apt-get update" in c for c in recorded) == 2
+    assert sum("apt-get install" in c for c in recorded) == 2
+    # pip install -e . retried once with PIP_RETRIES=5 / PIP_DEFAULT_TIMEOUT=60.
+    assert sum("pip(5/60) install -e ." in c for c in recorded) == 2
+
+    setup_text = open(setup_path).read()
+    assert "--connect-timeout 15 --max-time 300" in setup_text
+
+
+def test_setup_sh_retry_exhaustion_preserves_exit_code_backoff_and_redacts_args(
+    tmp_path,
+):
+    setup_path = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+    )
+    setup_text = open(setup_path).read()
+    retry_fn = setup_text.split("retry() {", 1)[1].split("\n}\n", 1)[0]
+    retry_def = "retry() {" + retry_fn + "\n}\n"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleeps = tmp_path / "sleeps.log"
+    attempts = tmp_path / "attempts.log"
+    (bin_dir / "sleep").write_text(f'#!/bin/sh\necho "$*" >> {sleeps}\n')
+    (bin_dir / "sleep").chmod(0o755)
+    (bin_dir / "fake_pip").write_text(
+        f'#!/bin/sh\necho "attempt" >> {attempts}\nexit 42\n'
+    )
+    (bin_dir / "fake_pip").chmod(0o755)
+
+    secret = "dummy_secret_token_value"
+    script = (
+        "set -euo pipefail\n"
+        + retry_def
+        + f'retry fake_pip install "https://user:{secret}@example.com/pkg.whl"\n'
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SETUP_RETRY_ATTEMPTS": "3",
+            "SETUP_RETRY_SLEEP_SECONDS": "5",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 42
+    assert len(attempts.read_text().splitlines()) == 3
+    assert sleeps.read_text().splitlines() == ["5", "10"]
+    assert "Command 'fake_pip' failed" in proc.stderr
+    assert secret not in proc.stderr
+    assert secret not in proc.stdout
+
+
+def test_cleanup_leaked_resources_scopes_cache_checks_skips_disabling_and_caps_budget(
+    tmp_path,
+):
+    plain_bkt = "gcsfs-ci-ssb-regional-62b31d50-read-hf-x-11111111"
+    ci_bkt = "gcsfs-ci-ssb-ci-62b31d50-read-hf-x-11111112"
+    running_rcu_bkt = "gcsfs-ci-ssb-hns_rcu_warm-62b31d50-read-hf-x-22222221"
+    disabled_rcu_bkt = "gcsfs-ci-ssb-standard_rcu_z-62b31d50-read-hf-x-22222222"
+    disabled_upper_rcu_bkt = (
+        "gcsfs-ci-ssb-standard_rcu_cold-62b31d50-read-hf-x-22222223"
+    )
+    stuck_rcu_bkt = "gcsfs-ci-ssb-hns_rcu_z-62b31d50-read-hf-x-22222224"
+    purged_rcu_bkt = "gcsfs-ci-ssb-standard_rcu_warm-62b31d50-read-hf-x-22222225"
+    ac_bkt = "gcsfs-ci-ssb-rapid_cache_cold-62b31d50-read-hf-x-33333333"
+    disabled_ac_bkt = "gcsfs-ci-ssb-rapid_cache_warm-62b31d50-read-hf-x-33333334"
+    fake_gcloud = f"""
+case "$*" in
+  "auth print-access-token"*)
+    echo "fake-token"
+    ;;
+  "storage buckets list"*)
+    echo "gs://{plain_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{ci_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{running_rcu_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{disabled_rcu_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{disabled_upper_rcu_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{stuck_rcu_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{purged_rcu_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{ac_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{disabled_ac_bkt}/ 2026-01-01T00:00:00+00:00"
+    ;;
+  "storage buckets anywhere-caches list gs://{ac_bkt}"*)
+    printf 'us-central1-a\\trunning\\n'
+    ;;
+  "storage buckets anywhere-caches list gs://{disabled_ac_bkt}"*)
+    printf 'us-central1-a\\tdisabled\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{running_rcu_bkt}"*)
+    printf '{running_rcu_bkt}/us-central1-a\\trunning\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{disabled_rcu_bkt}"*)
+    printf '{disabled_rcu_bkt}/us-central1-a\\tdisabled\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{disabled_upper_rcu_bkt}"*)
+    printf '{disabled_upper_rcu_bkt}/us-central1-a\\tDISABLED\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{stuck_rcu_bkt}"*)
+    printf '{stuck_rcu_bkt}/us-central1-a\\tdisabled-other\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{purged_rcu_bkt}"*)
+    ;;
+esac
+"""
+    curl_calls = tmp_path / "curl_calls"
+    curl_calls.touch()
+    fake_curl = f'#!/bin/bash\necho "$*" >> {curl_calls}\nexit 0\n'
+
+    run1 = tmp_path / "run1"
+    run1.mkdir()
+    proc, calls, _ = _run_step_with_fake_gcloud_result(
+        run1,
+        "cleanup-leaked-resources",
+        {"RESULTS_BUCKET": "gcsfs-ci-ssb-run-results"},
+        fake_gcloud,
+        extra_bins={"curl": fake_curl},
+    )
+
+    # Plain regional and CI buckets never own caches, so skip cache lookups and delete directly.
+    for bkt in (plain_bkt, ci_bkt):
+        assert not any(f"anywhere-caches list gs://{bkt}" in c for c in calls)
+        assert not any(f"rapid-caches list gs://{bkt}" in c for c in calls)
+        assert f"storage rm --recursive gs://{bkt} --quiet" in calls
+        assert not any(f"storage buckets delete gs://{bkt}" in c for c in calls)
+
+    # RCU bucket with RUNNING cache: disable, empty objects, log deferral, skip bucket delete.
+    assert any(
+        f"rapid-caches disable {running_rcu_bkt}/us-central1-a" in c for c in calls
+    )
+    assert f"storage rm --recursive gs://{running_rcu_bkt}/** --quiet" in calls
+    assert not any(f"storage buckets delete gs://{running_rcu_bkt}" in c for c in calls)
+    assert "deferring bucket deletion" in proc.stdout
+    assert f"rcu:{running_rcu_bkt}/us-central1-a=running" in proc.stdout
+
+    # RCU buckets with disabled/DISABLED cache: do NOT call rapid-caches
+    # disable again, empty objects, log deferral, and skip bucket delete.
+    for bkt in (disabled_rcu_bkt, disabled_upper_rcu_bkt):
+        assert not any(f"rapid-caches disable {bkt}/" in c for c in calls)
+        assert f"storage rm --recursive gs://{bkt}/** --quiet" in calls
+        assert not any(f"storage buckets delete gs://{bkt}" in c for c in calls)
+        assert (
+            f"Removed objects from gs://{bkt}; deferring bucket deletion" in proc.stdout
+        )
+
+    # RCU bucket with an unrecognized state: still attempt disable and defer bucket delete.
+    assert any(
+        f"rapid-caches disable {stuck_rcu_bkt}/us-central1-a" in c for c in calls
+    )
+    assert f"storage rm --recursive gs://{stuck_rcu_bkt}/** --quiet" in calls
+    assert not any(f"storage buckets delete gs://{stuck_rcu_bkt}" in c for c in calls)
+
+    # RCU bucket whose cache is no longer listed: delete bucket normally.
+    assert any(f"rapid-caches list gs://{purged_rcu_bkt}" in c for c in calls)
+    assert f"storage rm --recursive gs://{purged_rcu_bkt} --quiet" in calls
+
+    # Rapid Cache (Anywhere Cache) bucket: triggers anywhere-caches list, disables via
+    # bounded fail-fast curl, empties objects, and defers bucket deletion.
+    assert any(f"anywhere-caches list gs://{ac_bkt}" in c for c in calls)
+    assert not any(f"rapid-caches list gs://{ac_bkt}" in c for c in calls)
+    curl_lines = curl_calls.read_text().splitlines()
+    assert any(
+        f"/b/{ac_bkt}/anywhereCaches/us-central1-a/disable" in c
+        and "-fsS" in c
+        and "--connect-timeout 15" in c
+        and "--max-time 60" in c
+        for c in curl_lines
+    )
+    assert f"storage rm --recursive gs://{ac_bkt}/** --quiet" in calls
+    assert not any(f"storage buckets delete gs://{ac_bkt}" in c for c in calls)
+    assert (
+        f"Removed objects from gs://{ac_bkt}; deferring bucket deletion" in proc.stdout
+    )
+
+    # Disabled Anywhere Cache bucket: skips redundant disable curl, still defers delete.
+    assert any(f"anywhere-caches list gs://{disabled_ac_bkt}" in c for c in calls)
+    assert not any(f"/b/{disabled_ac_bkt}/" in c for c in curl_lines)
+    assert f"storage rm --recursive gs://{disabled_ac_bkt}/** --quiet" in calls
+    assert not any(f"storage buckets delete gs://{disabled_ac_bkt}" in c for c in calls)
+
+    # Budget=0 stops the bucket loop immediately without removing any bucket.
+    run2 = tmp_path / "run2"
+    run2.mkdir()
+    budget_calls = _run_step_with_fake_gcloud(
+        run2,
+        "cleanup-leaked-resources",
+        {
+            "RESULTS_BUCKET": "gcsfs-ci-ssb-run-results",
+            "CLEANUP_BUDGET_SECONDS": "0",
+        },
+        fake_gcloud,
+    )
+    assert not any("storage rm" in c or "buckets delete" in c for c in budget_calls)
+
+
+def test_cleanup_leaked_resources_logs_cache_and_delete_warnings(tmp_path):
+    list_err_bkt = "gcsfs-ci-ssb-standard_rcu_z-62b31d50-read-hf-x-44444441"
+    disable_err_bkt = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-hf-x-44444442"
+    ac_disable_err_bkt = "gcsfs-ci-ssb-rapid_cache_cold-62b31d50-read-hf-x-44444445"
+    fallback_ok_bkt = "gcsfs-ci-ssb-regional-62b31d50-read-hf-x-44444443"
+    both_fail_bkt = "gcsfs-ci-ssb-regional-62b31d50-read-hf-x-44444444"
+    fake_gcloud = f"""
+case "$*" in
+  "storage buckets list"*)
+    echo "gs://{list_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{disable_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{ac_disable_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{fallback_ok_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{both_fail_bkt}/ 2026-01-01T00:00:00+00:00"
+    ;;
+  "storage buckets anywhere-caches list gs://{ac_disable_err_bkt}"*)
+    printf 'us-central1-a\\trunning\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{list_err_bkt}"*)
+    echo "ERROR: rapid-caches list PERMISSION_DENIED" >&2
+    exit 1
+    ;;
+  "alpha storage buckets rapid-caches list gs://{disable_err_bkt}"*)
+    printf '{disable_err_bkt}/us-central1-a\\trunning\\n'
+    ;;
+  "alpha storage buckets rapid-caches disable {disable_err_bkt}/us-central1-a"*)
+    echo "ERROR: rapid-caches disable PERMISSION_DENIED" >&2
+    exit 1
+    ;;
+  "storage rm --recursive gs://{fallback_ok_bkt} --quiet"*)
+    echo "ERROR: rm unmatched objects" >&2
+    exit 1
+    ;;
+  "storage buckets delete gs://{fallback_ok_bkt} --quiet"*)
+    exit 0
+    ;;
+  "storage rm --recursive gs://{both_fail_bkt} --quiet"*)
+    echo "ERROR: object delete denied" >&2
+    exit 1
+    ;;
+  "storage buckets delete gs://{both_fail_bkt} --quiet"*)
+    echo "ERROR: bucket not empty" >&2
+    exit 1
+    ;;
+esac
+"""
+    failing_curl = (
+        "#!/bin/bash\n"
+        'echo "curl: (22) The requested URL returned error: 403" >&2\n'
+        "exit 22\n"
+    )
+    proc, calls, _ = _run_step_with_fake_gcloud_result(
+        tmp_path,
+        "cleanup-leaked-resources",
+        {"RESULTS_BUCKET": "gcsfs-ci-ssb-run-results"},
+        fake_gcloud,
+        extra_bins={"curl": failing_curl},
+    )
+
+    assert (
+        f"Warning: could not list Rapid Cache Ultra caches on gs://{list_err_bkt}: "
+        "ERROR: rapid-caches list PERMISSION_DENIED" in proc.stdout
+    )
+    assert (
+        f"Warning: could not disable Rapid Cache Ultra cache {disable_err_bkt}/us-central1-a: "
+        "ERROR: rapid-caches disable PERMISSION_DENIED" in proc.stdout
+    )
+    assert (
+        f"Warning: could not disable anywhere-cache on gs://{ac_disable_err_bkt} "
+        "in zone us-central1-a: curl: (22) The requested URL returned error: 403"
+        in proc.stdout
+    )
+    assert (
+        f"Removed objects from gs://{disable_err_bkt}; deferring bucket deletion"
+        in proc.stdout
+    )
+    # Fallback delete succeeds silently when `storage rm --recursive` fails.
+    assert f"storage buckets delete gs://{fallback_ok_bkt} --quiet" in calls
+    assert f"Warning: could not delete gs://{fallback_ok_bkt}" not in proc.stdout
+    # When both `rm` and `buckets delete` fail, both distinct error tails are logged.
+    assert (
+        f"Warning: could not delete gs://{both_fail_bkt}: "
+        "ERROR: bucket not empty (rm: ERROR: object delete denied)" in proc.stdout
+    )
+
+
+def test_cleanup_leaked_resources_prioritizes_cache_free_buckets_under_budget(tmp_path):
+    """Cache-free buckets must be reaped before leading deferred cache buckets consume the budget."""
+    rcu_cold_1 = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-a-11111111"
+    rcu_cold_2 = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-b-11111112"
+    rcu_cold_3 = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-c-11111113"
+    regional_bkt = "gcsfs-ci-ssb-regional-62b31d50-read-r-22222221"
+    rcu_warm_bkt = "gcsfs-ci-ssb-standard_rcu_warm-62b31d50-read-s-33333331"
+    zonal_bkt = "gcsfs-ci-ssb-zonal-62b31d50-read-z-44444441"
+
+    clock_file = tmp_path / "clock"
+    clock_file.write_text("1770000000\n")
+    real_date = shutil.which("date")
+    fake_date = (
+        f"#!/bin/bash\n"
+        f'if [[ "$*" == "+%s" ]]; then\n'
+        f"  cat {clock_file}\n"
+        f"  exit 0\n"
+        f"fi\n"
+        f'exec "{real_date}" "$@"\n'
+    )
+    fake_gcloud = f"""
+case "$*" in
+  "storage buckets list"*)
+    echo "gs://{rcu_cold_1}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{rcu_cold_2}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{rcu_cold_3}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{regional_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{rcu_warm_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{zonal_bkt}/ 2026-01-01T00:00:00+00:00"
+    ;;
+  "alpha storage buckets rapid-caches list gs://{rcu_cold_1}"*)
+    printf '{rcu_cold_1}/us-central1-a\\tdisabled\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{rcu_cold_2}"*)
+    printf '{rcu_cold_2}/us-central1-a\\tdisabled\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{rcu_cold_3}"*)
+    printf '{rcu_cold_3}/us-central1-a\\tdisabled\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{rcu_warm_bkt}"*)
+    printf '{rcu_warm_bkt}/us-central1-a\\trunning\\n'
+    ;;
+  "storage rm "*)
+    now=$(cat {clock_file})
+    echo $((now + 2)) > {clock_file}
+    ;;
+esac
+"""
+    proc, calls, _ = _run_step_with_fake_gcloud_result(
+        tmp_path,
+        "cleanup-leaked-resources",
+        {
+            "RESULTS_BUCKET": "gcsfs-ci-ssb-run-results",
+            "CLEANUP_BUDGET_SECONDS": "5",
+        },
+        fake_gcloud,
+        extra_bins={"date": fake_date},
+    )
+
+    assert (
+        "Reached cleanup time budget (5s); stopping leaked bucket sweep." in proc.stdout
+    )
+    rm_calls = [c for c in calls if c.startswith("storage rm ")]
+    # Budget=5 with +2s per bucket processes 3 buckets total: both cache-free
+    # buckets first, then one cache-capable bucket before stopping.
+    assert len(rm_calls) == 3, rm_calls
+    assert set(rm_calls[:2]) == {
+        f"storage rm --recursive gs://{regional_bkt} --quiet",
+        f"storage rm --recursive gs://{zonal_bkt} --quiet",
+    }
+    first_cache_lookup = next(
+        i for i, c in enumerate(calls) if "rapid-caches list" in c
+    )
+    last_tier0_rm = max(
+        i
+        for i, c in enumerate(calls)
+        if c
+        in (
+            f"storage rm --recursive gs://{regional_bkt} --quiet",
+            f"storage rm --recursive gs://{zonal_bkt} --quiet",
+        )
+    )
+    assert last_tier0_rm < first_cache_lookup
+
+    # Intra-tier randomization: cache-capable buckets are shuffled rather than
+    # always visited in ascending lexicographical order across runs.
+    tier1_bkts = [
+        f"gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-{i:02d}-555555{i:02d}"
+        for i in range(10)
+    ]
+    list_lines = "\n".join(
+        f'    echo "gs://{b}/ 2026-01-01T00:00:00+00:00"' for b in tier1_bkts
+    )
+    shuffle_gcloud = f"""
+case "$*" in
+  "storage buckets list"*)
+{list_lines}
+    ;;
+esac
+"""
+    orders = []
+    for run_idx in range(2):
+        run_dir = tmp_path / f"shuffle_{run_idx}"
+        run_dir.mkdir()
+        _, run_calls, _ = _run_step_with_fake_gcloud_result(
+            run_dir,
+            "cleanup-leaked-resources",
+            {"RESULTS_BUCKET": "gcsfs-ci-ssb-run-results"},
+            shuffle_gcloud,
+        )
+        orders.append(
+            [
+                c.split("gs://", 1)[1].split(" ", 1)[0]
+                for c in run_calls
+                if c.startswith("alpha storage buckets rapid-caches list gs://")
+            ]
+        )
+    assert all(sorted(order) == tier1_bkts for order in orders)
+    assert any(order != tier1_bkts for order in orders), orders
+
+
+def test_cleanup_leaked_resources_disables_ux_progress_and_summarizes_dotted_errors(
+    tmp_path,
+):
+    ux_log = tmp_path / "ux_style.log"
+    ac_list_err_bkt = "gcsfs-ci-ssb-rapid_cache_cold-62b31d50-read-x-66666661"
+    rcu_list_err_bkt = "gcsfs-ci-ssb-standard_rcu_z-62b31d50-read-x-66666662"
+    rcu_disable_err_bkt = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-x-66666663"
+    delete_err_bkt = "gcsfs-ci-ssb-regional-62b31d50-read-x-66666664"
+    cr_err_bkt = "gcsfs-ci-ssb-zonal-62b31d50-read-x-66666665"
+
+    fake_gcloud = f"""
+echo "${{CLOUDSDK_CORE_INTERACTIVE_UX_STYLE:-UNSET}}" >> {ux_log}
+case "$*" in
+  "storage buckets list"*)
+    echo "gs://{ac_list_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{rcu_list_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{rcu_disable_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{delete_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{cr_err_bkt}/ 2026-01-01T00:00:00+00:00"
+    ;;
+  "storage buckets anywhere-caches list gs://{ac_list_err_bkt}"*)
+    printf '  \\n..ERROR: (gcloud.storage.buckets.anywhere-caches.list) HTTPError 403: Forbidden.\\n...........\\n' >&2
+    exit 1
+    ;;
+  "alpha storage buckets rapid-caches list gs://{rcu_list_err_bkt}"*)
+    printf '  \\n..ERROR: (gcloud.alpha.storage.buckets.rapid-caches.list) PERMISSION_DENIED\\n............\\n' >&2
+    exit 1
+    ;;
+  "alpha storage buckets rapid-caches list gs://{rcu_disable_err_bkt}"*)
+    printf '{rcu_disable_err_bkt}/us-central1-a\\trunning\\n'
+    ;;
+  "alpha storage buckets rapid-caches disable {rcu_disable_err_bkt}/us-central1-a"*)
+    printf '%s\\n' '  ' \\
+      '...ERROR: (gcloud.alpha.storage.buckets.rapid-caches.disable) HTTPError 404: Cache not found.' \\
+      '............' >&2
+    exit 1
+    ;;
+  "storage rm --recursive gs://{delete_err_bkt} --quiet"*)
+    printf 'Removing objects:\\n..ERROR: (gcloud.storage.rm) HTTPError 403: AccessDenied.\\n...............\\n' >&2
+    exit 1
+    ;;
+  "storage buckets delete gs://{delete_err_bkt} --quiet"*)
+    printf '  \\n..ERROR: (gcloud.storage.buckets.delete) HTTPError 409: Bucket not empty.\\n...............\\n' >&2
+    exit 1
+    ;;
+  "storage rm --recursive gs://{cr_err_bkt} --quiet"*)
+    printf '.....\\n' >&2
+    exit 1
+    ;;
+  "storage buckets delete gs://{cr_err_bkt} --quiet"*)
+    printf '...\\rERROR: HTTPError 409: Bucket has active lock.\\r.....\\n' >&2
+    exit 1
+    ;;
+esac
+"""
+    proc, _, _ = _run_step_with_fake_gcloud_result(
+        tmp_path,
+        "cleanup-leaked-resources",
+        {"RESULTS_BUCKET": "gcsfs-ci-ssb-run-results"},
+        fake_gcloud,
+    )
+
+    ux_values = ux_log.read_text().splitlines()
+    assert ux_values and set(ux_values) == {"OFF"}
+
+    assert (
+        f"Warning: could not list anywhere-caches on gs://{ac_list_err_bkt}: "
+        "ERROR: (gcloud.storage.buckets.anywhere-caches.list) HTTPError 403: Forbidden."
+        in proc.stdout
+    )
+    assert (
+        f"Warning: could not list Rapid Cache Ultra caches on gs://{rcu_list_err_bkt}: "
+        "ERROR: (gcloud.alpha.storage.buckets.rapid-caches.list) PERMISSION_DENIED"
+        in proc.stdout
+    )
+    assert (
+        f"Warning: could not disable Rapid Cache Ultra cache {rcu_disable_err_bkt}/us-central1-a: "
+        "ERROR: (gcloud.alpha.storage.buckets.rapid-caches.disable) HTTPError 404: Cache not found."
+        in proc.stdout
+    )
+    assert (
+        f"Warning: could not delete gs://{delete_err_bkt}: "
+        "ERROR: (gcloud.storage.buckets.delete) HTTPError 409: Bucket not empty. "
+        "(rm: ERROR: (gcloud.storage.rm) HTTPError 403: AccessDenied.)" in proc.stdout
+    )
+    assert (
+        f"Warning: could not delete gs://{cr_err_bkt}: "
+        "ERROR: HTTPError 409: Bucket has active lock." in proc.stdout
+    )
+    warning_lines = [
+        line for line in proc.stdout.splitlines() if line.startswith("Warning:")
+    ]
+    assert len(warning_lines) == 5
+    for line in warning_lines:
+        assert not re.search(r": \.{2,}$", line), line
+        assert "..ERROR:" not in line, line
+
+
+def test_cleanup_leaked_resources_classifies_deferred_object_removal_outcomes(tmp_path):
+    ok_bkt = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-ok-77777771"
+    empty_bkt = "gcsfs-ci-ssb-standard_rcu_z-62b31d50-read-em-77777772"
+    err_bkt = "gcsfs-ci-ssb-rapid_cache_cold-62b31d50-read-er-77777773"
+
+    fake_gcloud = f"""
+case "$*" in
+  "storage buckets list"*)
+    echo "gs://{ok_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{empty_bkt}/ 2026-01-01T00:00:00+00:00"
+    echo "gs://{err_bkt}/ 2026-01-01T00:00:00+00:00"
+    ;;
+  "alpha storage buckets rapid-caches list gs://{ok_bkt}"*)
+    printf '{ok_bkt}/us-central1-a\\tdisabled\\n'
+    ;;
+  "alpha storage buckets rapid-caches list gs://{empty_bkt}"*)
+    printf '{empty_bkt}/us-central1-a\\tdisabled\\n'
+    ;;
+  "storage buckets anywhere-caches list gs://{err_bkt}"*)
+    printf 'us-central1-a\\tdisabled\\n'
+    ;;
+  "storage rm --recursive gs://{ok_bkt}/** --quiet"*)
+    exit 0
+    ;;
+  "storage rm --recursive gs://{empty_bkt}/** --quiet"*)
+    printf '%s\\n' \\
+      'ERROR: (gcloud.storage.rm) The following URLs matched no objects or files:' \\
+      'gs://{empty_bkt}/**' '.....' >&2
+    exit 1
+    ;;
+  "storage rm --recursive gs://{err_bkt}/** --quiet"*)
+    printf '  \\n..ERROR: (gcloud.storage.rm) HTTPError 403: AccessDenied.\\n...........\\n' >&2
+    exit 1
+    ;;
+esac
+"""
+    proc, _, _ = _run_step_with_fake_gcloud_result(
+        tmp_path,
+        "cleanup-leaked-resources",
+        {"RESULTS_BUCKET": "gcsfs-ci-ssb-run-results"},
+        fake_gcloud,
+    )
+
+    assert (
+        f"Removed objects from gs://{ok_bkt}; deferring bucket deletion while cache(s) "
+        f"remain listed (rcu:{ok_bkt}/us-central1-a=disabled)" in proc.stdout
+    )
+    assert f"Warning: could not remove objects from gs://{ok_bkt}" not in proc.stdout
+
+    assert (
+        f"No objects remaining in gs://{empty_bkt}; deferring bucket deletion while cache(s) "
+        f"remain listed (rcu:{empty_bkt}/us-central1-a=disabled)" in proc.stdout
+    )
+    assert f"Warning: could not remove objects from gs://{empty_bkt}" not in proc.stdout
+
+    assert (
+        f"Warning: could not remove objects from gs://{err_bkt}: "
+        "ERROR: (gcloud.storage.rm) HTTPError 403: AccessDenied.; "
+        "deferring bucket deletion while cache(s) remain listed (anywhere-cache:us-central1-a=disabled)"
+        in proc.stdout
+    )
+    assert f"Removed objects from gs://{err_bkt}" not in proc.stdout
+    assert f"No objects remaining in gs://{err_bkt}" not in proc.stdout

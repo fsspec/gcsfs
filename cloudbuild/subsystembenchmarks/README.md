@@ -29,7 +29,7 @@ There are three pipelines:
 
 > **A run creates billable resources in your project.** The default machine is
 > one `c4-standard-192` VM with a 50 GB Hyperdisk Balanced boot disk,
-> TIER_1 networking, and gVNIC. The pipeline may run for up to four hours. Each
+> TIER_1 networking, and gVNIC. The pipeline may run for up to five hours. Each
 > benchmark case also creates a temporary GCS bucket, uploads a synthetic
 > corpus, and reads that corpus for every configured round.
 >
@@ -112,7 +112,7 @@ need `roles/compute.networkUser` on the selected network or subnetwork.
 | :--- | :--- |
 | `generate-ssh-key` | Creates a build-scoped SSH key and registers it with OS Login. |
 | `init-variables` | Validates required substitutions and the bucket profile, derives region/resource names, and writes the remote environment file. |
-| `cleanup-leaked-resources` | Best-effort deletion of VMs older than ten hours whose names match the infrastructure prefix. |
+| `cleanup-leaked-resources` | Best-effort reap of VMs and case buckets older than ten hours matching `_INFRA_PREFIX`: prioritizes cache-free buckets ahead of cache-capable buckets (shuffled within each tier), scopes Anywhere Cache and RCU lookups by bucket type, disables active caches, empties objects while deferring bucket deletion until attached caches finish disabling, and caps the bucket sweep at a 300s time budget. |
 | `create-buckets` | Ensures the persistent HNS results bucket exists in the run region. |
 | `create-vm` | Creates the Ubuntu benchmark VM with the selected machine type, gVNIC, and TIER_1 networking. |
 | `run-subsystembenchmarks` | Waits for SSH, copies the source, creates a virtual environment, installs dependencies and overrides, runs the group, and uploads available artifacts. |

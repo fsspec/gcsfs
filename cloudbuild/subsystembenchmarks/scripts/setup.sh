@@ -1,22 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PIP_RETRIES=5
+export PIP_DEFAULT_TIMEOUT=60
+
+# Retry transient mirror/network failures (apt mirror 404s, GitHub SSL timeouts).
+retry() {
+  local max_attempts="${SETUP_RETRY_ATTEMPTS:-3}"
+  local delay="${SETUP_RETRY_SLEEP_SECONDS:-10}"
+  local attempt=1
+  local rc=0
+  while true; do
+    rc=0
+    "$@" && return 0 || rc=$?
+    if (( attempt >= max_attempts )); then
+      return "$rc"
+    fi
+    # Log only the command name (never full args, which may contain credentialed URLs).
+    echo "Command '$1' failed (attempt ${attempt}/${max_attempts}, exit ${rc}), retrying in ${delay}s" >&2
+    sleep "$delay"
+    delay=$((delay * 2))
+    attempt=$((attempt + 1))
+  done
+}
+
 source "$HOME/ssb_cloudbuild.env"
 cd "$HOME/gcsfs"
 
-sudo apt-get update >/dev/null
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-  python3-pip python3-venv git >/dev/null
+retry bash -c 'sudo apt-get update >/dev/null && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pip python3-venv git >/dev/null'
 python3 -m venv env
 source env/bin/activate
-pip install --upgrade pip >/dev/null
+retry pip install --upgrade pip >/dev/null
 
 # Manual gcloud builds submit omits .git, which leaves hatch-vcs without a version.
 if [[ ! -d .git ]]; then
   export SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0"
 fi
-pip install -e . >/dev/null
-pip install -r "gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt" \
+retry pip install -e . >/dev/null
+retry pip install -r "gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt" \
   -r "gcsfs/tests/perf/subsystembenchmarks/$GROUP/requirements.txt" >/dev/null
 
 if [[ "${GROUP}" == "checkpointing/pytorch_lightning" || "${GROUP}" == "checkpointing/ray_pytorch" ]]; then
@@ -37,7 +58,7 @@ with open(sys.argv[1]) as f:
       mkdir -p /tmp/gcloud-install
       (
         cd /tmp/gcloud-install
-        curl -sSO https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz
+        curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -O https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-x86_64.tar.gz
         tar -xf google-cloud-cli-linux-x86_64.tar.gz
       )
       GCLOUD="/tmp/gcloud-install/google-cloud-sdk/bin/gcloud"
@@ -59,8 +80,8 @@ read -r -a REQUIREMENT_SPECS <<< "$REQUIREMENTS_OVERRIDE"
 if ((${#REQUIREMENT_SPECS[@]})); then
   # Resolve any dependencies needed by the override, then reinstall only the
   # requested packages in case an existing installation has the same version.
-  pip install -- "${REQUIREMENT_SPECS[@]}"
-  pip install --no-deps --force-reinstall -- "${REQUIREMENT_SPECS[@]}"
+  retry pip install -- "${REQUIREMENT_SPECS[@]}"
+  retry pip install --no-deps --force-reinstall -- "${REQUIREMENT_SPECS[@]}"
 fi
 REQUIREMENTS_OVERRIDE="${REQUIREMENT_SPECS[*]}"
 REQUIREMENTS_RESOLVED=$(pip list --format=json)
