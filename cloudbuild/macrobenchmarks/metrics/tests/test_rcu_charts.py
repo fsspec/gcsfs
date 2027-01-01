@@ -2,12 +2,11 @@
 measured) set it so gcsfs writes RAPID objects to RCU buckets over gRPC; by
 default writes go over HTTP (STANDARD)."""
 
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
+
+from gcsfs.tests.perf._common import helm_test_utils as htu
 
 WORKLOADS = (
     Path(__file__).resolve().parents[4] / "gcsfs/tests/perf/macrobenchmarks/workloads"
@@ -16,27 +15,13 @@ CHARTS = ["hf-datasets-pytorch-lightning", "ray-data-ray-train-pytorch"]
 
 
 def _workload_env(chart, *sets):
-    helm = shutil.which("helm")
-    if not helm:
-        pytest.skip("helm binary not available")
-    chart_dir = WORKLOADS / chart / "helm_chart"
-    cmd = [
-        helm,
-        "template",
+    docs = htu.render(
+        WORKLOADS / chart / "helm_chart",
         "t",
-        str(chart_dir),
-        "-f",
-        str(chart_dir / "values_base.yaml"),
-    ]
-    for value in sets:
-        cmd += ["--set", value]
-    rendered = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
-    jobset = next(
-        d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "JobSet"
+        values_files=("values_base.yaml",),
+        set_values=sets,
     )
-    pod = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
-    (container,) = pod["containers"]
-    return {e["name"]: e.get("value") for e in container["env"]}
+    return htu.container_env(htu.container(htu.jobset(docs)))
 
 
 @pytest.mark.parametrize("chart", CHARTS)

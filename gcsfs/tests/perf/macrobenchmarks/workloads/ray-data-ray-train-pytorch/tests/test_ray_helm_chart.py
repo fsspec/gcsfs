@@ -2,22 +2,14 @@
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
+
+from gcsfs.tests.perf._common import helm_test_utils as htu
 
 HELM_CHART_DIR = Path(__file__).resolve().parents[1] / "helm_chart"
-
-
-def _helm_bin() -> str:
-    helm_bin = shutil.which("helm") or os.environ.get("HELM_BIN", "")
-    if not helm_bin or not os.path.isfile(helm_bin):
-        pytest.skip("helm binary not available")
-    return helm_bin
 
 
 def _render_raw(
@@ -26,21 +18,14 @@ def _render_raw(
     namespace: str | None = None,
     set_json: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
-    cmd = [
-        _helm_bin(),
-        "template",
+    return htu.render_raw(
+        HELM_CHART_DIR,
         release,
-        str(HELM_CHART_DIR),
-        "-f",
-        str(HELM_CHART_DIR / "values_base.yaml"),
-    ]
-    if namespace is not None:
-        cmd += ["--namespace", namespace]
-    for value in sets:
-        cmd += ["--set", value]
-    for value in set_json:
-        cmd += ["--set-json", value]
-    return subprocess.run(cmd, capture_output=True, text=True)
+        values_files=("values_base.yaml",),
+        set_values=sets,
+        set_json=set_json,
+        extra_args=("--namespace", namespace) if namespace is not None else (),
+    )
 
 
 def _render(
@@ -49,44 +34,34 @@ def _render(
     namespace: str | None = None,
     set_json: tuple[str, ...] = (),
 ) -> list[dict]:
-    result = _render_raw(*sets, release=release, namespace=namespace, set_json=set_json)
-    assert result.returncode == 0, result.stderr
-    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+    return htu.render(
+        HELM_CHART_DIR,
+        release,
+        values_files=("values_base.yaml",),
+        set_values=sets,
+        set_json=set_json,
+        extra_args=("--namespace", namespace) if namespace is not None else (),
+    )
 
 
 def _jobset(resources: list[dict]) -> dict:
-    return next(r for r in resources if r.get("kind") == "JobSet")
+    return htu.jobset(resources)
 
 
 def _pod_template(resources: list[dict]) -> dict:
-    return _jobset(resources)["spec"]["replicatedJobs"][0]["template"]["spec"][
-        "template"
-    ]
+    return htu.pod_template(_jobset(resources))
 
 
 def _container(resources: list[dict]) -> dict:
-    (container,) = _pod_template(resources)["spec"]["containers"]
-    return container
+    return htu.container(_jobset(resources))
 
 
 def _container_env(resources: list[dict]) -> dict[str, str | None]:
-    return {e["name"]: e.get("value") for e in _container(resources)["env"]}
-
-
-EXCLUSIVE_NODE_TERM = {
-    "topologyKey": "kubernetes.io/hostname",
-    "namespaceSelector": {},
-    "labelSelector": {
-        "matchLabels": {"gcsfs-macrobench/exclusive-node": "true"},
-    },
-}
+    return htu.container_env(_container(resources))
 
 
 def _required_anti_affinity_terms(resources: list[dict]) -> list[dict]:
-    affinity = _pod_template(resources)["spec"].get("affinity") or {}
-    return affinity.get("podAntiAffinity", {}).get(
-        "requiredDuringSchedulingIgnoredDuringExecution", []
-    )
+    return htu.required_anti_affinity_terms(htu.pod_spec(_jobset(resources)))
 
 
 def test_cpu_default_render():
@@ -209,7 +184,7 @@ def test_gpu_shared_cluster_render():
                 "matchLabels": {"jobset.sigs.k8s.io/jobset-name": "rel-a"},
             },
         },
-        EXCLUSIVE_NODE_TERM,
+        htu.EXCLUSIVE_NODE_TERM,
     ]
 
 
@@ -346,7 +321,7 @@ def test_tpu_render():
     assert env["ACCELERATOR"] == "tpu"
     assert env["USE_GPU"] == "false"
     assert pod_tmpl["metadata"]["labels"]["gcsfs-macrobench/exclusive-node"] == "true"
-    assert EXCLUSIVE_NODE_TERM in _required_anti_affinity_terms(resources)
+    assert htu.EXCLUSIVE_NODE_TERM in _required_anti_affinity_terms(resources)
     assert len(_required_anti_affinity_terms(resources)) == 2
 
     # 1-node 2x2x1 with priority class.

@@ -93,6 +93,8 @@ jobs:
           pytest gcsfs/tests/perf/microbenchmarks --run-benchmarks-infra
       - name: Run Macrobenchmark Infrastructure Unit Tests
         run: |
+          source cloudbuild/macrobenchmarks/scripts/lib.sh
+          install_helm
           pip install -r cloudbuild/macrobenchmarks/metrics/requirements-test.txt
           pip install --no-deps torchdata
           PYTHONPATH=.:cloudbuild/macrobenchmarks pytest cloudbuild/macrobenchmarks/metrics/tests
@@ -179,6 +181,10 @@ jobs:
           if [[ -z "$TARGETS" ]]; then
             echo "Missing targets for shard: $SHARD" >&2
             exit 1
+          fi
+          if [[ "$SHARD" == "dataloading-and-common" ]]; then
+            source cloudbuild/macrobenchmarks/scripts/lib.sh
+            install_helm
           fi
           read -r -a args <<< "$TARGETS"
           if [[ -n "$IGNORE" ]]; then

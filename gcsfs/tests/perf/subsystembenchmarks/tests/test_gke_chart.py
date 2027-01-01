@@ -2,7 +2,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -10,6 +9,8 @@ import time
 
 import pytest
 import yaml
+
+from gcsfs.tests.perf._common import helm_test_utils as htu
 
 _REPO_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "..")
@@ -19,9 +20,6 @@ _LAUNCHER = os.path.join(_CHART_DIR, "launcher.sh")
 _RUN_GKE = os.path.join(
     _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-gke.sh"
 )
-
-_HAS_HELM = shutil.which("helm") is not None
-needs_helm = pytest.mark.skipif(not _HAS_HELM, reason="helm CLI not installed")
 
 _GPU_IMAGE = (
     "nvcr.io/nvidia/pytorch:26.08-py3@sha256:"
@@ -41,52 +39,52 @@ _GIB_IMAGE = (
 # --------------------------------------------------------------------------
 
 
-def _render(release, *args):
-    cmd = ["helm", "template", release, _CHART_DIR, *args]
-    return subprocess.run(cmd, capture_output=True, text=True)
-
-
-def _render_ok(release, *args):
-    return _parse_render(_render(release, *args))
-
-
-def _parse_render(proc):
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+def _group_by_kind(rendered_docs):
     docs = {}
-    for doc in yaml.safe_load_all(proc.stdout):
-        if doc:
-            docs.setdefault(doc["kind"], []).append(doc)
+    for doc in rendered_docs:
+        docs.setdefault(doc["kind"], []).append(doc)
     return docs
 
 
+def _render(release, *args):
+    return htu.render_raw(_CHART_DIR, release, extra_args=args)
+
+
+def _render_ok(release, *args):
+    return _group_by_kind(htu.render(_CHART_DIR, release, extra_args=args))
+
+
 def _job(docs):
-    return docs["JobSet"][0]["spec"]["replicatedJobs"][0]["template"]["spec"]
+    return htu.job_spec(docs["JobSet"][0])
 
 
 def _pod(docs):
-    return _job(docs)["template"]
+    return htu.pod_template(docs["JobSet"][0])
 
 
 def _container(docs):
-    return _pod(docs)["spec"]["containers"][0]
+    return htu.container(docs["JobSet"][0])
 
 
 def _env(docs):
-    return {e["name"]: e.get("value") for e in _container(docs)["env"]}
+    return htu.container_env(_container(docs))
 
 
 def _tpu(*args):
     return ("--set", "accelerator=tpu", "--set", "serviceAccount=ssb-ksa", *args)
 
 
-@needs_helm
 def test_helm_lint_passes():
-    proc = subprocess.run(["helm", "lint", _CHART_DIR], capture_output=True, text=True)
+    proc = subprocess.run(
+        [htu.helm_bin(), "lint", _CHART_DIR],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "0 chart(s) failed" in proc.stdout
 
 
-@needs_helm
 @pytest.mark.parametrize("nodes", (1, 2))
 def test_gpu_pod_uses_workload_identity_and_dra_rdma(nodes):
     """Pod networking keeps Workload Identity; RDMA NICs come from a DRA claim.
@@ -168,7 +166,6 @@ def test_gpu_pod_uses_workload_identity_and_dra_rdma(nodes):
     )
 
 
-@needs_helm
 def test_gpu_service_account_and_rdma_claim_template_are_configurable():
     docs = _render_ok(
         "ssb-save-1n-abcd",
@@ -184,7 +181,6 @@ def test_gpu_service_account_and_rdma_claim_template_are_configurable():
     ]
 
 
-@needs_helm
 def test_gpu_queue_adds_label_and_tas_annotation_without_cpu_requests():
     docs = _render_ok("ssb-save-2n-abcd", "--set", "nodes=2", "--set", "kueueQueue=q1")
     assert docs["JobSet"][0]["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "q1"
@@ -196,7 +192,6 @@ def test_gpu_queue_adds_label_and_tas_annotation_without_cpu_requests():
     assert set(_container(docs)["resources"]["requests"]) == {"nvidia.com/gpu"}
 
 
-@needs_helm
 def test_tpu_one_node_pod_spec():
     docs = _render_ok("ssb-save-1n-abcd", *_tpu())
     labels = docs["JobSet"][0]["metadata"]["labels"]
@@ -240,7 +235,6 @@ def test_tpu_one_node_pod_spec():
     assert not any(k.startswith("NCCL_") or k == "GLOO_SOCKET_IFNAME" for k in env)
 
 
-@needs_helm
 def test_tpu_two_nodes_placement_policy_is_optional():
     docs = _render_ok("ssb-save-2n-abcd", *_tpu("--set", "nodes=2"))
     spec = _pod(docs)["spec"]
@@ -259,7 +253,6 @@ def test_tpu_two_nodes_placement_policy_is_optional():
     assert selector["cloud.google.com/placement-policy-name"] == "pp"
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("release", "args", "message"),
     [
@@ -283,7 +276,6 @@ def test_chart_rejects_invalid_values(release, args, message):
     assert message in proc.stdout + proc.stderr
 
 
-@needs_helm
 @pytest.mark.parametrize("acc_args", [(), _tpu()])
 def test_pod_hands_sigterm_to_launcher_with_time_to_clean_up(acc_args):
     """PID 1 must be the launcher (not a wrapper shell) so SIGTERM reaches it."""
@@ -293,7 +285,6 @@ def test_pod_hands_sigterm_to_launcher_with_time_to_clean_up(acc_args):
     assert script.strip().splitlines()[-1] == "exec bash /etc/ssb-launcher/launcher.sh"
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("bucket_type", "pinned"),
     [
@@ -316,7 +307,6 @@ def test_zone_pin_follows_bucket_type(bucket_type, pinned):
     assert (selector.get("topology.kubernetes.io/zone") == "us-central1-c") is pinned
 
 
-@needs_helm
 def test_chart_plumbs_labels_namespace_and_run_values():
     docs = _render_ok(
         "ssb-wds-1n-abcd",
@@ -355,7 +345,6 @@ def test_chart_plumbs_labels_namespace_and_run_values():
     assert env["SSB_REQUIRE_AMPLIFICATION"] == "1"
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
@@ -370,7 +359,6 @@ def test_chart_passes_parallel_upload_switch_to_pods(args, expected):
     assert _env(docs)["SSB_PARALLEL_UPLOAD"] == expected
 
 
-@needs_helm
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
@@ -1197,7 +1185,6 @@ def test_run_gke_rejects_bad_invocations_before_listing(tmp_path, args, message)
     assert not calls
 
 
-@needs_helm
 def test_run_gke_helm_values_cannot_be_injected(tmp_path):
     injected = "a,gcsfsRepo=https://evil.example/repo.git"
     proc, _ = _run_gke(
@@ -1219,9 +1206,7 @@ def test_run_gke_helm_values_cannot_be_injected(tmp_path):
     rest = tokens[2:]
     ctx = rest.index("--kube-context")
     del rest[ctx : ctx + 2]
-    docs = _parse_render(
-        subprocess.run(["helm", "template", *rest], capture_output=True, text=True)
-    )
+    docs = _group_by_kind(htu.render(rest[1], rest[0], extra_args=rest[2:]))
     env = _env(docs)
     assert env["SSB_FILTER"] == injected
     assert env["GCSFS_REPO"] == "https://github.com/fsspec/gcsfs.git"

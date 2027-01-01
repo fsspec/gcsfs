@@ -9,7 +9,6 @@ import csv
 import json
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -25,6 +24,8 @@ from metrics.tests.test_rcu_scripts import (  # noqa: F401 (fixtures)
     env,
     init_env,
 )
+
+from gcsfs.tests.perf._common import helm_test_utils as htu
 
 CLOUDBUILD = yaml.safe_load(
     (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text()
@@ -157,34 +158,15 @@ def test_seed_release_never_gets_parallel_upload(env):
 
 def _hf_pl_workload_env(*helm_args):
     """The workload container env of the hf-datasets-pytorch-lightning chart."""
-    helm = shutil.which("helm")
-    if not helm:
-        pytest.skip("helm binary not available")
     chart_dir = (
         REPO
         / "gcsfs/tests/perf/macrobenchmarks/workloads/hf-datasets-pytorch-lightning"
         / "helm_chart"
     )
-    rendered = subprocess.run(
-        [
-            helm,
-            "template",
-            "t",
-            str(chart_dir),
-            "-f",
-            str(chart_dir / "values_base.yaml"),
-            *helm_args,
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    jobset = next(
-        d for d in yaml.safe_load_all(rendered) if d and d["kind"] == "JobSet"
+    docs = htu.render(
+        chart_dir, "t", values_files=("values_base.yaml",), extra_args=helm_args
     )
-    pod = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
-    (container,) = pod["containers"]
-    return {e["name"]: e.get("value") for e in container["env"]}
+    return htu.container_env(htu.container(htu.jobset(docs)))
 
 
 def test_chart_turns_parallel_upload_on_and_finalizes():

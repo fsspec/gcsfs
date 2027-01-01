@@ -1259,9 +1259,33 @@ def test_ci_runs_common_and_subsystem_tests(tmp_path):
         '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
     )
     fake_pytest.chmod(0o755)
+    # Stub helm with the pinned version from lib.sh (and fail loudly on curl) so
+    # dataloading-and-common's install_helm call never hits get.helm.sh or leaks
+    # /tmp/tmp.*.
+    lib_sh = os.path.join(
+        _REPO_ROOT, "cloudbuild", "macrobenchmarks", "scripts", "lib.sh"
+    )
+    with open(lib_sh) as f:
+        pinned_helm = re.search(r'^HELM_VERSION="([^"]+)"', f.read(), re.M).group(1)
+    helm_calls_file = tmp_path / "helm_calls.log"
+    helm_calls_file.write_text("")
+    fake_helm = bin_dir / "helm"
+    fake_helm.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" >> "$HELM_CALLS"\n'
+        f'if [[ "${{1:-}}" == "version" ]]; then echo "{pinned_helm}"; exit 0; fi\n'
+        'echo "unexpected helm call: $*" >&2\nexit 1\n'
+    )
+    fake_helm.chmod(0o755)
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(
+        '#!/usr/bin/env bash\necho "unexpected network call: curl $*" >&2\nexit 1\n'
+    )
+    fake_curl.chmod(0o755)
     base_env = {
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "PYTEST_CALLS": str(calls_file),
+        "HELM_CALLS": str(helm_calls_file),
     }
 
     # Missing TARGETS must fail fast rather than invoking pytest with no paths.
@@ -1298,6 +1322,7 @@ def test_ci_runs_common_and_subsystem_tests(tmp_path):
         ), f"shard {shard!r} ignores its own target: {targets} vs {ignores}"
 
         calls_file.write_text("")
+        helm_calls_file.write_text("")
         subprocess.run(
             ["bash", "-eo", "pipefail", "-c", run_script],
             cwd=_REPO_ROOT,
@@ -1322,6 +1347,11 @@ def test_ci_runs_common_and_subsystem_tests(tmp_path):
             expected_argv.extend(["-m", entry["marker"]])
         expected_argv.append("--run-benchmarks-infra")
         assert shard_calls == [expected_argv], (shard, shard_calls)
+        helm_calls = helm_calls_file.read_text().splitlines()
+        if shard == "dataloading-and-common":
+            assert helm_calls, "dataloading-and-common shard must invoke install_helm"
+        else:
+            assert helm_calls == [], (shard, helm_calls)
 
         all_targets |= targets
         all_ignores |= ignores
