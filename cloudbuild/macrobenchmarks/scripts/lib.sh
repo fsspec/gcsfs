@@ -158,6 +158,24 @@ delete_bucket_and_caches() {
   gcloud storage buckets delete "gs://$bucket" --project="${PROJECT_ID}" --quiet || true
 }
 
+# Best-effort delete of all firewall rules attached to <network> in PROJECT_ID.
+# Filters server-side by network suffix and re-checks the exact network basename
+# client-side (matching both bare names and full self-link URLs).
+delete_network_firewalls() {
+  local LC_ALL=C network="${1:-}" fw_name fw_net
+  local -a FIREWALLS=()
+  [[ "$network" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || return 1
+  while IFS=$'\t ' read -r fw_name fw_net _; do
+    if [[ -n "$fw_name" && -n "$fw_net" && "${fw_net##*/}" == "$network" ]]; then
+      FIREWALLS+=("$fw_name")
+    fi
+  done < <(gcloud compute firewall-rules list --project="${PROJECT_ID}" --filter="network~'/networks/${network}$'" --format="value(name,network)" < /dev/null || true)
+  if (( ${#FIREWALLS[@]} > 0 )); then
+    echo "Deleting firewall rules: ${FIREWALLS[*]}"
+    gcloud compute firewall-rules delete "${FIREWALLS[@]}" --project="${PROJECT_ID}" --quiet < /dev/null || true
+  fi
+}
+
 # Copy _DATASET_PATH into the per-run dataset bucket with gcloud, which writes
 # STANDARD objects (RAPID on a zonal bucket).
 copy_dataset_into_run_bucket() {

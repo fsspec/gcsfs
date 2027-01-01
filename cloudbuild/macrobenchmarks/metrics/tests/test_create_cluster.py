@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+REPO = Path(__file__).resolve().parents[4]
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -29,6 +30,8 @@ case "$*" in
   "container clusters list"*)
     [ -n "$STUB_LIST_FAIL" ] && exit 1
     [ -n "$STUB_CLUSTER_LOCATIONS" ] && printf '%s\n' $STUB_CLUSTER_LOCATIONS ;;
+  "compute firewall-rules list"*)
+    [ -n "$STUB_FIREWALLS" ] && printf '%s\n' "$STUB_FIREWALLS" ;;
 esac
 exit 0
 """
@@ -73,7 +76,11 @@ def env(tmp_path):
 def _run(script, env, **overrides):
     env = {**env, **overrides}
     proc = subprocess.run(
-        ["bash", str(SCRIPTS / script)], env=env, capture_output=True, text=True
+        ["bash", str(SCRIPTS / script)],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
     )
     log = Path(env["STUB_LOG"])
     calls = log.read_text().splitlines() if log.exists() else []
@@ -175,3 +182,58 @@ def test_cleanup_falls_back_to_recorded_location_when_lookup_fails(env):
     assert proc.returncode == 0, proc.stderr
     (delete,) = _calls(calls, "gcloud container clusters delete")
     assert "--zone=region1-c" in delete
+
+
+def firewall_rule_rows(network, extra_matching_names=()):
+    """Return ``(all_rows, non_matching_rows)`` for firewall-rule filter tests."""
+    base = "https://www.googleapis.com/compute/v1/projects"
+    non_matching_rows = [
+        f"fw-bare-prefix\tdev-{network}",
+        f"fw-bare-suffix\t{network}-prod",
+        f"fw-bare-digit-suffix\t{network}0",
+        "fw-bare-default\tdefault",
+        f"fw-url-prefix\t{base}/test-project/global/networks/dev-{network}",
+        f"fw-url-suffix\t{base}/test-project/global/networks/{network}-prod",
+        f"fw-url-digit-suffix\t{base}/test-project/global/networks/{network}0",
+        f"fw-url-default\t{base}/other-project/global/networks/default",
+        "fw-empty-net\t",
+    ]
+    all_rows = [
+        f"fw-keep-bare\t{network}",
+        f"fw-keep-url\t{base}/test-project/global/networks/{network}",
+        *(
+            f"{name}\t{base}/test-project/global/networks/{network}"
+            for name in extra_matching_names
+        ),
+        *non_matching_rows,
+    ]
+    return all_rows, non_matching_rows
+
+
+def test_cleanup_filters_firewall_rules_by_exact_network_and_quotes_array(env):
+    Path(env["BUILD_VARS_FILE"]).write_text(
+        "export CLUSTER_NAME=test-cluster\n"
+        "export NETWORK_NAME=bench-net-12345678\n"
+        "export SUBNET_NAME=test-subnet\n"
+        "export REGION=region1\n"
+    )
+    all_rows, non_matching_rows = firewall_rule_rows(
+        "bench-net-12345678", extra_matching_names=("pyproject.*",)
+    )
+    proc, calls = _run("cleanup_cluster.sh", env, STUB_FIREWALLS="\n".join(all_rows))
+
+    assert proc.returncode == 0, proc.stderr
+    (fw_list,) = _calls(calls, "gcloud compute firewall-rules list")
+    assert "--filter=network~'/networks/bench-net-12345678$'" in fw_list
+    assert "--format=value(name,network)" in fw_list
+    assert _calls(calls, "gcloud compute firewall-rules delete") == [
+        "gcloud compute firewall-rules delete fw-keep-bare fw-keep-url pyproject.* --project=test-project --quiet"
+    ]
+
+    Path(env["STUB_LOG"]).unlink()
+    proc, calls = _run(
+        "cleanup_cluster.sh", env, STUB_FIREWALLS="\n".join(non_matching_rows)
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert _calls(calls, "gcloud compute firewall-rules delete") == []
