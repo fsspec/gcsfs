@@ -58,6 +58,9 @@ substitutions:
   _TORCH_DISTRIBUTED_TIMEOUT_SECONDS: "900"
   _WORKLOAD_TIMEOUT_SECONDS: "14400"
   _JOBSET_VERSION: "v0.12.0"
+  # Optional SHA-256 override for _JOBSET_VERSION manifests.yaml (required when
+  # overriding _JOBSET_VERSION away from the pinned release).
+  _JOBSET_MANIFEST_SHA256: ""
   _SKIP_CLEANUP: "false"
   # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
   _RUN_SOURCE: "manual"
@@ -140,6 +143,8 @@ steps:
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
+      - "_JOBSET_VERSION=${_JOBSET_VERSION}"
+      - "_JOBSET_MANIFEST_SHA256=${_JOBSET_MANIFEST_SHA256}"
       - "_RCU_WARMUP_SETTLE_SECONDS=${_RCU_WARMUP_SETTLE_SECONDS}"
       - "_RUN_SOURCE=${_RUN_SOURCE}"
       - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
@@ -216,6 +221,7 @@ steps:
       - "_MACHINE_TYPE=${_MACHINE_TYPE}"
       - "_NODES=${_NODES}"
       - "_JOBSET_VERSION=${_JOBSET_VERSION}"
+      - "_JOBSET_MANIFEST_SHA256=${_JOBSET_MANIFEST_SHA256}"
       - "_ENABLE_TIER1_NETWORKING=${_ENABLE_TIER1_NETWORKING}"
     args: ["cloudbuild/macrobenchmarks/scripts/create_cluster.sh"]
     waitFor: ["init-variables"]

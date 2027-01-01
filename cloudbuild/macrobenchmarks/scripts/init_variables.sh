@@ -35,6 +35,7 @@ if [ -z "${_CLUSTER:-}" ]; then
   if [ "${_K8S_SERVICE_ACCOUNT:-default}" != "default" ]; then
     echo "ERROR: _K8S_SERVICE_ACCOUNT is only supported in shared-cluster mode (_CLUSTER must be set)."; exit 1
   fi
+  resolve_jobset_manifest_sha256 "${_JOBSET_VERSION:-}" "${_JOBSET_MANIFEST_SHA256:-}" || exit 1
 fi
 if [ "${ACCELERATOR}" != "tpu" ]; then
   for pair in "_TPU_ACCELERATOR=${_TPU_ACCELERATOR:-}" \

@@ -87,6 +87,38 @@ install_helm() {
   export PATH="${dir}/linux-amd64:${PATH}"
 }
 
+# Pinned JobSet controller release and manifests.yaml SHA-256 used by
+# init_variables.sh (fail-fast) and create_cluster.sh (install verification).
+# Updated weekly by .github/workflows/bump-jobset.yml.
+JOBSET_PINNED_VERSION="v0.12.0"
+JOBSET_PINNED_SHA256="a41aaf12dd0b7b0a3d626b8d6107f32c3dc889d7e7830adc46b8cdb77a8963bb"
+
+# Validate _JOBSET_VERSION / _JOBSET_MANIFEST_SHA256 and set JOBSET_SHA256.
+# Prints errors to stderr and returns 1 on an unpinned version without a digest
+# or a malformed version or digest.
+resolve_jobset_manifest_sha256() {
+  local LC_ALL=C version="${1:-}" sha="${2:-}"
+  local version_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+  JOBSET_SHA256=""
+  if [[ -z "${sha}" ]]; then
+    if [[ "${version}" == "${JOBSET_PINNED_VERSION}" ]]; then
+      JOBSET_SHA256="${JOBSET_PINNED_SHA256}"
+      return 0
+    fi
+    echo "ERROR: _JOBSET_VERSION='${version}' has no pinned SHA-256 (pinned: ${JOBSET_PINNED_VERSION}); set _JOBSET_MANIFEST_SHA256 to override." >&2
+    return 1
+  fi
+  if [[ -z "${version}" || "${version}" == "." || "${version}" == ".." || ! "${version}" =~ ${version_re} ]]; then
+    echo "ERROR: _JOBSET_VERSION must match ${version_re} (got '${version}')." >&2
+    return 1
+  fi
+  if ! [[ "${sha,,}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: _JOBSET_MANIFEST_SHA256 must be a 64-character hex SHA-256 digest (got '${sha}')." >&2
+    return 1
+  fi
+  JOBSET_SHA256="${sha,,}"
+}
+
 # Create a per-run bucket per _BUCKET_TYPE (regional | zonal-RAPID | hns |
 # regional or HNS with a Rapid Cache Ultra cache). The RCU buckets are
 # throwaway, so soft delete is off: deleted objects free their storage right away.
