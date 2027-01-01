@@ -21,7 +21,6 @@ import yaml
 
 from gcsfs.tests.perf._common.cloudbuild_helpers import (
     CLOUDBUILD_BUILTINS,
-    REPO_ROOT,
     assert_valid_cloudbuild_dag,
     install_no_python_stubs,
     load_yaml,
@@ -31,7 +30,7 @@ from gcsfs.tests.perf._common.cloudbuild_helpers import (
 
 from .test_create_cluster import firewall_rule_rows
 
-REPO = REPO_ROOT
+REPO = Path(__file__).resolve().parents[4]
 
 PIPELINE = load_yaml(
     REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"

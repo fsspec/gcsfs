@@ -10,8 +10,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
-
 CLOUDBUILD_BUILTINS = frozenset(
     {
         "PROJECT_ID",

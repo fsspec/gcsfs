@@ -6,7 +6,6 @@ import subprocess
 import pytest
 
 from gcsfs.tests.perf._common.cloudbuild_helpers import (
-    REPO_ROOT,
     assert_valid_cloudbuild_substitutions,
     load_yaml,
     render_cloudbuild,
@@ -14,6 +13,7 @@ from gcsfs.tests.perf._common.cloudbuild_helpers import (
     write_exe,
 )
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 CLOUDBUILD_YAML_PATH = (
     REPO_ROOT / "cloudbuild" / "benchmarks" / "benchmarks-cloudbuild.yaml"
 )

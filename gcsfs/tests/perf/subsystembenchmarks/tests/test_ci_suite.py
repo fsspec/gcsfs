@@ -16,11 +16,11 @@ import sys
 import textwrap
 import time
 import tomllib
+from pathlib import Path
 
 import pytest
 
 from gcsfs.tests.perf._common.cloudbuild_helpers import (
-    REPO_ROOT,
     clean_env,
     install_bin,
     load_yaml,
@@ -59,7 +59,7 @@ def test_ci_config_yields_one_lifecycle_case(group, monkeypatch):
         assert case.num_workers >= 1
 
 
-_REPO_ROOT = REPO_ROOT
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 _RUN_CI = os.path.join(
     _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-ci.sh"
 )

@@ -7,19 +7,19 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 import yaml
 
 from gcsfs.tests.perf._common.cloudbuild_helpers import (
-    REPO_ROOT,
     clean_env,
     install_bin,
     load_yaml,
     write_exe,
 )
 
-_REPO_ROOT = REPO_ROOT
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 
 _CHART_DIR = os.path.join(_REPO_ROOT, "cloudbuild", "subsystembenchmarks", "helm_chart")
 _LAUNCHER = os.path.join(_CHART_DIR, "launcher.sh")

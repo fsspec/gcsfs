@@ -5,18 +5,18 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from gcsfs.tests.perf._common.cloudbuild_helpers import (
-    REPO_ROOT,
     load_yaml,
     render_cloudbuild,
     write_argv_logger,
     write_exe,
 )
 
-_REPO_ROOT = REPO_ROOT
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 
 _SCRIPTS_DIR = os.path.join(_REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts")
 _GKE_YAML = os.path.join(

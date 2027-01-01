@@ -9,12 +9,13 @@ import io
 import shutil
 import subprocess
 import tarfile
+from pathlib import Path
 
 import pytest
 
-from gcsfs.tests.perf._common.cloudbuild_helpers import REPO_ROOT, write_exe
+from gcsfs.tests.perf._common.cloudbuild_helpers import write_exe
 
-REPO = REPO_ROOT
+REPO = Path(__file__).resolve().parents[4]
 
 LIB = "cloudbuild/macrobenchmarks/scripts/lib.sh"
 

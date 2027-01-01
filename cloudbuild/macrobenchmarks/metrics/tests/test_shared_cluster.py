@@ -18,7 +18,6 @@ import yaml
 
 from gcsfs.tests.perf._common.cloudbuild_helpers import (
     CLOUDBUILD_BUILTINS,
-    REPO_ROOT,
     load_yaml,
     render_cloudbuild,
     write_exe,
@@ -26,7 +25,7 @@ from gcsfs.tests.perf._common.cloudbuild_helpers import (
 
 from .test_rcu_scripts import GCLOUD_STUB, HELM_STUB
 
-REPO = REPO_ROOT
+REPO = Path(__file__).resolve().parents[4]
 
 PIPELINE_YAML = REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"
 LIB_SH = REPO / "cloudbuild/macrobenchmarks/scripts/lib.sh"
