@@ -2427,7 +2427,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             checker = get_consistency_checker(consistency)
             lparent = os.path.dirname(lpath) or os.curdir
             os.makedirs(lparent, exist_ok=True)
-            with open(lpath, "wb") as f2:
+            with _open_local_file(lpath) as f2:
                 while True:
                     data = await r.content.read(4096 * 32)
                     if not data:
@@ -2436,17 +2436,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                     checker.update(data)
                     callback.relative_update(len(data))
 
-            checker.validate_http_response(r)  # validate file consistency
+                checker.validate_http_response(r)  # validate file consistency
             return r.status, r.headers, r.request_info, data
 
     def _init_local_file(self, lpath, total_size):
         """Creates the target directory and pre-allocates the file size."""
         os.makedirs(os.path.dirname(lpath) or os.curdir, exist_ok=True)
         if total_size == 0:
-            with open(lpath, "wb"):
+            with _open_local_file(lpath):
                 pass
         else:
-            with open(lpath, "wb") as f:
+            with _open_local_file(lpath) as f:
                 f.truncate(total_size)
 
     @retry_request(retries=retries)
@@ -2507,126 +2507,129 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         # pre-allocate the file, it is required so multiple file descriptors can seek/write safely.
         self._init_local_file(lpath, total_size)
-        checker = get_consistency_checker(consistency)
+        with _remove_on_error(lpath):
+            checker = get_consistency_checker(consistency)
 
-        if fetcher_fn is None:
+            if fetcher_fn is None:
 
-            async def default_fetcher(start, size, split_factor=1):
-                return await self._cat_file(
-                    rpath,
-                    start=start,
-                    end=start + size,
-                    concurrency=split_factor,
-                    headers=headers,
-                    **kwargs,
-                )
-
-            fetcher_fn = default_fetcher
-
-        from fsspec.prefetcher import BackgroundPrefetcher
-
-        prefetcher = BackgroundPrefetcher(
-            fetcher=fetcher_fn,
-            size=total_size,
-            concurrency=concurrency,
-            max_prefetch_size=max_prefetch_size,
-            loop=self.loop,
-        )
-
-        fd = None
-
-        def write_chunk(offset, chunk):
-            if fd is not None:
-                written = 0
-                chunk_view = memoryview(chunk)
-                while written < len(chunk):
-                    written += os.pwrite(fd, chunk_view[written:], offset + written)
-            else:
-                # Thread-safe fallback for older Windows versions (Python < 3.12)
-                with open(lpath, "rb+") as f:
-                    f.seek(offset)
-                    f.write(chunk)
-
-        pending_writes = set()
-        try:
-            if hasattr(os, "pwrite"):
-                fd = os.open(lpath, os.O_WRONLY | getattr(os, "O_BINARY", 0))
-
-            async with prefetcher:
-                offset = 0
-                while offset < total_size:
-                    read_size = min(chunk_size, total_size - offset)
-
-                    data = await prefetcher.afetch(offset, offset + read_size)
-
-                    if not data:
-                        break
-
-                    if check_consistency:
-                        checker.update(data)
-
-                    callback.relative_update(len(data))
-
-                    task = asyncio.create_task(
-                        asyncio.to_thread(write_chunk, offset, data)
+                async def default_fetcher(start, size, split_factor=1):
+                    return await self._cat_file(
+                        rpath,
+                        start=start,
+                        end=start + size,
+                        concurrency=split_factor,
+                        headers=headers,
+                        **kwargs,
                     )
-                    pending_writes.add(task)
 
-                    if len(pending_writes) >= concurrency:
-                        done, pending_writes = await asyncio.wait(
-                            pending_writes, return_when=asyncio.FIRST_COMPLETED
+                fetcher_fn = default_fetcher
+
+            from fsspec.prefetcher import BackgroundPrefetcher
+
+            prefetcher = BackgroundPrefetcher(
+                fetcher=fetcher_fn,
+                size=total_size,
+                concurrency=concurrency,
+                max_prefetch_size=max_prefetch_size,
+                loop=self.loop,
+            )
+
+            fd = None
+
+            def write_chunk(offset, chunk):
+                if fd is not None:
+                    written = 0
+                    chunk_view = memoryview(chunk)
+                    while written < len(chunk):
+                        written += os.pwrite(fd, chunk_view[written:], offset + written)
+                else:
+                    # Thread-safe fallback for older Windows versions (Python < 3.12)
+                    with open(lpath, "rb+") as f:
+                        f.seek(offset)
+                        f.write(chunk)
+
+            pending_writes = set()
+            try:
+                if hasattr(os, "pwrite"):
+                    fd = os.open(lpath, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+
+                async with prefetcher:
+                    offset = 0
+                    while offset < total_size:
+                        read_size = min(chunk_size, total_size - offset)
+
+                        data = await prefetcher.afetch(offset, offset + read_size)
+
+                        if not data:
+                            break
+
+                        if check_consistency:
+                            checker.update(data)
+
+                        callback.relative_update(len(data))
+
+                        task = asyncio.create_task(
+                            asyncio.to_thread(write_chunk, offset, data)
                         )
+                        pending_writes.add(task)
 
-                        exceptions = []
-                        for t in done:
-                            exc = t.exception()
-                            if exc:
-                                exceptions.append(exc)
+                        if len(pending_writes) >= concurrency:
+                            done, pending_writes = await asyncio.wait(
+                                pending_writes, return_when=asyncio.FIRST_COMPLETED
+                            )
 
-                        if exceptions:
-                            raise exceptions[0]
+                            exceptions = []
+                            for t in done:
+                                exc = t.exception()
+                                if exc:
+                                    exceptions.append(exc)
 
-                    offset += len(data)
+                            if exceptions:
+                                raise exceptions[0]
 
-                if offset != total_size:
-                    raise aiohttp.client_exceptions.ClientError(
-                        f"Expected {total_size} bytes, but only received {offset} bytes"
-                    )
-        finally:
-            all_done = set()
-            was_cancelled = False
-            if pending_writes:
-                while pending_writes:
-                    try:
-                        done_wait, pending_writes = await asyncio.wait(pending_writes)
-                        all_done.update(done_wait)
-                    except asyncio.CancelledError:
-                        was_cancelled = True
-                        pass
+                        offset += len(data)
 
-            if fd is not None:
-                os.close(fd)
+                    if offset != total_size:
+                        raise aiohttp.client_exceptions.ClientError(
+                            f"Expected {total_size} bytes, but only received {offset} bytes"
+                        )
+            finally:
+                all_done = set()
+                was_cancelled = False
+                if pending_writes:
+                    while pending_writes:
+                        try:
+                            done_wait, pending_writes = await asyncio.wait(
+                                pending_writes
+                            )
+                            all_done.update(done_wait)
+                        except asyncio.CancelledError:
+                            was_cancelled = True
+                            pass
 
-            exceptions = []
-            for t in all_done:
-                exc = t.exception()
-                if exc:
-                    exceptions.append(exc)
+                if fd is not None:
+                    os.close(fd)
 
-            if was_cancelled:
-                raise asyncio.CancelledError()
+                exceptions = []
+                for t in all_done:
+                    exc = t.exception()
+                    if exc:
+                        exceptions.append(exc)
 
-            if exceptions and sys.exc_info()[1] is None:
-                raise exceptions[0]
+                if was_cancelled:
+                    raise asyncio.CancelledError()
 
-        if check_consistency:
-            checker.validate_json_response(details)
+                if exceptions and sys.exc_info()[1] is None:
+                    raise exceptions[0]
+
+            if check_consistency:
+                checker.validate_json_response(details)
 
     async def _get_file(self, rpath, lpath, callback=None, **kwargs):
         if os.path.isdir(lpath):
             return
 
-        # Check before the download's error cleanup can remove an existing file.
+        # Check before starting the download.
         if kwargs.get("generation") is not None:
             _, _, path_generation = self.split_path(rpath)
             _coalesce_generation(kwargs["generation"], path_generation)
@@ -2642,24 +2645,19 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             "max_prefetch_size", 2 * concurrency * chunk_size
         )
 
-        try:
-            # The concurrent path uses `_cat_file` to interact with gcsfs which doesn't take headers as argument.
-            if concurrency > 1 and "headers" not in kwargs:
-                await self._get_file_concurrent(
-                    rpath,
-                    lpath,
-                    concurrency,
-                    callback=callback,
-                    chunk_size=chunk_size,
-                    max_prefetch_size=max_prefetch_size,
-                    **kwargs,
-                )
-            else:
-                await self._get_file_request(rpath, lpath, callback=callback, **kwargs)
-        except BaseException:
-            if os.path.exists(lpath):
-                os.remove(lpath)
-            raise
+        # The concurrent path uses `_cat_file` to interact with gcsfs which doesn't take headers as argument.
+        if concurrency > 1 and "headers" not in kwargs:
+            await self._get_file_concurrent(
+                rpath,
+                lpath,
+                concurrency,
+                callback=callback,
+                chunk_size=chunk_size,
+                max_prefetch_size=max_prefetch_size,
+                **kwargs,
+            )
+        else:
+            await self._get_file_request(rpath, lpath, callback=callback, **kwargs)
 
     def _open(
         self,
@@ -3450,6 +3448,30 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
             prefetcher.close()
             cache._prefetcher = None
         super().close()
+
+
+@contextlib.contextmanager
+def _remove_on_error(lpath):
+    """Remove the partial download at ``lpath`` if the block raises.
+
+    Enter this only after opening ``lpath`` for writing. Before that, a file
+    there belongs to the caller.
+    """
+    try:
+        yield
+    except BaseException:
+        if os.path.exists(lpath):
+            os.remove(lpath)
+        raise
+
+
+@contextlib.contextmanager
+def _open_local_file(lpath):
+    """Open ``lpath`` for writing and remove it if the block raises."""
+    f = open(lpath, "wb")
+    # The file closes before it is removed, Windows needs that order.
+    with _remove_on_error(lpath), f:
+        yield f
 
 
 def _convert_fixed_key_metadata(metadata, *, from_google=False):
