@@ -6,11 +6,10 @@ import multiprocessing
 import os
 from concurrent.futures import ThreadPoolExecutor
 
+from gcsfs.tests.perf._common.benchmark_stats import publish_round_stats
 from gcsfs.tests.perf.microbenchmarks.conftest import (
     parallel_upload_kwargs,
     publish_benchmark_extra_info,
-    publish_fixed_duration_benchmark_extra_info,
-    publish_multi_process_benchmark_extra_info,
     publish_request_metrics,
     publish_resource_metrics,
     rcu_rapid_write_kwargs,
@@ -128,9 +127,7 @@ def run_single_threaded_fixed_duration(
             bytes_this_round = func(*round_args)
             total_bytes_per_round.append(bytes_this_round)
 
-    publish_fixed_duration_benchmark_extra_info(
-        benchmark, total_bytes_per_round, params
-    )
+    publish_round_stats(benchmark, total_bytes_per_round)
     publish_resource_metrics(benchmark, m)
 
     # This is to ensure the JSON report is generated correctly by pytest-benchmark
@@ -237,9 +234,7 @@ def run_multi_threaded_fixed_duration(
                 ]
                 total_bytes_per_round.append(sum(f.result() for f in futures))
 
-    publish_fixed_duration_benchmark_extra_info(
-        benchmark, total_bytes_per_round, params
-    )
+    publish_round_stats(benchmark, total_bytes_per_round)
     publish_resource_metrics(benchmark, m)
 
     # This is to ensure the JSON report is generated correctly by pytest-benchmark
@@ -343,10 +338,7 @@ def run_multi_process(
             else:
                 results.append(max(process_data_shared[:]))
 
-    if getattr(params, "runtime", None):
-        publish_fixed_duration_benchmark_extra_info(benchmark, results, params)
-    else:
-        publish_multi_process_benchmark_extra_info(benchmark, results, params)
+    publish_round_stats(benchmark, results)
 
     publish_resource_metrics(benchmark, m)
 

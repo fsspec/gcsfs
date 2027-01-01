@@ -6,9 +6,9 @@ pytest registers them.
 """
 
 import os
-import statistics
 import types
 
+from gcsfs.tests.perf._common import benchmark_stats
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, env, placement
 
 # Container image of GKE benchmark pods (set by the GKE chart).
@@ -31,17 +31,9 @@ def pytest_benchmark_update_machine_info(config, machine_info):
 
 
 def publish_round_stats(benchmark, round_durations):
-    if not round_durations:
-        return
-    benchmark.extra_info["runs"] = round_durations
-    benchmark.extra_info["min_run"] = min(round_durations)
-    benchmark.extra_info["max_run"] = max(round_durations)
-    benchmark.extra_info["mean_run"] = statistics.mean(round_durations)
-    benchmark.extra_info["median_run"] = statistics.median(round_durations)
-    benchmark.extra_info["stddev_run"] = (
-        statistics.stdev(round_durations) if len(round_durations) > 1 else 0.0
+    benchmark_stats.publish_round_stats(
+        benchmark, round_durations, rounds_key="measurement_round_count"
     )
-    benchmark.extra_info["measurement_round_count"] = len(round_durations)
 
 
 def publish_resource_metrics(benchmark, monitor):
@@ -148,21 +140,6 @@ def publish_case_metadata(benchmark, params, window_start, window_end):
 
 def pytest_benchmark_generate_json(config, benchmarks, machine_info, commit_info):
     """Map self-computed round stats onto pytest-benchmark's exported stats fields."""
-    for bench in benchmarks:
-        if "runs" in bench.get("extra_info", {}):
-            bench.stats.data = bench.extra_info["runs"]
-            bench.stats.min = bench.extra_info["min_run"]
-            bench.stats.max = bench.extra_info["max_run"]
-            bench.stats.mean = bench.extra_info["mean_run"]
-            bench.stats.median = bench.extra_info["median_run"]
-            bench.stats.stddev = bench.extra_info["stddev_run"]
-            bench.stats.rounds = bench.extra_info["measurement_round_count"]
-            for k in (
-                "runs",
-                "min_run",
-                "max_run",
-                "mean_run",
-                "median_run",
-                "stddev_run",
-            ):
-                del bench.extra_info[k]
+    benchmark_stats.finalize_benchmark_json(
+        benchmarks, rounds_key="measurement_round_count"
+    )
