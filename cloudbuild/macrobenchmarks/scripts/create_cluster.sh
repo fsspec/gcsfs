@@ -10,7 +10,7 @@ fi
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure create-cluster' ERR
 skip_if_failed
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure create-cluster; exit 1; }
 if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
   echo "Shared-cluster mode (SHARED_CLUSTER=true); skipping create-cluster."
   exit 0

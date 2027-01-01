@@ -94,7 +94,7 @@ create_typed_bucket() {
   local bucket="$1"
   case "${_BUCKET_TYPE}" in
     regional)
-      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" ;;
+      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --uniform-bucket-level-access ;;
     zonal)
       gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --placement="${_ZONE}" --default-storage-class=RAPID --enable-hierarchical-namespace --uniform-bucket-level-access ;;
     hns)
@@ -142,6 +142,40 @@ create_rapid_cache() {
   return 1
 }
 
+# Ensure the persistent HNS results bucket exists and is co-located with
+# <location> (where BigQuery ingestion creates its dataset). Prints errors to
+# stderr and returns non-zero on missing location, mismatch, or create failure
+# (surfacing describe stderr when create also fails).
+# Usage: ensure_results_bucket <bucket> <project> <location>
+ensure_results_bucket() {
+  local LC_ALL=C bucket="$1" project="$2" location="$3" existing_loc want_loc err_file rc
+  if [[ -z "${location}" ]]; then
+    echo "ERROR: LOCATION is required to create or verify gs://${bucket}." >&2
+    return 1
+  fi
+  err_file=$(mktemp "${TMPDIR:-/tmp}/bucket-describe-err.XXXXXX") || return 1
+  if existing_loc=$(gcloud storage buckets describe "gs://${bucket}" --project="${project}" --format="value(location)" 2>"${err_file}"); then
+    rm -f "${err_file}"
+    existing_loc="${existing_loc,,}"
+    want_loc="${location,,}"
+    if [[ "${existing_loc}" != "${want_loc}" ]]; then
+      echo "ERROR: results bucket gs://${bucket} is in '${existing_loc}' but this build's LOCATION is '${want_loc}'; ingestion (dataset in ${location}) cannot read it. Run from a ${location} worker pool or use a different _INFRA_PREFIX." >&2
+      return 1
+    fi
+    echo "Results bucket gs://${bucket} already exists in ${existing_loc}"
+  elif gcloud storage buckets create "gs://${bucket}" --project="${project}" \
+      --location="${location}" --enable-hierarchical-namespace --uniform-bucket-level-access; then
+    rm -f "${err_file}"
+  else
+    rc=$?
+    if [[ -s "${err_file}" ]]; then
+      cat "${err_file}" >&2 || true
+    fi
+    rm -f "${err_file}"
+    return "${rc}"
+  fi
+}
+
 # Best-effort delete of a per-run bucket of any type: its objects first, then
 # its Rapid Cache Ultra caches (disable runs async), then the bucket. The bucket
 # delete fails while a disable is still running; cleanup-leaked-resources
@@ -179,21 +213,26 @@ delete_network_firewalls() {
 # Copy _DATASET_PATH into the per-run dataset bucket with gcloud, which writes
 # STANDARD objects (RAPID on a zonal bucket).
 copy_dataset_into_run_bucket() {
-  local src_object_path dest_parent
+  # Guard against empty/non-GCS paths so "${_DATASET_PATH%/}/*" cannot become
+  # a local path such as "/*" if a caller skips init_variables.sh or drops the env var.
+  if [[ "${_DATASET_PATH:-}" != gs://[!/]* ]]; then
+    echo "ERROR: _DATASET_PATH must be a gs:// bucket path (got '${_DATASET_PATH:-}')." >&2
+    return 1
+  fi
+  local src_object_path
   src_object_path=$(echo "${_DATASET_PATH}" | sed -E 's#^gs://[^/]+/?##')
+  src_object_path="${src_object_path%/}"
   if [ "${_BUCKET_TYPE}" = "zonal" ] || [ "${DATASET_SRC_IS_RAPID:-no}" = "yes" ]; then
     # RAPID (zonal) objects lack the server-side rewrite rsync uses, so daisy-chain
-    # (download+reupload)
+    # (download+reupload).
     ulimit -n 65536
-    dest_parent="${src_object_path%/*}"
-    [ "$dest_parent" = "$src_object_path" ] && dest_parent=""
     # `cp --recursive` on a directory/bucket source without a trailing wildcard
     # copies the source's own name into the destination (e.g. _DATASET_PATH
-    # "gs://bucket" would land at "gs://DATASET_BUCKET/bucket/..."); "/*" makes
-    # it copy the source's contents instead.
+    # "gs://bucket" would land at "gs://DATASET_BUCKET/bucket/..."); "/*" copies
+    # the source's contents directly into the target prefix (with trailing slash).
     CLOUDSDK_STORAGE_PROCESS_COUNT=16 CLOUDSDK_STORAGE_THREAD_COUNT=16 \
     CLOUDSDK_STORAGE_ATTEMPT_GRPC_DIRECT_PATH=False \
-      gcloud storage cp --recursive --daisy-chain "${_DATASET_PATH%/}/*" "gs://${DATASET_BUCKET}${dest_parent:+/$dest_parent}"
+      gcloud storage cp --recursive --daisy-chain "${_DATASET_PATH%/}/*" "gs://${DATASET_BUCKET}/${src_object_path:+${src_object_path}/}"
   else
     # Regional/HNS support server-side copy; rsync mirrors the source into the dest.
     gcloud storage rsync --recursive "${_DATASET_PATH}" "gs://${DATASET_BUCKET}/${src_object_path}"

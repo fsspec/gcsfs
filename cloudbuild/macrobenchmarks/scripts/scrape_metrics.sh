@@ -11,7 +11,7 @@ set -e
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure scrape-metrics' ERR
 skip_if_failed
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure scrape-metrics; exit 1; }
 python3 -m pip install --quiet --no-cache-dir --disable-pip-version-check --root-user-action=ignore -r cloudbuild/macrobenchmarks/metrics/requirements.txt
 START_TIME=$(cat "${WORKSPACE_DIR}/start_time.txt")
 END_TIME=$(cat "${WORKSPACE_DIR}/end_time.txt")
@@ -173,10 +173,10 @@ python3 -m metrics.monitoring \
   --out-dir "$RAW_DIR" || true
 run_calculate "$SUMMARY" \
   || echo "Warning: recompute with system metrics failed; uploading summary without them."
-echo "export SUMMARY_FILE=${SUMMARY}" >> "${BUILD_VARS_FILE}"
+printf 'export SUMMARY_FILE=%q\n' "${SUMMARY}" >> "${BUILD_VARS_FILE}"
 if [ "${RUN_SOURCE:-manual}" = "scheduled" ]; then
   SUMMARY_PREFIX=""
 else
   SUMMARY_PREFIX="manual/"
 fi
-echo "export SUMMARY_URI=gs://${RESULTS_BUCKET}/${SUMMARY_PREFIX}branch=${BRANCH_NAME}/${DATE_DIR}/${RUN_ID}/${TS_DIR}.csv" >> "${BUILD_VARS_FILE}"
+printf 'export SUMMARY_URI=%q\n' "gs://${RESULTS_BUCKET}/${SUMMARY_PREFIX}branch=${BRANCH_NAME}/${DATE_DIR}/${RUN_ID}/${TS_DIR}.csv" >> "${BUILD_VARS_FILE}"

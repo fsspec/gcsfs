@@ -10,7 +10,7 @@ set -eE
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure seed-checkpoint' ERR
 skip_if_failed
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure seed-checkpoint; exit 1; }
 
 if [ "${_SEED_CHECKPOINT}" != "true" ] || [ -n "${_CHECKPOINT_LOAD_PATH}" ]; then
   echo "Seeding disabled or external checkpoint supplied; skipping seed-checkpoint."

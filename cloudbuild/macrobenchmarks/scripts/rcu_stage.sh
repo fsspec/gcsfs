@@ -14,7 +14,7 @@ if [ -z "${RCU_STATE}" ]; then
   echo "Not an RCU bucket type; skipping rcu-stage."
   exit 0
 fi
-source "${BUILD_VARS_FILE}"
+source "${BUILD_VARS_FILE}" || { record_failure rcu-stage; exit 1; }
 
 if [ "${RCU_STATE}" = "z" ]; then
   run_rcu_job stage stage-rapid "${_DATASET_PATH}" "${RUN_DATASET_PATH}"
