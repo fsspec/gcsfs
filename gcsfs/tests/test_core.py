@@ -5042,6 +5042,23 @@ def fake_fs():
 
 
 @pytest.mark.parametrize(
+    "path",
+    ["bucket/file.pdf", "bucket/nested/file with space.txt"],
+)
+def test_gcsfile_name_matches_opened_path(fake_fs, path):
+    fake_fs.split_path.side_effect = CoreGCSFileSystem._split_path
+    with GCSFile(fake_fs, path, mode="rb", size=100, cache_type="none") as f:
+        assert f.name == f.path == path
+        # A text-mode wrapper exposes the underlying buffer's name as well.
+        wrapper = io.TextIOWrapper(f)
+        try:
+            assert wrapper.name == path
+        finally:
+            wrapper.detach()
+    assert f.name == path
+
+
+@pytest.mark.parametrize(
     "env_setting,open_kwarg,cache_type_arg,expected_cache,expected_source",
     [
         (None, None, None, "adaptive", "default"),

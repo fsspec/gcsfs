@@ -3083,6 +3083,8 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
                 cache_options=effective_cache_options,
                 **kwargs,
             )
+            # Preserve the standard file-like name attribute used by readers.
+            self.name = self.path
             self.gcsfs = gcsfs
             self.bucket = bucket
             self.key = key
