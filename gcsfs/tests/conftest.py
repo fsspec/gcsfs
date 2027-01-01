@@ -777,12 +777,16 @@ def zonal_write_mocks(request):
 
     mock_aaow = mock.AsyncMock(spec=AsyncAppendableObjectWriter)
     mock_aaow.offset = 0
+    mock_aaow.persisted_size = 0
+    mock_aaow.bytes_appended_since_last_flush = 0
     mock_aaow._is_stream_open = True
 
     async def init_aaow_side_effect(grpc_client, bucket_name, object_name, *a, **k):
         # Every open gets an open writer for its own object.
         mock_aaow._is_stream_open = True
         mock_aaow.offset = 0
+        mock_aaow.persisted_size = 0
+        mock_aaow.bytes_appended_since_last_flush = 0
         mock_aaow.bucket_name = bucket_name
         mock_aaow.object_name = object_name
         return mock_aaow
@@ -794,8 +798,16 @@ def zonal_write_mocks(request):
 
     async def append_side_effect(data):
         mock_aaow.offset += len(data)
+        mock_aaow.bytes_appended_since_last_flush += len(data)
 
     mock_aaow.append.side_effect = append_side_effect
+
+    async def flush_side_effect():
+        mock_aaow.persisted_size = mock_aaow.offset
+        mock_aaow.bytes_appended_since_last_flush = 0
+        return mock_aaow.persisted_size
+
+    mock_aaow.flush.side_effect = flush_side_effect
 
     async def close_side_effect(finalize_on_close=False):
         mock_aaow._is_stream_open = False

@@ -1,8 +1,10 @@
 import logging
 import threading
+from enum import Enum
 
 from fsspec import asyn
 from fsspec.caching import caches
+from google.api_core import exceptions as api_exceptions
 from google.cloud.storage.asyncio.async_appendable_object_writer import (
     _DEFAULT_FLUSH_INTERVAL_BYTES,
 )
@@ -36,11 +38,113 @@ def _kms_key_matches(existing_kms_key, requested_kms_key):
     )
 
 
+def _aaow_already_persisted(aaow):
+    """Return True when ``aaow`` reports zero unpersisted bytes via public int fields."""
+    bytes_since_flush = getattr(aaow, "bytes_appended_since_last_flush", None)
+    offset = getattr(aaow, "offset", None)
+    persisted_size = getattr(aaow, "persisted_size", None)
+    return (
+        type(bytes_since_flush) is int
+        and bytes_since_flush == 0
+        and type(offset) is int
+        and type(persisted_size) is int
+        and offset == persisted_size
+    )
+
+
+_DETACH_SCALAR_TYPES = (str, int, float, bool, type(None))
+_OSERROR_SCALAR_TYPES = (str, bytes, int, type(None))
+
+
+def _format_error_summary(exc):
+    """Return a concise ``TypeName: message`` (or ``TypeName``) summary for ``exc``."""
+    name = type(exc).__name__
+    try:
+        detail = str(exc)
+    except Exception:
+        return name
+    return f"{name}: {detail}" if detail else name
+
+
+def _detach_abort_error(exc, *, _depth=0):
+    """Return a traceback-free reconstruction of ``exc`` for storing on ``ZonalFile``.
+
+    Keeping the live exception (or shallow-copying its ``__dict__``) can retain
+    traceback frames and inner RPC errors (including large write buffers and
+    ``self``, forming a reference cycle).
+    """
+    detached = None
+    if not isinstance(exc, BaseExceptionGroup):
+        try:
+            candidate = None
+            if isinstance(exc, api_exceptions.GoogleAPICallError):
+                if type(exc.message) in _DETACH_SCALAR_TYPES:
+                    raw_details = getattr(exc, "_details", ())
+                    details = (
+                        tuple(raw_details)
+                        if isinstance(raw_details, (list, tuple))
+                        and not any(
+                            isinstance(item, BaseException) for item in raw_details
+                        )
+                        else ()
+                    )
+                    error_info = getattr(exc, "_error_info", None)
+                    if isinstance(error_info, BaseException):
+                        error_info = None
+                    candidate = type(exc)(
+                        exc.message, details=details, error_info=error_info
+                    )
+                    for attr in ("code", "grpc_status_code"):
+                        if attr in exc.__dict__:
+                            val = exc.__dict__[attr]
+                            if type(val) in (int, type(None)) or isinstance(val, Enum):
+                                setattr(candidate, attr, val)
+            elif isinstance(exc, api_exceptions.RetryError):
+                if _depth < 1 and type(exc.message) in _DETACH_SCALAR_TYPES:
+                    detached_cause = (
+                        _detach_abort_error(exc.cause, _depth=_depth + 1)
+                        if exc.cause is not None
+                        else None
+                    )
+                    candidate = type(exc)(exc.message, detached_cause)
+            elif isinstance(exc, OSError) and exc.errno is not None:
+                fields = (exc.errno, exc.strerror, exc.filename, None, exc.filename2)
+                if all(type(v) in _OSERROR_SCALAR_TYPES for v in fields):
+                    candidate = type(exc)(*fields)
+            else:
+                factory, args = exc.__reduce__()[:2]
+                if (
+                    callable(factory)
+                    and isinstance(args, tuple)
+                    and all(type(arg) in _DETACH_SCALAR_TYPES for arg in args)
+                ):
+                    candidate = factory(*args)
+
+            if (
+                candidate is not None
+                and type(candidate) is type(exc)
+                and str(candidate) == str(exc)
+            ):
+                detached = candidate
+        except Exception:
+            pass
+    if detached is None:
+        detached = RuntimeError(_format_error_summary(exc))
+    detached.__traceback__ = None
+    detached.__cause__ = None
+    detached.__context__ = None
+    return detached
+
+
 class ZonalFile(GCSFile):
     """
     ZonalFile is subclass of GCSFile and handles data operations from
     Zonal and RCU buckets using a high-performance gRPC path.
     """
+
+    _flushed_loc = None
+    _abort_error = None
+    _abort_error_summary = None
 
     def __init__(
         self,
@@ -138,6 +242,9 @@ class ZonalFile(GCSFile):
         self.mrd_pool = None
         self.finalize_on_close = finalize_on_close
         self.finalized = False
+        self._flushed_loc = None
+        self._abort_error = None
+        self._abort_error_summary = None
         self.mode = mode
         self.flush_interval_bytes = flush_interval_bytes
         self.gcsfs = gcsfs
@@ -354,10 +461,11 @@ class ZonalFile(GCSFile):
                     self.generation,
                     self.flush_interval_bytes,
                 )
-            except BaseException:
+            except BaseException as exc:
                 # Like fsspec's flush() when _initiate_upload() fails: mark the
                 # file closed so that close() does not open the writer again.
                 self.closed = True
+                self._record_abort_error(exc)
                 raise
 
     def _fetch_range(
@@ -429,6 +537,33 @@ class ZonalFile(GCSFile):
             start_offset, total_size, split_factor, self.mrd_pool
         )
 
+    def _record_abort_error(self, exc):
+        if exc is not None and self._abort_error is None:
+            self._abort_error_summary = _format_error_summary(exc)
+            self._abort_error = _detach_abort_error(exc)
+
+    def _raise_closed_error(self, message="I/O operation on closed file."):
+        if self._abort_error is not None:
+            base = message.rstrip(".")
+            summary = self._abort_error_summary or _format_error_summary(
+                self._abort_error
+            )
+            raise ValueError(
+                f"{base} (writer aborted after {summary})."
+            ) from self._abort_error
+        raise ValueError(message)
+
+    def _raise_if_aborted(self, action):
+        if self._abort_error is not None:
+            path = getattr(self, "path", "")
+            summary = self._abort_error_summary or _format_error_summary(
+                self._abort_error
+            )
+            raise OSError(
+                f"Cannot {action} {path}: write stream was aborted by an "
+                f"earlier error: {summary}"
+            ) from self._abort_error
+
     def write(self, data):
         """
         Writes data using AsyncAppendableObjectWriter.
@@ -441,12 +576,18 @@ class ZonalFile(GCSFile):
 
         For more details, see the documentation for AsyncAppendableObjectWriter:
         https://github.com/googleapis/python-storage/blob/9e6fefdc24a12a9189f7119bc9119e84a061842f/google/cloud/storage/_experimental/asyncio/async_appendable_object_writer.py#L38
+
+        Raises:
+            ValueError: If the file is closed, not writable, or already force-flushed.
+            OSError: If the write stream was aborted by an earlier error, or if
+                the writer offset does not advance by the payload byte length.
         """
         if self.closed:
-            raise ValueError("I/O operation on closed file.")
+            self._raise_closed_error()
         if not self.writable():
             raise ValueError("File not in write mode.")
         if self.forced:
+            self._raise_if_aborted("write to")
             raise ValueError("This file has been force-flushed, can only close")
 
         # Accept any bytes-like object, as a binary file does. The writer
@@ -459,9 +600,9 @@ class ZonalFile(GCSFile):
         # unnecessary object creation for files that are opened but never written to.
         self._ensure_aaow()
         try:
-            asyn.sync(self.gcsfs.loop, self.aaow.append, data)
-        except BaseException:
-            self._abort_write()
+            asyn.sync(self.gcsfs.loop, zb_hns_utils.append_aaow, self.aaow, data)
+        except BaseException as exc:
+            self._abort_write(exc)
             raise
         bytes_written = len(data)
         self.loc += bytes_written
@@ -469,17 +610,31 @@ class ZonalFile(GCSFile):
 
     def flush(self, force=False):
         """
-        Flushes the AsyncAppendableObjectWriter, sending all buffered data
-        to the server.
+        Flushes buffered data on the AsyncAppendableObjectWriter to the server.
+
+        Skips the flush RPC when no new bytes were written since the last flush
+        or when the writer already reports all appended bytes as persisted.
+        Non-force flushes on an aborted stream return silently so wrapper
+        teardowns (such as ``io.TextIOWrapper.close()``) do not mask the
+        original write error.
+
+        Raises:
+            ValueError: If the file is closed, or if ``force=True`` is called
+                more than once on a non-aborted stream.
+            OSError: If ``force=True`` is called on an aborted write stream, or
+                if the writer offset changes unexpectedly across the flush.
         """
         if self.closed:
-            raise ValueError("Flush on closed file.")
+            self._raise_closed_error("Flush on closed file.")
         if self.readable():
             # no-op to flush on read-mode
             return
         if self.forced:
             if force:
+                self._raise_if_aborted("flush")
                 raise ValueError("Force flush cannot be called more than once.")
+            # Return without raising on force=False so wrapper teardowns like
+            # TextIOWrapper.close() do not mask the original write error.
             return
         if self.finalized:
             logger.warning("File is already finalized. Ignoring flush call.")
@@ -497,18 +652,57 @@ class ZonalFile(GCSFile):
         # and to flush any buffered data if it exists.
         self._ensure_aaow()
 
+        # Skip redundant flush RPCs when no new bytes have been written since the
+        # last flush (e.g. PyTorch DCP NoCloseWriter.__del__ calling flush() after
+        # NoCloseWriter.close()), or when the SDK already reports all appended
+        # bytes as persisted (including right after writer.open() on an empty file).
+        if self._flushed_loc == self.loc or _aaow_already_persisted(self.aaow):
+            self._flushed_loc = self.loc
+            return
+
+        offset_before = getattr(self.aaow, "offset", None)
+        path = getattr(self, "path", "")
+        if type(offset_before) is not int:
+            logger.debug(
+                "Skipping flush offset check for %s: offset has non-int type %s",
+                path,
+                type(offset_before).__name__,
+            )
         try:
             asyn.sync(self.gcsfs.loop, self.aaow.flush)
-        except BaseException:
-            self._abort_write()
+            if type(offset_before) is int:
+                offset_after = getattr(self.aaow, "offset", None)
+                if type(offset_after) is not int:
+                    logger.debug(
+                        "Skipping post-flush offset check for %s: offset has non-int type %s",
+                        path,
+                        type(offset_after).__name__,
+                    )
+                elif offset_after != offset_before:
+                    kind = (
+                        "Short flush"
+                        if offset_after < offset_before
+                        else "Unexpected flush offset"
+                    )
+                    raise OSError(
+                        f"{kind} for {path}: expected writer offset "
+                        f"{offset_before}, got {offset_after}"
+                    )
+        except BaseException as exc:
+            self._abort_write(exc)
             raise
+        self._flushed_loc = self.loc
 
     def commit(self):
         """
         Commits the write by finalizing the AsyncAppendableObjectWriter.
+
+        Raises:
+            ValueError: If the file is closed.
+            OSError: If the write stream was aborted by an earlier error.
         """
         if self.closed:
-            raise ValueError("I/O operation on closed file.")
+            self._raise_closed_error()
         if not self.writable():  # No-op
             logger.warning("File not in write mode. Ignoring commit call.")
             return
@@ -517,26 +711,32 @@ class ZonalFile(GCSFile):
                 "This file has already been finalized. Ignoring commit call."
             )
             return
+        self._raise_if_aborted("commit")
 
         self._ensure_aaow()
         try:
             asyn.sync(self.gcsfs.loop, self.aaow.finalize)
-        except BaseException:
-            self._abort_write()
+        except BaseException as exc:
+            self._abort_write(exc)
             raise
         self.finalized = True
         # File is already finalized, avoid finalizing again on close
         self.finalize_on_close = False
 
-    def _abort_write(self):
+    def _abort_write(self, exc=None):
         """Makes the file close-only after a failed append, flush or finalize,
         or after the `with` block raised.
 
         The SDK may have closed the stream, so close() must not flush it again,
-        and the partially written object is not finalized.
+        and the partially written object is not finalized. When ``exc`` is
+        provided on an unfinalized stream and no prior abort error is recorded,
+        a traceback-free copy is stored so subsequent ``write()``, ``commit()``,
+        and closed/force ``flush()`` calls chain the root cause without
+        retaining traceback frames.
         """
         if not self.finalized:
             self.finalize_on_close = False
+            self._record_abort_error(exc)
         self.forced = True
 
     def discard(self):
@@ -605,7 +805,7 @@ class ZonalFile(GCSFile):
                     self.finalize_on_close = False
                     self.closed = True
                 else:
-                    self._abort_write()
+                    self._abort_write(exc_value)
             try:
                 return super().__exit__(exc_type, exc_value, traceback)
             except Exception as e:

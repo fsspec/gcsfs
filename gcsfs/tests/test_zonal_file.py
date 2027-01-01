@@ -737,6 +737,7 @@ def test_zonal_file_text_mode_failed_write_surfaces_its_error(
         if append_calls == 2:
             aaow._is_stream_open = False
             raise NotFound("second append failed")
+        aaow.offset += len(data)
 
     aaow.flush.side_effect = closed_stream_flush
     aaow.append.side_effect = fail_second_append
@@ -888,10 +889,23 @@ def test_zonal_file_with_block_exception_after_commit_keeps_object_finalized(
 
     assert f.closed
     assert f.finalized
+    assert f._abort_error is None
+    assert f._abort_error_summary is None
     aaow.finalize.assert_awaited_once()
     aaow.flush.assert_not_awaited()
     aaow.close.assert_not_awaited()
     assert "already finalized" not in caplog.text
+
+    for op, expected_msg in (
+        (lambda: f.write(b"more"), "I/O operation on closed file."),
+        (f.flush, "Flush on closed file."),
+        (f.commit, "I/O operation on closed file."),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            op()
+        assert str(exc_info.value) == expected_msg
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__suppress_context__ is False
 
 
 @pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
@@ -1669,12 +1683,26 @@ def test_zonal_file_kms_key_name_normalizes_zero_generation(
 
 
 def test_zonal_file_flush(extended_gcsfs, zonal_write_mocks, file_path):
-    """Test that flush calls the underlying writer's flush method."""
-    with extended_gcsfs.open(file_path, "wb") as f:
+    """Test that flush skips an empty open/flush/close and flushes written data."""
+    empty_path = f"{file_path}-empty"
+    with extended_gcsfs.open(empty_path, "wb") as f:
         f.flush()
 
     if zonal_write_mocks:
-        zonal_write_mocks["aaow"].flush.assert_awaited()
+        zonal_write_mocks["aaow"].flush.assert_not_awaited()
+    else:
+        assert extended_gcsfs.exists(empty_path)
+
+    with extended_gcsfs.open(file_path, "wb", finalize_on_close=True) as f:
+        f.write(test_data)
+        with mock.patch.object(f.aaow, "flush", wraps=f.aaow.flush) as flush_spy:
+            f.flush()
+            assert flush_spy.await_count == 1
+
+    if zonal_write_mocks:
+        zonal_write_mocks["aaow"].flush.assert_awaited_once()
+    else:
+        assert extended_gcsfs.cat(file_path) == test_data
 
 
 @pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
@@ -3326,3 +3354,750 @@ def test_zonal_file_adaptive_cache_rebinds_when_global_loop_differs_from_fs_loop
                 thread2.join(timeout=5)
             if not loop2.is_running():
                 loop2.close()
+
+
+def test_zonal_file_short_append_aborts_without_finalizing(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for short append detection with mocks.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+    calls = 0
+
+    async def short_second_append(data):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            aaow.offset += len(data)
+        else:
+            # Simulate upstream google-cloud-storage<=3.18.2 retry dropping data
+            pass
+
+    aaow.append.side_effect = short_second_append
+
+    with pytest.raises(OSError, match="Short append"):
+        with extended_gcsfs.open(file_path, "wb", finalize_on_close=True) as f:
+            f.write(b"first-chunk")
+            f.write(b"second-chunk")
+
+    aaow.close.assert_awaited_once_with(finalize_on_close=False)
+
+
+def test_zonal_file_write_commit_and_flush_chain_abort_error_after_failure(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for abort error chaining with mocks.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+    root_err = RuntimeError("503 throttling disconnect")
+    aaow.flush.side_effect = root_err
+
+    f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    f.write(b"payload")
+    with pytest.raises(RuntimeError, match="503 throttling disconnect"):
+        f.flush()
+
+    with pytest.raises(OSError, match="write stream was aborted") as write_exc:
+        f.write(b"more")
+    assert isinstance(write_exc.value.__cause__, RuntimeError)
+    assert str(write_exc.value.__cause__) == "503 throttling disconnect"
+    assert write_exc.value.__cause__.__traceback__ is None
+
+    with pytest.raises(OSError, match="Cannot commit") as commit_exc:
+        f.commit()
+    assert isinstance(commit_exc.value.__cause__, RuntimeError)
+    assert str(commit_exc.value.__cause__) == "503 throttling disconnect"
+    aaow.finalize.assert_not_awaited()
+
+    # Non-force flush on an aborted stream remains a no-op so wrapper teardowns
+    # (such as TextIOWrapper.close()) do not mask the original write error.
+    assert f.flush() is None
+
+    # Explicit force=True flush on an aborted stream chains the abort cause.
+    with pytest.raises(OSError, match="Cannot flush") as flush_exc:
+        f.flush(force=True)
+    assert isinstance(flush_exc.value.__cause__, RuntimeError)
+    assert str(flush_exc.value.__cause__) == "503 throttling disconnect"
+
+    f.close()
+    aaow.close.assert_awaited_once_with(finalize_on_close=False)
+
+    with pytest.raises(ValueError, match="Flush on closed file") as closed_flush_exc:
+        f.flush()
+    assert isinstance(closed_flush_exc.value.__cause__, RuntimeError)
+    assert str(closed_flush_exc.value.__cause__) == "503 throttling disconnect"
+
+
+def test_zonal_file_ensure_aaow_failure_chains_error_on_subsequent_write(
+    extended_gcsfs, zonal_write_mocks, file_path, monkeypatch
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for _ensure_aaow error chaining with mocks.")
+    root_err = RuntimeError("501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED")
+    monkeypatch.setattr(
+        extended_gcsfs, "_init_aaow", mock.AsyncMock(side_effect=root_err)
+    )
+
+    f = extended_gcsfs.open(file_path, "wb")
+    with pytest.raises(RuntimeError, match="501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED"):
+        f.write(b"first")
+    assert f.closed
+
+    with pytest.raises(ValueError, match="I/O operation on closed file") as exc_info:
+        f.write(b"trailer")
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert str(exc_info.value.__cause__) == "501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED"
+    assert exc_info.value.__cause__.__traceback__ is None
+    assert "501 GRPC_APPENDABLE_OBJECT_NOT_SUPPORTED" in str(exc_info.value)
+
+
+def test_zonal_file_with_block_exception_chains_abort_error_after_exit(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    with pytest.raises(RuntimeError, match="caller boom"):
+        with extended_gcsfs.open(file_path, "wb", finalize_on_close=True) as f:
+            f.write(b"abc")
+            raise RuntimeError("caller boom")
+
+    assert f.closed
+    if zonal_write_mocks:
+        zonal_write_mocks["aaow"].close.assert_awaited_once_with(
+            finalize_on_close=False
+        )
+    else:
+        extended_gcsfs.invalidate_cache(file_path)
+        info = extended_gcsfs.info(file_path)
+        assert info.get("timeFinalized") is None
+
+    for op, expected_msg in (
+        (lambda: f.write(b"more"), "I/O operation on closed file"),
+        (f.commit, "I/O operation on closed file"),
+        (f.flush, "Flush on closed file"),
+    ):
+        with pytest.raises(ValueError, match=expected_msg) as exc_info:
+            op()
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert str(exc_info.value.__cause__) == "caller boom"
+        assert exc_info.value.__cause__.__traceback__ is None
+
+
+def test_zonal_file_abort_error_does_not_retain_payload_or_cycle(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """Detaching _abort_error avoids retaining write buffers and forming ref cycles."""
+    import gc
+    import weakref
+
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for _abort_error reference-cycle avoidance with mocks.")
+
+    class TrackedBuffer(bytearray):
+        pass
+
+    class TrackedLocal:
+        pass
+
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+
+    # Use a plain coroutine (not AsyncMock) so mock call history does not pin payload.
+    async def failing_append(_data):
+        raise RuntimeError("append failed")
+
+    aaow.append = failing_append
+
+    payload = TrackedBuffer(b"x" * 64)
+    payload_ref = weakref.ref(payload)
+    f = extended_gcsfs.open(file_path, "wb")
+    try:
+        f.write(payload)
+    except RuntimeError:
+        pass
+    del payload
+    # Collect fsspec.asyn.sync's transient exception frame; f itself is still alive,
+    # so payload is only freed if f._abort_error dropped its traceback frames.
+    gc.collect()
+    assert payload_ref() is None
+    assert f._abort_error.__traceback__ is None
+    f.close()
+
+    # For __exit__ (which does not pass through asyn.sync for the caller error),
+    # verify with gc disabled that neither the with-block local nor the file forms a cycle.
+    async def ok_append(data):
+        aaow.offset += len(data)
+
+    aaow.append = ok_append
+    gc.collect()
+    gc.disable()
+    try:
+        holder = TrackedLocal()
+        holder_ref = weakref.ref(holder)
+        file_ref = None
+
+        def _fail_in_with(obj):
+            nonlocal file_ref
+            with extended_gcsfs.open(file_path, "wb") as fh:
+                file_ref = weakref.ref(fh)
+                fh.write(b"abc")
+                raise RuntimeError(f"failed with {type(obj).__name__}")
+
+        try:
+            _fail_in_with(holder)
+        except RuntimeError:
+            pass
+        del holder
+        assert holder_ref() is None
+        assert file_ref() is None
+    finally:
+        gc.enable()
+        gc.collect()
+
+
+def test_zonal_file_normal_close_does_not_suppress_context(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    f = extended_gcsfs.open(file_path, "wb")
+    try:
+        f.write(b"ok")
+    finally:
+        f.close()
+
+    with pytest.raises(ValueError, match="I/O operation on closed file") as exc_info:
+        f.write(b"after-close")
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is False
+
+    with pytest.raises(ValueError, match="Flush on closed file.") as flush_exc:
+        f.flush()
+    assert flush_exc.value.__cause__ is None
+    assert flush_exc.value.__suppress_context__ is False
+
+
+def test_zonal_file_skips_redundant_flush_rpcs_on_double_flush_and_close(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    try:
+        f.write(b"abc")
+        with mock.patch.object(f.aaow, "flush", wraps=f.aaow.flush) as flush_spy:
+            f.flush()
+            assert flush_spy.await_count == 1
+
+            # Second flush with 0 new bytes (e.g. NoCloseWriter.__del__) is a 0-RPC no-op.
+            flush_spy.side_effect = RuntimeError(
+                "503 would have failed redundant flush"
+            )
+            f.flush()
+            assert flush_spy.await_count == 1
+
+            # Writing new bytes clears the clean state so the next flush does send an RPC.
+            flush_spy.side_effect = None
+            f.write(b"def")
+            f.flush()
+            assert flush_spy.await_count == 2
+
+            # Closing flush(force=True) skips the redundant RPC when already flushed,
+            # while still enforcing single-force-flush semantics.
+            f.flush(force=True)
+            assert flush_spy.await_count == 2
+            with pytest.raises(
+                ValueError, match="Force flush cannot be called more than once"
+            ):
+                f.flush(force=True)
+            f.close()
+            assert flush_spy.await_count == 2
+    finally:
+        if not f.closed:
+            f.close()
+
+    if not zonal_write_mocks:
+        assert extended_gcsfs.cat(file_path) == b"abcdef"
+
+
+def test_zonal_file_skips_flush_when_aaow_already_persisted(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for SDK auto-flush detection.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+    aaow.persisted_size = 0
+    aaow.bytes_appended_since_last_flush = 0
+
+    async def auto_flushing_append(data):
+        aaow.offset += len(data)
+        aaow.persisted_size = aaow.offset
+        aaow.bytes_appended_since_last_flush = 0
+
+    aaow.append.side_effect = auto_flushing_append
+
+    # Explicit flush() and closing flush(force=True) both skip when persisted.
+    with extended_gcsfs.open(file_path, "wb") as f:
+        f.write(b"x" * 16)
+        f.flush()
+    aaow.flush.assert_not_awaited()
+
+    # Closing flush(force=True) without a prior explicit flush() also skips.
+    with extended_gcsfs.open(file_path, "wb") as f:
+        f.write(b"y" * 16)
+    aaow.flush.assert_not_awaited()
+
+    # Empty file close skips flush when writer.open() already reports 0 persisted.
+    aaow.persisted_size = 0
+    aaow.bytes_appended_since_last_flush = 0
+    with extended_gcsfs.open(file_path, "wb") as f:
+        pass
+    aaow.flush.assert_not_awaited()
+
+    # Buffered (unpersisted) bytes still trigger aaow.flush().
+    async def buffered_append(data):
+        aaow.offset += len(data)
+        aaow.bytes_appended_since_last_flush += len(data)
+
+    aaow.append.side_effect = buffered_append
+    with extended_gcsfs.open(file_path, "wb") as f:
+        f.write(b"z" * 16)
+    aaow.flush.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "post_flush_offset, expected_msg",
+    [
+        pytest.param(2, "Short flush", id="short"),
+        pytest.param(12, "Unexpected flush offset", id="overshoot"),
+    ],
+)
+def test_zonal_file_flush_offset_mismatch_aborts_without_finalizing(
+    extended_gcsfs, zonal_write_mocks, file_path, post_flush_offset, expected_msg
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for flush offset mismatch detection.")
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+
+    async def bad_flush():
+        aaow.offset = post_flush_offset
+
+    aaow.flush.side_effect = bad_flush
+
+    f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    f.write(b"1234567")
+    with pytest.raises(OSError, match=expected_msg) as flush_exc:
+        f.flush()
+    with pytest.raises(OSError, match="Cannot commit") as commit_exc:
+        f.commit()
+    assert isinstance(commit_exc.value.__cause__, OSError)
+    assert str(commit_exc.value.__cause__) == str(flush_exc.value)
+    f.close()
+    aaow.close.assert_awaited_once_with(finalize_on_close=False)
+
+
+@pytest.mark.asyncio
+async def test_put_and_pipe_file_abort_without_finalizing_on_short_append(
+    extended_gcsfs, zonal_write_mocks, file_path, tmp_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for _put_file and _pipe_file short append detection.")
+    aaow = zonal_write_mocks["aaow"]
+
+    def _install_short_second_chunk():
+        aaow.offset = 0
+        aaow.close.reset_mock()
+        calls = 0
+
+        async def _append(data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                aaow.offset += len(data)
+
+        aaow.append.side_effect = _append
+
+    local_file = tmp_path / "src.bin"
+    local_file.write_bytes(b"a" * 10 + b"b" * 10)
+    _install_short_second_chunk()
+    with pytest.raises(OSError, match="Short append"):
+        await extended_gcsfs._put_file(str(local_file), file_path, chunksize=10)
+    aaow.close.assert_awaited_once_with(finalize_on_close=False)
+
+    _install_short_second_chunk()
+    with pytest.raises(OSError, match="Short append"):
+        await extended_gcsfs._pipe_file(file_path, b"a" * 10 + b"b" * 10, chunksize=10)
+    aaow.close.assert_awaited_once_with(finalize_on_close=False)
+
+
+@pytest.mark.asyncio
+async def test_upload_chunk_short_append_closes_without_finalizing(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for upload_chunk short append detection.")
+    from gcsfs.extended_gcsfs import initiate_upload, upload_chunk
+
+    bucket, object_name, _ = extended_gcsfs.split_path(file_path)
+    writer = await initiate_upload(fs=extended_gcsfs, bucket=bucket, key=object_name)
+    writer.offset = 0
+    calls = 0
+
+    async def short_second_chunk(data):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            writer.offset += len(data)
+
+    writer.append.side_effect = short_second_chunk
+
+    await upload_chunk(
+        fs=extended_gcsfs,
+        location=writer,
+        data=b"a" * 10,
+        offset=0,
+        size=20,
+        content_type=None,
+    )
+    writer.close.assert_not_awaited()
+
+    with pytest.raises(OSError, match="Short append"):
+        await upload_chunk(
+            fs=extended_gcsfs,
+            location=writer,
+            data=b"b" * 10,
+            offset=10,
+            size=20,
+            content_type=None,
+        )
+    writer.close.assert_awaited_once_with(finalize_on_close=False)
+
+
+@pytest.mark.asyncio
+async def test_simple_upload_short_append_closes_without_finalizing(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for simple_upload short append detection.")
+    from gcsfs.extended_gcsfs import simple_upload
+
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+
+    async def short_append(_data):
+        aaow.offset = 2  # Shorter than 10-byte payload
+
+    aaow.append.side_effect = short_append
+
+    bucket, object_name, _ = extended_gcsfs.split_path(file_path)
+    with pytest.raises(OSError, match="Short append"):
+        await simple_upload(
+            extended_gcsfs,
+            bucket,
+            object_name,
+            b"0123456789",
+            finalize_on_close=True,
+        )
+    aaow.close.assert_awaited_once_with(finalize_on_close=False)
+
+
+def test_zonal_file_abort_error_detaches_google_api_call_error_inner_tracebacks(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """Detaching GoogleAPICallError drops _errors/_response so inner tracebacks
+    do not retain write buffers or form a reference cycle with ZonalFile."""
+    import gc
+    import weakref
+
+    from google.api_core.exceptions import FailedPrecondition
+
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for GoogleAPICallError detachment with mocks.")
+
+    class TrackedBuffer(bytearray):
+        pass
+
+    aaow = zonal_write_mocks["aaow"]
+    aaow.offset = 0
+    f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+
+    # Plain coroutine (not AsyncMock) so mock call history does not pin payload or f.
+    async def failing_append(data):
+        writer_ref = f
+        try:
+            raise RuntimeError(f"rpc stream closed for {writer_ref.path}: {len(data)}")
+        except RuntimeError as inner_exc:
+            raise FailedPrecondition(
+                "takeover", errors=(inner_exc,), response=inner_exc
+            ) from inner_exc
+
+    aaow.append = failing_append
+
+    payload = TrackedBuffer(b"x" * 64)
+    payload_ref = weakref.ref(payload)
+    try:
+        f.write(payload)
+    except FailedPrecondition:
+        pass
+    del payload
+
+    # Drop the test closure's reference to f so only f._abort_error could pin payload.
+    aaow.append = None
+    gc.collect()
+
+    assert isinstance(f._abort_error, FailedPrecondition)
+    assert f._abort_error._errors == ()
+    assert f._abort_error._response is None
+    assert f._abort_error.__traceback__ is None
+    assert f._abort_error.__cause__ is None
+    assert f._abort_error.__context__ is None
+    for val in vars(f._abort_error).values():
+        assert getattr(val, "__traceback__", None) is None
+        if isinstance(val, (tuple, list)):
+            for item in val:
+                assert getattr(item, "__traceback__", None) is None
+    assert payload_ref() is None
+
+    f.close()
+    aaow.close.assert_awaited_once_with(finalize_on_close=False)
+
+
+def test_zonal_file_abort_error_formatting_for_retry_error_and_keyboard_interrupt(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """RetryError and empty-message KeyboardInterrupt format cleanly without
+    double prefixes or dangling colons on both open and closed operations."""
+    from google.api_core.exceptions import FailedPrecondition, RetryError
+
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for RetryError/KeyboardInterrupt abort formatting.")
+
+    class KwOnlyError(Exception):
+        def __init__(self, *, detail):
+            super().__init__(detail)
+
+    aaow = zonal_write_mocks["aaow"]
+
+    # 1. RetryError wrapping a GoogleAPICallError preserves RetryError + detached cause.
+    try:
+        raise RuntimeError("inner rpc")
+    except RuntimeError as inner_exc:
+        fp = FailedPrecondition("takeover", errors=(inner_exc,), response=inner_exc)
+    retry_err = RetryError("Timeout of 120.0s exceeded", fp)
+    aaow.append.side_effect = retry_err
+
+    f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    with pytest.raises(RetryError):
+        f.write(b"abc")
+
+    assert isinstance(f._abort_error, RetryError)
+    assert isinstance(f._abort_error.cause, FailedPrecondition)
+    assert f._abort_error.cause._errors == ()
+    assert f._abort_error.cause._response is None
+    assert f._abort_error.__traceback__ is None
+    assert f._abort_error.cause.__traceback__ is None
+
+    with pytest.raises(OSError) as open_exc:
+        f.write(b"more")
+    assert "earlier error: RetryError: Timeout of 120.0s exceeded" in str(
+        open_exc.value
+    )
+    assert "RuntimeError: RetryError:" not in str(open_exc.value)
+    assert isinstance(open_exc.value.__cause__, RetryError)
+
+    f.close()
+    with pytest.raises(ValueError) as closed_exc:
+        f.write(b"after-close")
+    assert "(writer aborted after RetryError: Timeout of 120.0s exceeded" in str(
+        closed_exc.value
+    )
+    assert "RuntimeError: RetryError:" not in str(closed_exc.value)
+    assert isinstance(closed_exc.value.__cause__, RetryError)
+
+    # 2. RetryError whose cause falls back to RuntimeError avoids RuntimeError: RetryError:.
+    fallback_retry = RetryError("Deadline exceeded", KwOnlyError(detail="kw boom"))
+    aaow.append.side_effect = fallback_retry
+    f2 = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    with pytest.raises(RetryError):
+        f2.write(b"abc")
+
+    assert type(f2._abort_error) is RuntimeError
+    with pytest.raises(OSError) as open_fb:
+        f2.commit()
+    assert "earlier error: RetryError: Deadline exceeded, last exception: kw boom" in (
+        str(open_fb.value)
+    )
+    assert "RuntimeError: RetryError:" not in str(open_fb.value)
+
+    f2.close()
+    with pytest.raises(ValueError) as closed_fb:
+        f2.flush()
+    assert (
+        "(writer aborted after RetryError: Deadline exceeded, last exception: kw boom)."
+        in str(closed_fb.value)
+    )
+    assert "RuntimeError: RetryError:" not in str(closed_fb.value)
+
+    # 3. Empty-message KeyboardInterrupt (e.g. SIGINT while blocked in asyn.sync())
+    # includes the type name with no dangling ': '.
+    f3 = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+    f3._ensure_aaow()
+    with mock.patch("gcsfs.zonal_file.asyn.sync", side_effect=KeyboardInterrupt()):
+        with pytest.raises(KeyboardInterrupt):
+            f3.write(b"abc")
+
+    assert type(f3._abort_error) is KeyboardInterrupt
+    for op in (
+        lambda: f3.write(b"more"),
+        lambda: f3.flush(force=True),
+        f3.commit,
+    ):
+        with pytest.raises(OSError) as open_ki:
+            op()
+        assert str(open_ki.value).endswith("earlier error: KeyboardInterrupt")
+        assert isinstance(open_ki.value.__cause__, KeyboardInterrupt)
+
+    f3.close()
+    for op, prefix in (
+        (lambda: f3.write(b"more"), "I/O operation on closed file"),
+        (f3.flush, "Flush on closed file"),
+        (f3.commit, "I/O operation on closed file"),
+    ):
+        with pytest.raises(ValueError) as closed_ki:
+            op()
+        assert str(closed_ki.value) == (
+            f"{prefix} (writer aborted after KeyboardInterrupt)."
+        )
+        assert isinstance(closed_ki.value.__cause__, KeyboardInterrupt)
+
+
+def test_detach_abort_error_preserves_message_and_never_raises(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    import grpc
+    from google.api_core.exceptions import (
+        FailedPrecondition,
+        GoogleAPICallError,
+        RetryError,
+    )
+    from google.rpc import error_details_pb2
+
+    from gcsfs.zonal_file import _detach_abort_error, _format_error_summary
+
+    class FirstArgSwallowed(Exception):
+        def __init__(self, response, *args):
+            super().__init__(*args)
+            self.response = response
+
+    class KwOnlyError(Exception):
+        def __init__(self, *, detail):
+            super().__init__(detail)
+
+    class BrokenStrError(Exception):
+        def __init__(self, *, detail):
+            super().__init__(detail)
+
+        def __str__(self):
+            raise AttributeError("broken __str__")
+
+    # Plain exception preserves exact type and message without traceback or extra __dict__.
+    src_plain = ValueError("bad input")
+    src_plain.extra_ref = object()
+    plain = _detach_abort_error(src_plain)
+    assert type(plain) is ValueError
+    assert str(plain) == "bad input"
+    assert vars(plain) == {}
+    assert plain.__traceback__ is None
+
+    # Empty-message exception formats cleanly without trailing ': '.
+    assert _format_error_summary(KeyboardInterrupt()) == "KeyboardInterrupt"
+    detached_ki = _detach_abort_error(KeyboardInterrupt())
+    assert type(detached_ki) is KeyboardInterrupt
+    assert str(detached_ki) == ""
+
+    # GoogleAPICallError preserves safe details, error_info, and scalar code/status.
+    error_info = error_details_pb2.ErrorInfo(
+        reason="TAKEOVER", domain="storage.googleapis.com"
+    )
+    api_err = GoogleAPICallError(
+        "cancelled", details=[error_info], error_info=error_info
+    )
+    api_err.code = 499
+    api_err.grpc_status_code = grpc.StatusCode.CANCELLED
+    detached_api = _detach_abort_error(api_err)
+    assert type(detached_api) is GoogleAPICallError
+    assert str(detached_api) == str(api_err)
+    assert detached_api.code == 499
+    assert detached_api.grpc_status_code == grpc.StatusCode.CANCELLED
+    assert detached_api.details == [error_info]
+    assert detached_api.reason == "TAKEOVER"
+
+    # BaseException inside details or error_info is never retained.
+    try:
+        raise RuntimeError("inner")
+    except RuntimeError as inner:
+        bad_details_err = FailedPrecondition("bad", details=(inner,), error_info=inner)
+        bad_info_err = FailedPrecondition("bad", error_info=inner)
+    detached_bad_details = _detach_abort_error(bad_details_err)
+    assert type(detached_bad_details) is RuntimeError
+    assert vars(detached_bad_details) == {}
+    detached_bad_info = _detach_abort_error(bad_info_err)
+    assert type(detached_bad_info) is FailedPrecondition
+    assert detached_bad_info._error_info is None
+
+    # Nested RetryError hits the depth bound and falls back safely.
+    nested_retry = RetryError(
+        "outer", RetryError("inner", FailedPrecondition("takeover"))
+    )
+    detached_nested = _detach_abort_error(nested_retry)
+    assert type(detached_nested) is RuntimeError
+    assert str(detached_nested) == f"RetryError: {nested_retry}"
+
+    # OSError with scalar errno/filenames is preserved; non-scalar filename falls back.
+    fnf = FileNotFoundError(2, "No such file", "/a", None, "/b")
+    detached_fnf = _detach_abort_error(fnf)
+    assert type(detached_fnf) is FileNotFoundError
+    assert str(detached_fnf) == str(fnf)
+    assert detached_fnf.errno == 2
+    assert detached_fnf.filename == "/a"
+    assert detached_fnf.filename2 == "/b"
+
+    non_scalar_os = OSError(2, "No such file", object())
+    detached_non_scalar_os = _detach_abort_error(non_scalar_os)
+    assert type(detached_non_scalar_os) is RuntimeError
+
+    plain_os = OSError("plain os error")
+    detached_plain_os = _detach_abort_error(plain_os)
+    assert type(detached_plain_os) is OSError
+    assert str(detached_plain_os) == "plain os error"
+
+    # First-arg-swallowing __init__ (e.g. DataCorruption(response, msg)) falls back
+    # to RuntimeError rather than silently dropping the message.
+    swallowed = _detach_abort_error(FirstArgSwallowed(None, "crc mismatch"))
+    assert type(swallowed) is RuntimeError
+    assert str(swallowed) == "FirstArgSwallowed: crc mismatch"
+
+    # Keyword-only __init__ and ExceptionGroup fall back to RuntimeError cleanly.
+    kw = _detach_abort_error(KwOnlyError(detail="kw boom"))
+    assert type(kw) is RuntimeError
+    assert str(kw) == "KwOnlyError: kw boom"
+
+    group = _detach_abort_error(ExceptionGroup("multi", [ValueError("inner")]))
+    assert type(group) is RuntimeError
+    assert "ExceptionGroup" in str(group)
+
+    # Pathological __str__ still yields a safe fallback and never blocks fail-closed abort.
+    broken = _detach_abort_error(BrokenStrError(detail="x"))
+    assert type(broken) is RuntimeError
+    assert str(broken) == "BrokenStrError"
+
+    if zonal_write_mocks:
+        aaow = zonal_write_mocks["aaow"]
+        aaow.offset = 0
+        aaow.append.side_effect = BrokenStrError(detail="boom")
+        f = extended_gcsfs.open(file_path, "wb", finalize_on_close=True)
+        with pytest.raises(BrokenStrError):
+            f.write(b"abc")
+        assert f.forced is True
+        assert f.finalize_on_close is False
+        assert type(f._abort_error) is RuntimeError
+        f.close()
+        aaow.close.assert_awaited_once_with(finalize_on_close=False)
