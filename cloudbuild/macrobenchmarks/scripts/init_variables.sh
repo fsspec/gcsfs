@@ -4,9 +4,10 @@
 # /workspace/build_vars.env for later steps. Everything here fails fast, before
 # any GKE cluster or bucket is provisioned (and billed).
 source "$(dirname "$0")/lib.sh"
+export LC_ALL=C
 
 SHORT_BUILD_ID=${BUILD_ID:0:8}
-SAFE_BRANCH=$(echo -n "${BRANCH_NAME:-unknown}" | tr -c 'a-zA-Z0-9_.-' '-')
+SAFE_BRANCH=$(printf '%s' "${BRANCH_NAME:-unknown}" | tr -c 'a-zA-Z0-9_.-' '-')
 if [ "${SAFE_BRANCH}" = "unknown" ]; then
   echo "ERROR: BRANCH_NAME unset."; exit 1
 fi
@@ -23,6 +24,13 @@ if [ -n "${_CLUSTER:-}" ]; then
   fi
 elif (( ${#_INFRA_PREFIX} > 27 )); then
   echo "ERROR: _INFRA_PREFIX must be <= 27 chars so cluster/bucket names stay within GCP limits (got '${_INFRA_PREFIX}')."; exit 1
+fi
+_is_valid_machine_type() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]]
+}
+if ! _is_valid_machine_type "${_MACHINE_TYPE}"; then
+  echo "ERROR: _MACHINE_TYPE must be a lowercase DNS label of 1-63 chars (got '${_MACHINE_TYPE}')."; exit 1
 fi
 ACCELERATOR="${_ACCELERATOR:-cpu}"
 if [ -z "${_CLUSTER:-}" ]; then
@@ -121,6 +129,11 @@ case "${_ENABLE_TIER1_NETWORKING:-true}" in
   true|false) ;;
   *) echo "ERROR: _ENABLE_TIER1_NETWORKING must be true|false (got '${_ENABLE_TIER1_NETWORKING}')."; exit 1 ;;
 esac
+# Reject an unknown cleanup toggle before provisioning anything.
+case "${_SKIP_CLEANUP:-false}" in
+  true|false) ;;
+  *) echo "ERROR: _SKIP_CLEANUP must be true|false (got '${_SKIP_CLEANUP}')."; exit 1 ;;
+esac
 # Reject an unknown run source before provisioning anything; default to manual
 # (fail-closed) so ad-hoc runs never land in the scheduled BigQuery dataset.
 RUN_SOURCE="${_RUN_SOURCE:-manual}"
@@ -134,17 +147,26 @@ if [ "${_SEED_CHECKPOINT:-true}" = "true" ] && [ -n "${_CHECKPOINT_LOAD_PATH}" ]
   echo "NOTE: _CHECKPOINT_LOAD_PATH is set; it overrides _SEED_CHECKPOINT (seed step will be skipped)."
 fi
 # Reject a non-numeric / negative simulated compute time before provisioning.
-if ! echo "${_SIMULATED_STEP_COMPUTE_SECONDS:-1.0}" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+if ! [[ "${_SIMULATED_STEP_COMPUTE_SECONDS:-1.0}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "ERROR: _SIMULATED_STEP_COMPUTE_SECONDS must be a non-negative number (got '${_SIMULATED_STEP_COMPUTE_SECONDS}')."; exit 1
 fi
 # Reject malformed zones before anything keys off them.
-if ! echo "${_ZONE}" | grep -Eq '^[a-z]+-[a-z]+[0-9]+-[a-z]$'; then
+if ! [[ "${_ZONE}" =~ ^[a-z]+-[a-z]+[0-9]+-[a-z]$ ]]; then
   echo "ERROR: _ZONE must be a GCP zone like us-central1-a (got '${_ZONE}')."; exit 1
 fi
 # Derive the region from the zone so buckets and cluster co-locate; do NOT use
 # the worker-pool LOCATION, which may differ from _ZONE.
 ZONE="${_ZONE}"
 REGION="${ZONE%-*}"
+# Reject invalid _STEPS before provisioning (-1 = full pass, or positive integer).
+if ! [[ "${_STEPS:-}" =~ ^(-1|[1-9][0-9]*)$ ]]; then
+  echo "ERROR: _STEPS must be -1 or a positive integer (got '${_STEPS:-}')."; exit 1
+fi
+# Empty _TORCH_DISTRIBUTED_TIMEOUT_SECONDS lets each workload keep its own default.
+if [[ -n "${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-}" ]] \
+    && ! [[ "${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: _TORCH_DISTRIBUTED_TIMEOUT_SECONDS must be empty or a positive integer (got '${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}')."; exit 1
+fi
 for pair in "_NODES=${_NODES}" "_RANKS_PER_NODE=${_RANKS_PER_NODE}" \
   "_CHECKPOINT_INTERVAL=${_CHECKPOINT_INTERVAL}" "_CKPT_TO_KEEP=${_CKPT_TO_KEEP}" \
   "_PER_DEVICE_BATCH=${_PER_DEVICE_BATCH}" "_GRAD_ACCUM=${_GRAD_ACCUM}" \
@@ -153,10 +175,9 @@ for pair in "_NODES=${_NODES}" "_RANKS_PER_NODE=${_RANKS_PER_NODE}" \
   "_DATALOADER_WORKERS=${_DATALOADER_WORKERS}" "_EPOCHS=${_EPOCHS}" \
   "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS=${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}" \
   "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}" \
-  "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}" \
   "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS:-14400}"; do
   key=${pair%%=*}; val=${pair#*=}
-  if ! echo "$val" | grep -Eq '^[1-9][0-9]*$'; then
+  if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: $key must be a positive integer (got '$val')."; exit 1
   fi
 done
@@ -173,7 +194,7 @@ case "${_TRAINING_STRATEGY:-ddp}" in
     ;;
 esac
 # Validated non-negative (0 disables shuffling).
-if ! echo "${_SHUFFLE_BUFFER_SIZE}" | grep -Eq '^(0|[1-9][0-9]*)$'; then
+if ! [[ "${_SHUFFLE_BUFFER_SIZE}" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "ERROR: _SHUFFLE_BUFFER_SIZE must be a non-negative integer (got '${_SHUFFLE_BUFFER_SIZE}')."; exit 1
 fi
 
@@ -294,6 +315,9 @@ if [ -n "${_CLUSTER:-}" ]; then
     if [ -z "${_SEED_MACHINE_TYPE:-}" ]; then
       echo "ERROR: _SEED_MACHINE_TYPE is required when seeding is enabled in shared-cluster mode."; exit 1
     fi
+    if ! _is_valid_machine_type "${_SEED_MACHINE_TYPE}"; then
+      echo "ERROR: _SEED_MACHINE_TYPE must be a lowercase DNS label of 1-63 chars (got '${_SEED_MACHINE_TYPE}')."; exit 1
+    fi
     for pair in "_SEED_NODES=${_SEED_NODES:-}" "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE:-}"; do
       key=${pair%%=*}; val=${pair#*=}
       if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
@@ -317,23 +341,36 @@ fi
 # Validate that operator-supplied buckets actually match _BUCKET_TYPE and the
 # run's region/zone. Project-owned buckets are describable by the build SA
 # (storage admin), so these are hard fail-fast (nothing is provisioned yet).
-# Field-name-robust: one JSON describe, then grep the JSON for RAPID / the zone,
-# and read location explicitly via gcloud's formatter (this step runs on the
-# gcloud image, which has no python3).
+# Query exact fields via gcloud's formatter (this step runs on the gcloud image,
+# which has no python3) so bucket names/labels containing "rapid" or the zone
+# name never spoof storage class or zonal placement checks.
+DATASET_SRC_IS_RAPID=""
 validate_bucket() {
   BPATH="$1"; KIND="$2"
-  BUCKET=$(echo "$BPATH" | sed -E 's#^gs://([^/]+).*#\1#')
-  JSON=$(gcloud storage buckets describe "gs://$BUCKET" --project=${PROJECT_ID} --format=json 2>/dev/null) || {
+  if [[ "$BPATH" != gs://* || "$BPATH" == *$'\n'* ]]; then
+    echo "ERROR: $KIND path must be a single-line gs:// URI (got '${BPATH}')."; exit 1
+  fi
+  BUCKET="${BPATH#gs://}"
+  BUCKET="${BUCKET%%/*}"
+  if [[ -z "$BUCKET" ]]; then
+    echo "ERROR: $KIND path must include a bucket name (got '${BPATH}')."; exit 1
+  fi
+  DESC=$(gcloud storage buckets describe "gs://$BUCKET" --project="${PROJECT_ID}" \
+    --format="value[separator='|'](location,default_storage_class,data_locations.list(separator=','))" 2>/dev/null) || {
     echo "ERROR: cannot describe $KIND bucket gs://$BUCKET (missing or no read access)."; exit 1; }
-  LOC=$(gcloud storage buckets describe "gs://$BUCKET" --project=${PROJECT_ID} --format='value(location)' 2>/dev/null | tr '[:upper:]' '[:lower:]')
-  IS_RAPID=no; echo "$JSON" | grep -qiF 'RAPID' && IS_RAPID=yes
+  IFS='|' read -r LOC STORAGE_CLASS DATA_LOCATIONS <<< "$DESC"
+  LOC="${LOC,,}"
+  IS_RAPID=no
+  if [[ "${STORAGE_CLASS^^}" == "RAPID" ]]; then
+    IS_RAPID=yes
+  fi
   if [ "$KIND" = dataset ]; then
-    echo "export DATASET_SRC_IS_RAPID=${IS_RAPID}" >> "${BUILD_VARS_FILE}"
+    DATASET_SRC_IS_RAPID="${IS_RAPID}"
     echo "OK: dataset source gs://$BUCKET ($LOC, rapid=$IS_RAPID) will be copied into a fresh ${_BUCKET_TYPE} bucket in ${REGION}."
     return 0
   fi
   case "$LOC" in
-    $REGION|$REGION-*) : ;;
+    "$REGION"|"$REGION"-*) : ;;
     *) echo "ERROR: $KIND bucket gs://$BUCKET is in '$LOC', not region '$REGION'."; exit 1 ;;
   esac
   case "${_BUCKET_TYPE}" in
@@ -341,7 +378,7 @@ validate_bucket() {
       if [ "$IS_RAPID" = yes ]; then echo "ERROR: regional run but $KIND bucket gs://$BUCKET is RAPID/zonal."; exit 1; fi ;;
     zonal)
       if [ "$IS_RAPID" != yes ]; then echo "ERROR: zonal run requires a RAPID $KIND bucket (gs://$BUCKET)."; exit 1; fi
-      if ! echo "$JSON" | grep -qiF "${_ZONE}"; then echo "ERROR: zonal $KIND bucket gs://$BUCKET is not placed in zone ${_ZONE}."; exit 1; fi ;;
+      if [[ ",${DATA_LOCATIONS,,}," != *",${_ZONE,,},"* ]]; then echo "ERROR: zonal $KIND bucket gs://$BUCKET is not placed in zone ${_ZONE}."; exit 1; fi ;;
     hns)
       if [ "$IS_RAPID" = yes ]; then echo "ERROR: hns run but $KIND bucket gs://$BUCKET is RAPID/zonal."; exit 1; fi ;;
   esac
@@ -359,40 +396,49 @@ RUN_ID="buildid-${SHORT_BUILD_ID}"
 SEED_RELEASE="${RUN_ID}-s"
 NOW_EPOCH=$(date +%s)
 
-printf 'export BRANCH_NAME=%q\n' "${SAFE_BRANCH}" >> "${BUILD_VARS_FILE}"
-printf 'export RUN_ID=%q\n' "${RUN_ID}" >> "${BUILD_VARS_FILE}"
-printf 'export SEED_RELEASE=%q\n' "${SEED_RELEASE}" >> "${BUILD_VARS_FILE}"
 if [ -n "${_CLUSTER:-}" ]; then
   DECLARED_DURATION_MINUTES=$(( (WORKLOAD_TIMEOUT_VAL + 59) / 60 ))
   BUILD_BUDGET="${BUILD_TIMEOUT_SECONDS:-86400}"
   BUILD_DEADLINE_EPOCH=$(( NOW_EPOCH + BUILD_BUDGET - 1800 ))
-  printf 'export SHARED_CLUSTER=true\n' >> "${BUILD_VARS_FILE}"
-  printf 'export CLUSTER_PROJECT=%q\n' "${CLUSTER_PROJECT}" >> "${BUILD_VARS_FILE}"
-  printf 'export CLUSTER_LOCATION=%q\n' "${CLUSTER_LOCATION}" >> "${BUILD_VARS_FILE}"
-  printf 'export CLUSTER_NAME=%q\n' "${CLUSTER_NAME}" >> "${BUILD_VARS_FILE}"
-  printf 'export K8S_NAMESPACE=%q\n' "${K8S_NAMESPACE}" >> "${BUILD_VARS_FILE}"
-  printf 'export DECLARED_DURATION_MINUTES=%q\n' "${DECLARED_DURATION_MINUTES}" >> "${BUILD_VARS_FILE}"
-  printf 'export CHECKPOINT_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-shared-checkpoint-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-  if [ -n "${_DATASET_PATH:-}" ]; then
-    printf 'export DATASET_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-shared-dataset-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-  fi
 else
   # Machine-type availability is best-effort (container.admin lacks
   # compute.machineTypes.get); the node-pool create fails fast if wrong.
   gcloud compute machine-types describe "${_MACHINE_TYPE}" --zone="${_ZONE}" --project="${PROJECT_ID}" >/dev/null 2>&1 || \
     echo "WARNING: could not verify ${_MACHINE_TYPE} in ${_ZONE} (may be a permissions gap, not a real problem)."
   BUILD_DEADLINE_EPOCH=$(( NOW_EPOCH + 21600 - 1800 ))
-  printf 'export CLUSTER_NAME=%q\n' "${_INFRA_PREFIX}-gke-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-  printf 'export NETWORK_NAME=%q\n' "${_INFRA_PREFIX}-net-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-  printf 'export SUBNET_NAME=%q\n' "${_INFRA_PREFIX}-subnet-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-  printf 'export CHECKPOINT_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-checkpoint-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-  if [ -n "${_DATASET_PATH:-}" ]; then
-    printf 'export DATASET_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-dataset-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-  fi
 fi
-printf 'export BUILD_DEADLINE_EPOCH=%q\n' "${BUILD_DEADLINE_EPOCH}" >> "${BUILD_VARS_FILE}"
-printf 'export RESULTS_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-results" >> "${BUILD_VARS_FILE}"
-printf 'export REGION=%q\n' "${REGION}" >> "${BUILD_VARS_FILE}"
-printf 'export TORCH_DISTRIBUTED_TIMEOUT_SECONDS=%q\n' "${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}" >> "${BUILD_VARS_FILE}"
-printf 'export WORKLOAD_TIMEOUT_SECONDS=%q\n' "${WORKLOAD_TIMEOUT_VAL}" >> "${BUILD_VARS_FILE}"
-printf 'export RUN_SOURCE=%q\n' "${RUN_SOURCE}" >> "${BUILD_VARS_FILE}"
+
+{
+  if [ -n "${DATASET_SRC_IS_RAPID}" ]; then
+    printf 'export DATASET_SRC_IS_RAPID=%q\n' "${DATASET_SRC_IS_RAPID}"
+  fi
+  printf 'export BRANCH_NAME=%q\n' "${SAFE_BRANCH}"
+  printf 'export RUN_ID=%q\n' "${RUN_ID}"
+  printf 'export SEED_RELEASE=%q\n' "${SEED_RELEASE}"
+  if [ -n "${_CLUSTER:-}" ]; then
+    printf 'export SHARED_CLUSTER=true\n'
+    printf 'export CLUSTER_PROJECT=%q\n' "${CLUSTER_PROJECT}"
+    printf 'export CLUSTER_LOCATION=%q\n' "${CLUSTER_LOCATION}"
+    printf 'export CLUSTER_NAME=%q\n' "${CLUSTER_NAME}"
+    printf 'export K8S_NAMESPACE=%q\n' "${K8S_NAMESPACE}"
+    printf 'export DECLARED_DURATION_MINUTES=%q\n' "${DECLARED_DURATION_MINUTES}"
+    printf 'export CHECKPOINT_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-shared-checkpoint-${SHORT_BUILD_ID}"
+    if [ -n "${_DATASET_PATH:-}" ]; then
+      printf 'export DATASET_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-shared-dataset-${SHORT_BUILD_ID}"
+    fi
+  else
+    printf 'export CLUSTER_NAME=%q\n' "${_INFRA_PREFIX}-gke-${SHORT_BUILD_ID}"
+    printf 'export NETWORK_NAME=%q\n' "${_INFRA_PREFIX}-net-${SHORT_BUILD_ID}"
+    printf 'export SUBNET_NAME=%q\n' "${_INFRA_PREFIX}-subnet-${SHORT_BUILD_ID}"
+    printf 'export CHECKPOINT_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-checkpoint-${SHORT_BUILD_ID}"
+    if [ "${_WORKLOAD}" != "adk-agent" ] && [ -n "${_DATASET_PATH:-}" ]; then
+      printf 'export DATASET_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-dataset-${SHORT_BUILD_ID}"
+    fi
+  fi
+  printf 'export BUILD_DEADLINE_EPOCH=%q\n' "${BUILD_DEADLINE_EPOCH}"
+  printf 'export RESULTS_BUCKET=%q\n' "${_INFRA_PREFIX}-macrobench-results"
+  printf 'export REGION=%q\n' "${REGION}"
+  printf 'export TORCH_DISTRIBUTED_TIMEOUT_SECONDS=%q\n' "${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-}"
+  printf 'export WORKLOAD_TIMEOUT_SECONDS=%q\n' "${WORKLOAD_TIMEOUT_VAL}"
+  printf 'export RUN_SOURCE=%q\n' "${RUN_SOURCE}"
+} > "${BUILD_VARS_FILE}"

@@ -346,7 +346,7 @@ def test_seed_checkpoint_valid_ddp_and_fsdp_round_trip(
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _failures(env) == []
     (install,) = _calls(calls, "helm install ")
-    assert f"--set-string gcsfs.ckptLoadPath={expected_load}" in install
+    assert f"--set-literal gcsfs.ckptLoadPath={expected_load}" in install
 
 
 @pytest.mark.parametrize(
@@ -391,7 +391,7 @@ def test_rcu_prepare_reads_cold_shell_escapes_seeded_ckpt_path(
     assert _failures(env) == []
     assert not marker.exists()
     (install,) = _calls(calls, "helm install ")
-    assert f"--set-string gcsfs.ckptLoadPath={expected_cold}" in install
+    assert f"--set-literal gcsfs.ckptLoadPath={expected_cold}" in install
 
 
 def test_seed_checkpoint_selects_latest_version_after_eviction(env):

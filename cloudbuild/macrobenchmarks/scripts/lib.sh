@@ -7,6 +7,10 @@
 # not substitute ${...} inside a file read from disk -- so the scripts read
 # e.g. ${_ZONE} and ${PROJECT_ID} as ordinary env vars.
 
+# Shared retry and redact_urls helpers (no set -euo pipefail, idempotent).
+# shellcheck source=../../../gcsfs/tests/perf/_common/helm/launcher_common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../gcsfs/tests/perf/_common/helm/launcher_common.sh"
+
 # Cross-step state files live on the /workspace volume that Cloud Build shares
 # between steps. The defaults are overridable so the scripts can be exercised
 # outside Cloud Build (e.g. unit tests) without writing to /workspace.
@@ -284,6 +288,18 @@ verify_written_as_rapid() {
   fi
 }
 
+# Emit a YAML/JSON double-quoted scalar for $1 without invoking python3.
+# Escapes only \, ", \n, \r, and \t; callers must not pass other control bytes.
+_yaml_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '"%s"' "$s"
+}
+
 # Run ../rcu/prepare.py with the given arguments in a Job on the workload node
 # pool, which is in ${_ZONE} (the RCU cache zone), and wait for it.
 # Usage: run_rcu_job <name> <prepare.py args...>
@@ -357,11 +373,11 @@ connect_cluster() {
 shared_workload_helm_args() {
   local acc="${1:-${_ACCELERATOR:-}}"
   SHARED_HELM_ARGS=(
-    --set gcsfs.datasetPath="${RUN_DATASET_PATH:-${_DATASET_PATH}}"
+    --set-literal gcsfs.datasetPath="${RUN_DATASET_PATH:-${_DATASET_PATH}}"
     --set gcsfs.rcuRapidWrite="${RCU_RAPID_WRITE}"
-    --set workload.modelId="${_MODEL_ID}"
-    --set-string workload.image="${_IMAGE}"
-    --set-string workload.hfToken="${_HF_TOKEN}"
+    --set-literal workload.modelId="${_MODEL_ID}"
+    --set-literal workload.image="${_IMAGE}"
+    --set-literal workload.hfToken="${_HF_TOKEN}"
     --set workload.nodes="${_NODES}"
     --set workload.ranksPerNode="${_RANKS_PER_NODE}"
     --set-literal workload.requirements="${_REQUIREMENTS}"
@@ -373,9 +389,14 @@ shared_workload_helm_args() {
     --set workload.shuffleMaxBufferInputShards="${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}"
     --set workload.dataloaderPrefetchFactor="${_DATALOADER_PREFETCH_FACTOR}"
     --set workload.dataloaderWorkers="${_DATALOADER_WORKERS}"
-    --set workload.torchDistributedTimeoutSeconds="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}}"
     --set-string serviceAccount="${_K8S_SERVICE_ACCOUNT:-default}"
   )
+  local torch_dist_timeout="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-}}"
+  if [[ -n "${torch_dist_timeout}" ]]; then
+    SHARED_HELM_ARGS+=(
+      --set workload.torchDistributedTimeoutSeconds="${torch_dist_timeout}"
+    )
+  fi
   if [[ "${SHARED_CLUSTER:-false}" == "true" ]]; then
     # Replace values_base.yaml's nodeSelector map via --set-json (Helm leaves
     # null values intact when overriding -f files without a chart values.yaml).
@@ -383,7 +404,9 @@ shared_workload_helm_args() {
       --set accelerator="${acc}"
       --set gpu.gpusPerNode="${_GPUS_PER_NODE:-8}"
       --set-json 'nodeSelector={}'
-      --set "nodeSelector.node\.kubernetes\.io/instance-type=${_MACHINE_TYPE}"
+      # Use --set-json instead of --set-literal for dotted nodeSelector keys
+      # because --set-literal does not unescape \. in keys.
+      --set-json "nodeSelector.node\.kubernetes\.io/instance-type=$(_yaml_quote "${_MACHINE_TYPE}")"
       --set "nodeSelector.topology\.kubernetes\.io/zone=${_ZONE}"
       --set-string kueueQueue="${_KUEUE_QUEUE:-}"
       --set-string declaredDurationMinutes="${DECLARED_DURATION_MINUTES:-}"
@@ -412,7 +435,7 @@ shared_workload_helm_args() {
     fi
   else
     SHARED_HELM_ARGS+=(
-      --set "nodeSelector.cloud\.google\.com/gke-nodepool=${_MACHINE_TYPE}"
+      --set-json "nodeSelector.cloud\.google\.com/gke-nodepool=$(_yaml_quote "${_MACHINE_TYPE}")"
     )
   fi
 }
@@ -481,7 +504,8 @@ seed_workload_helm_args() {
     SHARED_HELM_ARGS+=(
       --set workload.nodes="${_SEED_NODES}"
       --set workload.ranksPerNode="${_SEED_RANKS_PER_NODE}"
-      --set "nodeSelector.node\.kubernetes\.io/instance-type=${_SEED_MACHINE_TYPE}"
+      # Use --set-json instead of --set-literal because --set-literal does not unescape \. in keys.
+      --set-json "nodeSelector.node\.kubernetes\.io/instance-type=$(_yaml_quote "${_SEED_MACHINE_TYPE}")"
       --set-string gpu.rdmaClaimTemplate=""
     )
     if [[ -n "${_ACCELERATOR:-}" && "${_ACCELERATOR}" != "cpu" ]]; then

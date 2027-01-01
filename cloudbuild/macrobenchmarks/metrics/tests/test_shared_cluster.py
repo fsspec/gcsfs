@@ -352,6 +352,27 @@ def test_connect_cluster_cpu_and_shared(env):
 # --- shared_workload_helm_args & seed_workload_helm_args ------------------
 
 
+def test_shared_args_cpu_uses_set_literal_for_string_inputs(env):
+    # Verify --set-literal preserves numeric-looking _HF_TOKEN and literal string
+    # inputs (including commas/braces) in ephemeral CPU mode.
+    cpu_args = _collect_helm_args(
+        "shared_workload_helm_args",
+        env,
+        _DATASET_PATH="gs://src-bucket/a,b{c}",
+        _MODEL_ID="gs://models/m,1",
+        _IMAGE="example.com/img:1,2",
+        _HF_TOKEN="123456",
+    )
+    for entry in (
+        "gcsfs.datasetPath=gs://src-bucket/a,b{c}",
+        "workload.modelId=gs://models/m,1",
+        "workload.image=example.com/img:1,2",
+        "workload.hfToken=123456",
+    ):
+        idx = cpu_args.index(entry)
+        assert cpu_args[idx - 1] == "--set-literal", entry
+
+
 def test_shared_args_replace_nodepool_selector(env):
     Path(env["BUILD_VARS_FILE"]).write_text(
         "export SHARED_CLUSTER=true\n" "export DECLARED_DURATION_MINUTES=60\n"
@@ -367,11 +388,8 @@ def test_shared_args_replace_nodepool_selector(env):
         _GPUS_PER_NODE="4",
         _KUEUE_QUEUE="q",
         _GPU_RDMA_CLAIM_TEMPLATE="rdma-tmpl",
-        _HF_TOKEN="123456",
         _INFRA_PREFIX="pfx",
     )
-    token_idx = helm_args.index("workload.hfToken=123456")
-    assert helm_args[token_idx - 1] == "--set-string"
 
     jobset = _render_lightning_jobset(helm_args)
     pod_tmpl = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
@@ -2406,3 +2424,99 @@ def test_check_cluster_rejects_a_k8s_service_account_that_does_not_exist(
         == ["kubectl get serviceaccounts gcsfs-bench -o name"] * lookups
     )
     assert message in (proc.stdout + proc.stderr)
+
+
+@pytest.mark.parametrize(
+    "bad_seed_machine_type",
+    [
+        "N2d-standard-64",
+        "c4-standard-96,workload.image=evil:1",
+        "a" * 64,
+        "c4-standard-96\n",
+    ],
+)
+def test_init_shared_rejects_invalid_seed_machine_type(
+    shared_init_env, bad_seed_machine_type
+):
+    proc, calls = _run_step(
+        "init-variables", shared_init_env, _SEED_MACHINE_TYPE=bad_seed_machine_type
+    )
+    assert proc.returncode == 1
+    assert "_SEED_MACHINE_TYPE" in proc.stdout
+    assert _calls(calls, "gcloud storage buckets") == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"_SEED_MACHINE_TYPE": "a"},
+        {"_SEED_MACHINE_TYPE": "a" * 63},
+        {"_SEED_CHECKPOINT": "false", "_SEED_MACHINE_TYPE": "ignored,when=disabled"},
+        {
+            "_CHECKPOINT_LOAD_PATH": "gs://ckpt-bucket/seed/model.ckpt",
+            "_SEED_MACHINE_TYPE": "ignored,when=external",
+        },
+    ],
+    ids=["single-char", "max-63-chars", "seed-disabled", "external-ckpt"],
+)
+def test_init_shared_seed_machine_type_boundary_and_skip(shared_init_env, overrides):
+    if "_CHECKPOINT_LOAD_PATH" in overrides:
+        bin_dir = Path(shared_init_env["PATH"].split(":", 1)[0])
+        (bin_dir / "gcloud").write_text(
+            _stub(
+                'echo "gcloud $*" >> "$STUB_LOG"\n'
+                '[[ "$*" == "storage buckets describe"* ]] && echo "US-EAST1|STANDARD|"\n'
+                "exit 0"
+            )
+        )
+    proc, _ = _run_step("init-variables", shared_init_env, **overrides)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "c4-standard-48,workload.image=evil:1",
+        "null",
+        'c4"quote,workload.image=evil:1',
+    ],
+    ids=["comma-inject", "json-null", "quote-and-comma"],
+)
+@pytest.mark.parametrize("chart", [LIGHTNING_CHART, RAY_CHART])
+def test_machine_type_helm_args_resist_injection_with_set_json(env, chart, payload):
+    safe_image = "example.com/safe:1"
+    cpu_args = _collect_helm_args(
+        "shared_workload_helm_args", env, _IMAGE=safe_image, _MACHINE_TYPE=payload
+    )
+    cpu_pod = _render_jobset(chart, cpu_args)["spec"]["replicatedJobs"][0]["template"][
+        "spec"
+    ]["template"]["spec"]
+    assert cpu_pod["containers"][0]["image"] == safe_image
+    assert cpu_pod["nodeSelector"] == {"cloud.google.com/gke-nodepool": payload}
+
+    Path(env["BUILD_VARS_FILE"]).write_text("export SHARED_CLUSTER=true\n")
+    shared_overrides = {
+        "_ACCELERATOR": "gpu",
+        "_ZONE": "us-central1-a",
+        "_NODES": "2",
+        "_RANKS_PER_NODE": "4",
+        "_GPUS_PER_NODE": "4",
+        "_SEED_NODES": "2",
+        "_SEED_RANKS_PER_NODE": "4",
+        "_KUEUE_QUEUE": "q",
+        "_GPU_RDMA_CLAIM_TEMPLATE": "rdma-tmpl",
+        "_INFRA_PREFIX": "pfx",
+        "_IMAGE": safe_image,
+        "_MACHINE_TYPE": payload,
+        "_SEED_MACHINE_TYPE": payload,
+    }
+    for fn_name in ("shared_workload_helm_args", "seed_workload_helm_args"):
+        helm_args = _collect_helm_args(fn_name, env, **shared_overrides)
+        pod_spec = _render_jobset(chart, helm_args)["spec"]["replicatedJobs"][0][
+            "template"
+        ]["spec"]["template"]["spec"]
+        assert pod_spec["containers"][0]["image"] == safe_image
+        assert pod_spec["nodeSelector"] == {
+            "node.kubernetes.io/instance-type": payload,
+            "topology.kubernetes.io/zone": "us-central1-a",
+        }
