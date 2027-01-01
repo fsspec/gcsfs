@@ -70,7 +70,7 @@ install_helm() {
   fi
   local tarball="helm-${HELM_VERSION}-linux-amd64.tar.gz" dir
   dir="$(mktemp -d)" || return 1
-  if ! curl -fsSL --retry 3 -o "${dir}/${tarball}" "https://get.helm.sh/${tarball}"; then
+  if ! curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 120 -o "${dir}/${tarball}" "https://get.helm.sh/${tarball}"; then
     rm -rf "${dir}"
     return 1
   fi
