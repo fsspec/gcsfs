@@ -10,6 +10,7 @@ import psutil
 import pytest
 from fsspec.implementations.memory import MemoryFileSystem
 
+from gcsfs.tests.perf._common.gcs_helpers import parallel_upload_used
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import checkpoint_case
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
     CheckpointParameters,
@@ -1026,4 +1027,4 @@ def test_save_rows_respect_the_parallel_upload_threshold(
 )
 def test_parallel_upload_used_follows_gcsfs_routing(bucket_type, fs_options, used):
     fs = types.SimpleNamespace(**fs_options)
-    assert checkpoint_case._parallel_upload_used(fs, bucket_type, 500) is used
+    assert parallel_upload_used(fs, bucket_type, 500) is used

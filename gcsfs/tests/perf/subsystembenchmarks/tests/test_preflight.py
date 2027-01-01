@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gcsfs.tests.perf._common import gcs_helpers
 from gcsfs.tests.perf.subsystembenchmarks import run
 from gcsfs.tests.perf.subsystembenchmarks._common import preflight
 
@@ -484,7 +485,7 @@ def test_preflight_closes_owned_filesystem(monkeypatch):
         mock_fs = create_autospec(real_cls, instance=True)
         mock_session = create_autospec(aiohttp.ClientSession, instance=True)
         mock_session.closed = False
-        mock_fs.session = mock_session
+        mock_fs._session = mock_session
         if loop_running:
             mock_fs.loop = fsspec.asyn.get_loop()
         else:
@@ -507,7 +508,7 @@ def test_preflight_closes_owned_filesystem(monkeypatch):
     owned = mocks[-1]
     if hasattr(owned, "_close_resources"):
         owned._close_resources.assert_awaited_once()
-    owned.session.close.assert_awaited_once()
+    owned._session.close.assert_awaited_once()
 
     # Failure path still closes owned filesystem.
     def fail_ctor(**kwargs):
@@ -522,13 +523,13 @@ def test_preflight_closes_owned_filesystem(monkeypatch):
     failed_owned = mocks[-1]
     if hasattr(failed_owned, "_close_resources"):
         failed_owned._close_resources.assert_awaited_once()
-    failed_owned.session.close.assert_awaited_once()
+    failed_owned._session.close.assert_awaited_once()
 
     # Non-running loop falls back to fs.close_session(loop, session).
     stopped_fs = _make_mock_fs(loop_running=False)
-    preflight._close_fs(stopped_fs)
+    gcs_helpers.close_fs(stopped_fs)
     stopped_fs.close_session.assert_called_once_with(
-        stopped_fs.loop, stopped_fs.session
+        stopped_fs.loop, stopped_fs._session
     )
 
     # Caller-provided filesystem is NOT closed.
@@ -536,7 +537,7 @@ def test_preflight_closes_owned_filesystem(monkeypatch):
     preflight.check("my-project", "us-central1", "ssb-own", set(), fs=caller_fs)
     if hasattr(caller_fs, "_close_resources"):
         caller_fs._close_resources.assert_not_awaited()
-    caller_fs.session.close.assert_not_awaited()
+    caller_fs._session.close.assert_not_awaited()
     caller_fs.close_session.assert_not_called()
 
 
@@ -550,7 +551,7 @@ def test_close_fs_actually_closes_real_gcsfs_session():
     assert fs.session is not None
     assert fs.session.closed is False
 
-    preflight._close_fs(fs)
+    gcs_helpers.close_fs(fs)
 
     assert fs.session.closed is True
 

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import inspect
-import logging
 import os
 
+from gcsfs.tests.perf._common.gcs_helpers import close_fs
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     config_loader,
@@ -221,36 +220,6 @@ def _preflight_bucket_name(bucket_prefix: str) -> str:
     return bucket.case_bucket_name(bucket_prefix, "pf")
 
 
-def _close_fs(fs) -> None:
-    """Close an owned gcsfs instance's gRPC clients and HTTP session."""
-    if hasattr(fs, "_close_resources"):
-        try:
-            import fsspec
-
-            fsspec.asyn.sync(fs.loop, fs._close_resources)
-        except Exception as exc:
-            logging.warning("could not close preflight gcsfs gRPC clients: %s", exc)
-    session = getattr(fs, "session", None)
-    if session is None or getattr(session, "closed", False) is True:
-        return
-    try:
-        loop = getattr(fs, "loop", None)
-        if (
-            loop is not None
-            and callable(getattr(loop, "is_running", None))
-            and loop.is_running()
-            and callable(getattr(session, "close", None))
-            and inspect.iscoroutinefunction(session.close)
-        ):
-            import fsspec
-
-            fsspec.asyn.sync(loop, session.close)
-        elif hasattr(fs, "close_session"):
-            fs.close_session(loop, session)
-    except Exception as exc:
-        logging.warning("could not close preflight gcsfs HTTP session: %s", exc)
-
-
 def check(
     project: str,
     location: str,
@@ -303,7 +272,7 @@ def check(
             _check_model_readable(fs, model_id)
     finally:
         if owned_fs:
-            _close_fs(fs)
+            close_fs(fs)
 
 
 def _check_model_readable(fs, model_id: str) -> None:
