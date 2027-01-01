@@ -1057,16 +1057,17 @@ def _fake_pytest_run(monkeypatch, *, rc=0, write_json=False, waits=()):
 
 
 def test_run_suite_lets_pytest_tear_down_after_ctrl_c(monkeypatch, tmp_path):
-    """Ctrl-C is forwarded once as SIGINT; killing pytest at once (subprocess.run)
-    would orphan launched worker sessions (own process groups) and leak the bucket."""
+    """Ctrl-C reaches pytest in the same process group without forwarding a
+    duplicate SIGINT; killing pytest at once (subprocess.run) would orphan
+    launched worker sessions (own process groups) and leak the bucket."""
     from gcsfs.tests.perf.subsystembenchmarks._common import placement
 
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
     started = _fake_pytest_run(monkeypatch, waits=[KeyboardInterrupt()])
     with pytest.raises(KeyboardInterrupt):
         run.cli.run_suite("suite", str(tmp_path))
-    assert started[0].process_group == 0
-    assert started[0].signals == [signal.SIGINT]
+    assert started[0].process_group is None
+    assert started[0].signals == []
     assert started[0].wait_timeouts == [None, run.cli.INTERRUPT_GRACE_SECONDS]
     assert not started[0].killed
 
@@ -1097,7 +1098,7 @@ def test_run_pytest_forwards_sigterm_as_sigint_and_restores_handler(monkeypatch)
         with pytest.raises(KeyboardInterrupt):
             run.cli._run_pytest(["pytest"], os.environ.copy())
 
-        assert started[0].process_group == 0
+        assert started[0].process_group is None
         assert started[0].signals == [signal.SIGINT]
         assert started[0].wait_timeouts == [None, run.cli.INTERRUPT_GRACE_SECONDS]
         assert signal.getsignal(signal.SIGTERM) is sentinel_handler

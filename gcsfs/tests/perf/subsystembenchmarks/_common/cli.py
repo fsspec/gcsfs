@@ -155,8 +155,8 @@ def _kill_process_tree(pid: int) -> None:
 def _run_pytest(cmd, env) -> int:
     """Run the pytest child and return its exit code.
 
-    Pytest runs in its own process group so Ctrl-C delivers ``SIGINT`` once (and
-    ``SIGTERM`` on the main thread is forwarded as ``SIGINT``). Unlike
+    Pytest stays in the caller's process group so Ctrl-C reaches it directly
+    (and ``SIGTERM`` on the main thread is forwarded as ``SIGINT``). Unlike
     ``subprocess.run``, which kills the child 0.25 s after ``KeyboardInterrupt``,
     this waits up to ``INTERRUPT_GRACE_SECONDS`` so pytest can tear down launched
     worker sessions (their own process groups) and delete the case bucket; a

@@ -13,7 +13,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from gcsfs.tests.perf._common import subprocess_utils
 from gcsfs.tests.perf._common.subprocess_utils import (
     defer_interrupt_signals,
     run_interruptible_subprocess,
@@ -178,10 +177,9 @@ def test_terminate_processes_escalates_and_skips_inactive():
 def test_run_interruptible_subprocess_preserves_sig_ign_on_sigterm(monkeypatch):
     prev_term = signal.getsignal(signal.SIGTERM)
     seen_during: list[object] = []
+    popen_kwargs: list[dict[str, object]] = []
     killpg_calls: list[tuple[int, int]] = []
-    monkeypatch.setattr(
-        subprocess_utils.os, "killpg", lambda pid, sig: killpg_calls.append((pid, sig))
-    )
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: killpg_calls.append((pid, sig)))
 
     class _FakeProc:
         pid = 12345
@@ -205,9 +203,16 @@ def test_run_interruptible_subprocess_preserves_sig_ign_on_sigterm(monkeypatch):
         def kill(self):
             self.killed = True
 
+    def _record_popen(proc):
+        def _popen(*_a, **kw):
+            popen_kwargs.append(kw)
+            return proc
+
+        return _popen
+
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
-        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeProc())
+        monkeypatch.setattr(subprocess, "Popen", _record_popen(_FakeProc()))
         rc = run_interruptible_subprocess(
             ["true"],
             env={},
@@ -219,7 +224,7 @@ def test_run_interruptible_subprocess_preserves_sig_ign_on_sigterm(monkeypatch):
         assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
 
         proc = _FakeProc(interrupt=True)
-        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: proc)
+        monkeypatch.setattr(subprocess, "Popen", _record_popen(proc))
         with pytest.raises(KeyboardInterrupt):
             run_interruptible_subprocess(
                 ["true"],
@@ -227,15 +232,16 @@ def test_run_interruptible_subprocess_preserves_sig_ign_on_sigterm(monkeypatch):
                 grace_seconds=0.1,
                 kill_tree=_noop_kill_tree,
             )
-        assert proc.sent == [signal.SIGINT]
-        assert killpg_calls == [(12345, signal.SIGKILL)]
+        assert proc.sent == []
+        assert killpg_calls == []
+        assert all("process_group" not in kw for kw in popen_kwargs)
         assert proc.killed is True
         assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
     finally:
         signal.signal(signal.SIGTERM, prev_term)
 
 
-@pytest.mark.parametrize("fail_stage", ["kill_tree", "killpg", "kill"])
+@pytest.mark.parametrize("fail_stage", ["kill_tree", "kill"])
 def test_run_interruptible_subprocess_escalation_always_kills_and_waits(
     monkeypatch, fail_stage
 ):
@@ -265,12 +271,6 @@ def test_run_interruptible_subprocess_escalation_always_kills_and_waits(
         if fail_stage == "kill_tree":
             raise RuntimeError("kill_tree boom")
 
-    def fake_killpg(pid, sig):
-        events.append(("killpg", pid, sig))
-        if fail_stage == "killpg":
-            raise PermissionError("killpg denied")
-
-    monkeypatch.setattr(subprocess_utils.os, "killpg", fake_killpg)
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _FakeProc())
     expected_exc = RuntimeError if fail_stage == "kill_tree" else PermissionError
     with pytest.raises(expected_exc):
@@ -281,7 +281,6 @@ def test_run_interruptible_subprocess_escalation_always_kills_and_waits(
             kill_tree=fake_kill_tree,
         )
     assert ("kill_tree", 424242) in events
-    assert ("killpg", 424242, signal.SIGKILL) in events
     assert ("kill",) in events
     assert events[-1] == ("wait", None)
 

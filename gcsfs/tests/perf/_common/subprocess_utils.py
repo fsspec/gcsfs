@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import signal
 import subprocess
 import threading
@@ -132,18 +131,22 @@ def run_interruptible_subprocess(
     grace_seconds: float,
     kill_tree: Callable[[int], None],
 ) -> int:
-    """Run ``cmd`` in its own process group and forward interrupts gracefully.
+    """Run ``cmd`` and forward ``SIGTERM`` interrupts gracefully.
 
     On the main thread, non-ignored ``SIGTERM`` is temporarily mapped to
-    ``KeyboardInterrupt`` and restored in ``finally``. On ``KeyboardInterrupt``,
-    ``SIGINT`` is forwarded to the child and waited on for up to
-    ``grace_seconds`` so it can tear down resources cleanly. A grace timeout or
-    second ``KeyboardInterrupt`` defers ``SIGINT`` and ``SIGTERM`` while
-    escalating via ``kill_tree``, ``SIGKILL`` on the child's process group, and
-    ``proc.kill()``, then re-raises ``KeyboardInterrupt``.
+    ``KeyboardInterrupt`` and restored in ``finally``. ``cmd`` stays in the
+    caller's process group so Ctrl-C reaches it directly without triggering
+    ``SIGTTOU`` stops when a child imports libedit ``readline`` on a TTY. When
+    the interrupt came from ``SIGTERM``, ``SIGINT`` is forwarded to the child;
+    single-PID ``SIGINT`` sent directly to the caller is not forwarded.
+    In either case, waits up to ``grace_seconds`` so it can tear down resources
+    cleanly. A grace timeout or second ``KeyboardInterrupt`` defers ``SIGINT``
+    and ``SIGTERM`` while escalating via ``kill_tree`` and ``proc.kill()``,
+    then re-raises ``KeyboardInterrupt``.
     """
     is_main = threading.current_thread() is threading.main_thread()
     prev_sigterm = None
+    sigterm_received = False
     proc = None
     try:
         if is_main:
@@ -152,21 +155,24 @@ def run_interruptible_subprocess(
                 prev_sigterm = current_sigterm
 
                 def _handle_sigterm(_signum, _frame):
+                    nonlocal sigterm_received
+                    sigterm_received = True
                     raise KeyboardInterrupt
 
                 signal.signal(signal.SIGTERM, _handle_sigterm)
 
-        # Isolate the child in its own process group so Ctrl-C delivers SIGINT
-        # once (forwarded below) instead of twice, while escalation can SIGKILL
-        # the group. If SIGINT is currently ignored (e.g. a backgrounded shell),
-        # install a no-op handler across spawn so exec resets SIGINT to SIG_DFL
-        # in the child instead of inheriting SIG_IGN.
+        # Keep the child in the caller's process group so Ctrl-C reaches it
+        # directly; a background process group causes SIGTTOU when a child
+        # imports libedit readline on a controlling TTY. If SIGINT is currently
+        # ignored (e.g. a backgrounded shell), install a no-op handler across
+        # spawn so exec resets SIGINT to SIG_DFL in the child instead of
+        # inheriting SIG_IGN.
         restore_sigint = False
         try:
             if is_main and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
                 signal.signal(signal.SIGINT, lambda _signum, _frame: None)
                 restore_sigint = True
-            proc = subprocess.Popen(cmd, env=env, text=True, process_group=0)
+            proc = subprocess.Popen(cmd, env=env, text=True)
         finally:
             if restore_sigint:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -174,8 +180,9 @@ def run_interruptible_subprocess(
     except KeyboardInterrupt:
         if proc is not None:
             try:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.send_signal(signal.SIGINT)
+                if sigterm_received:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.send_signal(signal.SIGINT)
                 proc.wait(timeout=grace_seconds)
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 restore = (
@@ -192,11 +199,7 @@ def run_interruptible_subprocess(
                             and not isinstance(pid, bool)
                             and pid > 0
                         ):
-                            try:
-                                kill_tree(pid)
-                            finally:
-                                with contextlib.suppress(ProcessLookupError):
-                                    os.killpg(pid, signal.SIGKILL)
+                            kill_tree(pid)
                     finally:
                         try:
                             with contextlib.suppress(ProcessLookupError):
