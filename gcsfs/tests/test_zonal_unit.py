@@ -2829,8 +2829,10 @@ def test_finalize_mrd_pool_cache_current_loop_running(monkeypatch):
         asyncio, "get_running_loop", mock.Mock(return_value=mock_current_loop)
     )
 
-    # Mock asyncio.run_coroutine_threadsafe
-    mock_run_coroutine_threadsafe = mock.Mock()
+    # The mock accepts the coroutine without scheduling it. Close it here.
+    mock_run_coroutine_threadsafe = mock.Mock(
+        side_effect=lambda coro, loop: coro.close()
+    )
     monkeypatch.setattr(
         asyncio, "run_coroutine_threadsafe", mock_run_coroutine_threadsafe
     )
