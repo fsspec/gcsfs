@@ -2,6 +2,7 @@ import array
 import asyncio
 import base64
 import builtins
+import hashlib
 import io
 import json
 import logging
@@ -722,6 +723,45 @@ def test_streaming_upload_aligns_non_final_chunk():
     assert f.buffer.getvalue() == b"x" * overflow
     assert f.buffer.tell() == overflow
     assert f.offset == gcsfs.core.DEFAULT_BLOCK_SIZE
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize("last", [b"", b"xx"])
+def test_streaming_upload_checks_final_reply(last, corrupt):
+    block = b"x" * gcsfs.core.GCS_MIN_BLOCK_SIZE
+    stored = b"other" if corrupt else block + last
+    md5 = base64.b64encode(hashlib.md5(stored).digest()).decode()
+    ranges = []
+
+    def call(method, location, headers=None, data=None):
+        ranges.append(headers["Content-Range"])
+        if ranges[-1].endswith("/*"):
+            return {"Range": f"bytes=0-{len(data) - 1}"}, b""
+        return {}, json.dumps({"generation": "7", "md5Hash": md5}).encode()
+
+    f = gcsfs.core.GCSFile.__new__(gcsfs.core.GCSFile)
+    f.path = "mock-bucket/mock-key"
+    f.buffer = io.BytesIO(block)
+    f.offset = 0
+    f.autocommit = True
+    f.content_type = "application/octet-stream"
+    f.location = "mock-location"
+    f.if_generation_match = None
+    f.generation = None
+    f.gcsfs = mock.Mock(call=call)
+    f.checker = gcsfs.checkers.get_consistency_checker("md5")
+
+    assert f._upload_chunk(final=False) is True
+    f.buffer.write(last)
+    if corrupt:
+        with pytest.raises(gcsfs.checkers.ChecksumError):
+            f._upload_chunk(final=True)
+    else:
+        f._upload_chunk(final=True)
+        assert f.generation == "7"
+    assert len(ranges) == 2
+    if not last:
+        assert ranges[-1] == f"bytes */{len(block)}"
 
 
 @requires_real_gcs

@@ -3320,11 +3320,12 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
                     self.generation = j.get("generation")
             else:
                 assert final, "Response looks like upload is over"
-                if l:
-                    j = json.loads(contents)
-                    self.checker.update(data_view)
-                    self.checker.validate_json_response(j)
-                    self.generation = j.get("generation")
+                # An empty last chunk completes the upload too, so its reply
+                # is checked like any other.
+                j = json.loads(contents)
+                self.checker.update(data_view)
+                self.checker.validate_json_response(j)
+                self.generation = j.get("generation")
             # Clear buffer and update offset when all is received
             self.buffer = UnclosableBytesIO()
             self.offset += l
