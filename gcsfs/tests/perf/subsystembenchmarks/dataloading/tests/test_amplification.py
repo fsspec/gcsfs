@@ -5,6 +5,7 @@ import types
 
 import pytest
 
+from gcsfs.tests.perf._common import gcs_monitoring
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import amplification
 
 
@@ -77,8 +78,10 @@ _FIELDS = [
 def test_read_queries_filter_to_object_reads():
     client = _RecordingClient()
 
-    filter_ = amplification._read_filter(amplification._SENT, "bucket")
-    amplification._minute_series(client, "proj", filter_, 100, 160, 60)
+    request = amplification._bucket_request(
+        "proj", gcs_monitoring.SENT_BYTES_METRIC, "bucket", 100, 160, 60
+    )
+    gcs_monitoring.minute_series(client, request)
 
     filter_ = client.requests[0]["filter"]
     assert 'metric.labels.method = "ReadObject"' in filter_
@@ -87,14 +90,17 @@ def test_read_queries_filter_to_object_reads():
 
 
 def test_align_interval_pads_end_window_for_late_delta_flushes():
-    assert amplification.align_interval(1010, 1054, period=60) == (960, 1200)
-    assert amplification.align_interval(1010, 1054, period=60, end_pad=0) == (960, 1080)
+    assert gcs_monitoring.padded_delta_interval(1010, 1054, period=60) == (960, 1200)
+    assert gcs_monitoring.padded_delta_interval(1010, 1054, period=60, end_pad=0) == (
+        960,
+        1080,
+    )
 
 
 def test_align_interval_rounds_a_minute_boundary_end_strictly_up():
     # window_end is truncated to whole seconds, so 1020 still read during
     # (1020, 1080] and needs two trailing minutes after that one.
-    assert amplification.align_interval(1000, 1020, period=60) == (960, 1200)
+    assert gcs_monitoring.padded_delta_interval(1000, 1020, period=60) == (960, 1200)
 
 
 def test_bucket_queries_include_padded_trailing_minutes(tmp_path):
@@ -704,8 +710,8 @@ def test_enrich_csv_leaves_hit_ratio_blank_without_data_or_for_other_buckets(tmp
     hits = [_CacheSeries(True, [_point(1.0)])]
     client = _MetricClient(
         {
-            amplification._SENT: [_TimeSeries([_point(500.0)])],
-            amplification._REQ: [_TimeSeries([_point(5.0)])],
+            gcs_monitoring.SENT_BYTES_METRIC: [_TimeSeries([_point(500.0)])],
+            gcs_monitoring.REQUEST_COUNT_METRIC: [_TimeSeries([_point(5.0)])],
         }
     )
     result = amplification.enrich_csv(str(csv_path), "proj", client=client)

@@ -11,12 +11,10 @@ import dataclasses
 import logging
 import time
 
+from gcsfs.tests.perf._common import gcs_monitoring
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import rapid_cache, rcu
 
-_SENT = "storage.googleapis.com/network/sent_bytes_count"
-_REQ = "storage.googleapis.com/api/request_count"
 _CACHE_SENT = "storage.googleapis.com/anywhere_cache/sent_bytes_count"
-_READ_METHODS = ("ReadObject", "BidiReadObject")
 _HIT_RATIO = "rapid_cache_hit_ratio"
 _NEW_COLS = [
     "dataset_read_bytes",
@@ -60,77 +58,12 @@ _END_PAD_SECONDS = 120
 DEFAULT_SCRAPE_WAIT_SECONDS = 420
 
 
-def align_interval(start_epoch, end_epoch, period=60, end_pad=_END_PAD_SECONDS):
-    start = (int(start_epoch) // period) * period
-    # Round strictly up: window_end is stored truncated to whole seconds, so a value
-    # on a minute boundary still had reads in the minute after it.
-    end = ((int(end_epoch) + end_pad) // period + 1) * period
-    return start, end
-
-
-def _point_value(point):
-    v = point.value
-    if getattr(v, "double_value", 0.0):
-        return float(v.double_value)
-    return float(getattr(v, "int64_value", 0))
-
-
-def _list_series(client, project, filter_, start_epoch, end_epoch, period):
-    s, e = align_interval(start_epoch, end_epoch, period)
-    return client.list_time_series(
-        {
-            "name": f"projects/{project}",
-            "filter": filter_,
-            "interval": {"start_time": {"seconds": s}, "end_time": {"seconds": e}},
-            "aggregation": {
-                "alignment_period": {"seconds": period},
-                "per_series_aligner": "ALIGN_DELTA",
-            },
-        }
+def _bucket_request(project, metric, bucket, start_epoch, end_epoch, period=60):
+    s, e = gcs_monitoring.padded_delta_interval(
+        start_epoch, end_epoch, period, end_pad=_END_PAD_SECONDS
     )
-
-
-def _minute_series(client, project, filter_, start_epoch, end_epoch, period):
-    """Per-minute totals keyed by point end time, or None without any points."""
-    minutes = {}
-    for ts in _list_series(client, project, filter_, start_epoch, end_epoch, period):
-        for p in ts.points:
-            minute = int(p.interval.end_time.timestamp())
-            minutes[minute] = minutes.get(minute, 0.0) + _point_value(p)
-    return minutes or None
-
-
-def _minutes_consistent(egress_minutes, req_minutes, period=60):
-    """False if the per-minute points show that a DELTA point was dropped.
-
-    Cloud Monitoring omits a dropped point entirely, while a quiet minute reports
-    an explicit 0 in at least one of the two metrics. So a total is truncated when
-    a minute with reads in one metric has no point in the other, or when a minute
-    with reads is followed by a minute that has no point in either metric before
-    later points. One metric alone can skip the trailing 0, so a gap only counts
-    when both metrics lack it.
-    """
-    for minutes, other in (
-        (egress_minutes, req_minutes),
-        (req_minutes, egress_minutes),
-    ):
-        if any(value > 0 and minute not in other for minute, value in minutes.items()):
-            return False
-    present = set(egress_minutes) | set(req_minutes)
-    last_minute = max(present, default=None)
-    active = {m for m, v in egress_minutes.items() if v > 0}
-    active |= {m for m, v in req_minutes.items() if v > 0}
-    return not (
-        last_minute is not None
-        and any(m < last_minute and (m + period) not in present for m in active)
-    )
-
-
-def _read_filter(metric, bucket):
-    methods = " OR ".join(f'metric.labels.method = "{m}"' for m in _READ_METHODS)
-    return (
-        f'metric.type = "{metric}" AND resource.type = "gcs_bucket" '
-        f'AND resource.labels.bucket_name = "{bucket}" AND ({methods})'
+    return gcs_monitoring.delta_request(
+        project, gcs_monitoring.bucket_filter(metric, bucket), s, e, period
     )
 
 
@@ -140,12 +73,12 @@ def bucket_cache_hit_ratio(client, project, bucket, start_epoch, end_epoch, peri
     A RUNNING cache does not prove reads were served from it (e.g. a VM in another
     campus than the cache gets no hits), so warm results carry this as evidence.
     """
-    filter_ = _read_filter(_CACHE_SENT, bucket)
+    req = _bucket_request(project, _CACHE_SENT, bucket, start_epoch, end_epoch, period)
     hit = total = 0.0
-    for ts in _list_series(client, project, filter_, start_epoch, end_epoch, period):
+    for ts in client.list_time_series(req):
         is_hit = str(ts.metric.labels.get("anywhere_cache_hit", "")).lower() == "true"
         for p in ts.points:
-            value = _point_value(p)
+            value = gcs_monitoring.point_value(p)
             total += value
             if is_hit:
                 hit += value
@@ -252,11 +185,21 @@ def enrich_csv(csv_path, project, *, client):
                 # the window. Including it can add some warm-up bytes (at most the
                 # warm-up's 1 MiB per object), far less than the GBs it otherwise drops.
                 query_start = ws - 60
-            egress_minutes = _minute_series(
-                client, project, _read_filter(_SENT, bucket), query_start, we, 60
+            egress_minutes = gcs_monitoring.minute_series(
+                client,
+                _bucket_request(
+                    project, gcs_monitoring.SENT_BYTES_METRIC, bucket, query_start, we
+                ),
             )
-            req_minutes = _minute_series(
-                client, project, _read_filter(_REQ, bucket), query_start, we, 60
+            req_minutes = gcs_monitoring.minute_series(
+                client,
+                _bucket_request(
+                    project,
+                    gcs_monitoring.REQUEST_COUNT_METRIC,
+                    bucket,
+                    query_start,
+                    we,
+                ),
             )
             egress = sum(egress_minutes.values()) if egress_minutes else None
             reqs = sum(req_minutes.values()) if req_minutes else None
@@ -274,7 +217,9 @@ def enrich_csv(csv_path, project, *, client):
                 ready = (
                     (egress or 0.0) > 0
                     and (reqs or 0.0) > 0
-                    and _minutes_consistent(egress_minutes, req_minutes, 60)
+                    and gcs_monitoring.minutes_consistent(
+                        egress_minutes, req_minutes, 60
+                    )
                 )
             if ready:
                 row[f"{prefix}_read_bytes"] = str(int(egress))

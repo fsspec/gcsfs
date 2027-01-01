@@ -12,7 +12,7 @@ import statistics
 import traceback
 from dataclasses import dataclass
 
-from metrics import raw_store, schema
+from metrics import gcs_monitoring, raw_store, schema
 
 
 @dataclass(frozen=True)
@@ -79,23 +79,22 @@ NODE_SERIES = [
 
 # Per-bucket totals summed over the window; `name` is prefixed with
 # "checkpoint"/"dataset" to form the metric/column name.
-_GCS_READ_METHODS = ("ReadObject", "BidiReadObject")
 GCS_BUCKET_SERIES = [
     Series(
         "read_bytes",
-        "storage.googleapis.com/network/sent_bytes_count",
+        gcs_monitoring.SENT_BYTES_METRIC,
         "gcs_bucket",
         "ALIGN_DELTA",
         filter_kind="bucket",
-        methods=_GCS_READ_METHODS,
+        methods=gcs_monitoring.READ_METHODS,
     ),
     Series(
         "read_request_count",
-        "storage.googleapis.com/api/request_count",
+        gcs_monitoring.REQUEST_COUNT_METRIC,
         "gcs_bucket",
         "ALIGN_DELTA",
         filter_kind="bucket",
-        methods=_GCS_READ_METHODS,  # gRPC vs JSON read labels
+        methods=gcs_monitoring.READ_METHODS,  # gRPC vs JSON read labels
     ),
 ]
 
@@ -112,14 +111,6 @@ def _align_interval(start_epoch: int, end_epoch: int, period: int) -> tuple:
     start = (start_epoch // period) * period
     end = ((end_epoch + period - 1) // period) * period
     return start, end
-
-
-def _point_value(point) -> float:
-    """Read numeric value from point."""
-    v = point.value
-    if getattr(v, "double_value", 0.0):
-        return float(v.double_value)
-    return float(getattr(v, "int64_value", 0))
 
 
 def reduce_points(values: list) -> tuple:
@@ -146,16 +137,13 @@ def _build_request(
     ``target`` is the run id (pod), bucket name (bucket), or cluster name (node).
     """
     if series.filter_kind == "bucket":
-        filter_ = (
-            f'metric.type = "{series.metric_type}" '
-            f'AND resource.type = "{series.resource_type}" '
-            f'AND resource.labels.bucket_name = "{target}"'
-        )
-        if series.methods:
-            method_clause = " OR ".join(
-                f'metric.labels.method = "{m}"' for m in series.methods
+        if series.resource_type != "gcs_bucket":
+            raise ValueError(
+                f"bucket filter requires resource_type='gcs_bucket', got {series.resource_type!r}"
             )
-            filter_ += f" AND ({method_clause})"
+        filter_ = gcs_monitoring.bucket_filter(
+            series.metric_type, target, series.methods
+        )
     elif series.filter_kind == "node":
         # Scope to this run's cluster so a concurrent build's nodes aren't read.
         filter_ = (
@@ -217,7 +205,7 @@ def collect(
             )
             for ts in client.list_time_series(request):
                 pod_name = ts.resource.labels.get("pod_name", "")
-                values = [_point_value(p) for p in ts.points]
+                values = [gcs_monitoring.point_value(p) for p in ts.points]
                 peak, mean = reduce_points(values)
                 if peak is None:
                     continue
@@ -247,7 +235,7 @@ def collect_bucket_totals(
             found = False
             for ts in client.list_time_series(request):
                 for p in ts.points:
-                    total += _point_value(p)
+                    total += gcs_monitoring.point_value(p)
                     found = True
             if found:
                 rows.append(
@@ -297,7 +285,7 @@ def collect_node_capacity(
             peak = None
             for ts in client.list_time_series(request):
                 for p in ts.points:
-                    v = _point_value(p)
+                    v = gcs_monitoring.point_value(p)
                     if peak is None or v > peak:
                         peak = v
             if peak is not None:

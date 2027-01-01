@@ -657,7 +657,8 @@ changed with the Ray workload and applies to both workloads, so a `model_paralle
 series that spans that change will step -- compare across it with care.
 
 The per-metric aggregation logic lives in `metrics/` (`calculate.py`,
-`stats.py`, `parsers/hf.py`, `parsers/ray_train.py`, `monitoring.py`). Both
+`stats.py`, `parsers/hf.py`, `parsers/ray_train.py`, `monitoring.py`,
+`gcs_monitoring.py`). Both
 workloads emit the same Lightning-style text records for shared metrics and use
 regex parsers; Ray adds one record for its iterator snapshot. Ray actors write
 each metric atomically to the container's original stdout, bypassing Ray's
