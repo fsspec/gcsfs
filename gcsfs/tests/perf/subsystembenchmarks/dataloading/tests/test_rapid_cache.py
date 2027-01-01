@@ -2,6 +2,7 @@ import io
 
 import pytest
 
+from gcsfs.tests.perf._common.rcu_test_fakes import FakeClock
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import rapid_cache
 
 
@@ -59,15 +60,7 @@ def test_create_posts_anywhere_cache_body():
 
 def test_wait_running_polls_until_running():
     fs = _FakeCacheFS(states=["CREATING", "CREATING", "RUNNING"])
-    sleeps = []
-    t = [0.0]
-
-    def clock():
-        return t[0]
-
-    def sleep(dt):
-        sleeps.append(dt)
-        t[0] += dt
+    clock = FakeClock()
 
     resp = rapid_cache.wait_running(
         fs,
@@ -75,11 +68,11 @@ def test_wait_running_polls_until_running():
         "us-central1-a",
         timeout=60,
         poll=5,
-        sleep=sleep,
+        sleep=clock.sleep,
         clock=clock,
     )
     assert resp["state"] == "RUNNING"
-    assert sleeps == [5, 5]
+    assert clock.sleeps == [5, 5]
 
 
 def test_wait_running_fails_fast_on_terminal_state():
@@ -173,12 +166,7 @@ def test_wait_running_tolerates_initial_file_not_found_before_running():
     fs = _FakeCacheFS(
         states=[FileNotFoundError("404 Not Found"), "CREATING", "RUNNING"]
     )
-    sleeps = []
-    t = [0.0]
-
-    def sleep(dt):
-        sleeps.append(dt)
-        t[0] += dt
+    clock = FakeClock()
 
     resp = rapid_cache.wait_running(
         fs,
@@ -186,11 +174,11 @@ def test_wait_running_tolerates_initial_file_not_found_before_running():
         "us-central1-a",
         timeout=60,
         poll=5,
-        sleep=sleep,
-        clock=lambda: t[0],
+        sleep=clock.sleep,
+        clock=clock,
     )
     assert resp["state"] == "RUNNING"
-    assert sleeps == [5, 5]
+    assert clock.sleeps == [5, 5]
 
 
 def test_wait_running_times_out_with_last_state_not_found():

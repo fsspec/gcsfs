@@ -7,6 +7,7 @@ import gcsfs.core
 from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from gcsfs.retry import HttpError
 from gcsfs.tests import layouts
+from gcsfs.tests.perf._common.rcu_test_fakes import FakeClock
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import rcu
 
 
@@ -80,21 +81,6 @@ def test_disable_posts_the_disable_and_never_raises():
     rcu.disable(_ApiFS(HttpError({"code": 503, "message": "x"})), "bkt", "zone")
 
 
-class _Clock:
-    """Fake monotonic clock that sleep() advances."""
-
-    def __init__(self):
-        self.now = 0.0
-        self.sleeps = []
-
-    def __call__(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-
 @pytest.fixture
 def storage_layout_rpc(monkeypatch):
     """Fakes GetStorageLayout on real ExtendedGcsFileSystem instances.
@@ -133,7 +119,7 @@ def test_wait_for_rcu_layout_polls_until_the_cache_is_reported(
     storage_layout_rpc, bucket_type, before, after
 ):
     storage_layout_rpc.responses = (before, before, after)
-    clock = _Clock()
+    clock = FakeClock()
 
     rcu.wait_for_rcu_layout(
         "rcu-bkt", bucket_type, "proj", sleep=clock.sleep, clock=clock
@@ -147,7 +133,7 @@ def test_wait_for_rcu_layout_polls_until_the_cache_is_reported(
 
 def test_wait_for_rcu_layout_times_out_after_ten_minutes(storage_layout_rpc):
     storage_layout_rpc.responses = (layouts.STANDARD,)
-    clock = _Clock()
+    clock = FakeClock()
 
     with pytest.raises(TimeoutError, match="rcu-bkt"):
         rcu.wait_for_rcu_layout(
@@ -169,7 +155,7 @@ def test_wait_for_rcu_layout_rejects_a_bucket_with_the_wrong_namespace(
     storage_layout_rpc, bucket_type, layout
 ):
     storage_layout_rpc.responses = (layout,)
-    clock = _Clock()
+    clock = FakeClock()
 
     with pytest.raises(ValueError, match="rcu-bkt"):
         rcu.wait_for_rcu_layout(
