@@ -9,14 +9,15 @@ selected workload as a Kubernetes JobSet, scrapes the resulting metrics from
 Cloud Logging and Cloud Monitoring into a single summary CSV, uploads it to a
 results bucket, and (via a second pipeline) ingests it into BigQuery for
 historical analysis. `_WORKLOAD` selects `hf-datasets-pytorch-lightning`,
-`ray-data-ray-train-pytorch`, or `adk-agent`.
+`ray-data-ray-train-pytorch`, `torchtitan`, or `adk-agent`.
 
 By default (`_CLUSTER` empty), the pipeline runs in ephemeral CPU mode: it
 creates a per-run CPU node pool and runs CPU workloads. Setting
 `_CLUSTER=<project>/<location>/<cluster>` and `_ACCELERATOR=gpu` runs
-`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch` with real GPU
-training, and setting `_ACCELERATOR=tpu` runs `ray-data-ray-train-pytorch` with
-real TorchTPU training, on an already-provisioned shared GKE cluster without
+`hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `torchtitan`
+with real GPU training, and setting `_ACCELERATOR=tpu` runs
+`ray-data-ray-train-pytorch` or `torchtitan` with real TorchTPU training, on an
+already-provisioned shared GKE cluster without
 creating or deleting any cluster, network, or subnet (see
 [Shared GPU/TPU clusters](#shared-gputpu-clusters)). Deploying the Ray chart
 directly via Helm with `--set accelerator=gpu` (or the legacy alias
@@ -154,7 +155,7 @@ Before creating the triggers, set up the following in your GCP project.
 
 | Substitution | Default | Description |
 | :----------- | :------ | :---------- |
-| `_WORKLOAD` | `hf-datasets-pytorch-lightning` | Workload directory under `gcsfs/tests/perf/macrobenchmarks/workloads/`: `hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `adk-agent`. `hf-datasets-pytorch-lightning` supports ephemeral CPU and shared-cluster GPU runs (no TPU mode); `ray-data-ray-train-pytorch` supports ephemeral CPU, shared-cluster GPU, and shared-cluster TPU runs; `adk-agent` is ephemeral CPU only in this pipeline. |
+| `_WORKLOAD` | `hf-datasets-pytorch-lightning` | Workload directory under `gcsfs/tests/perf/macrobenchmarks/workloads/`: `hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch`, `torchtitan` or `adk-agent`. `hf-datasets-pytorch-lightning` supports ephemeral CPU and shared-cluster GPU runs (no TPU mode); `ray-data-ray-train-pytorch` supports ephemeral CPU, shared-cluster GPU, and shared-cluster TPU runs; `torchtitan` supports shared-cluster GPU and TPU runs only (see [TorchTitan on a shared cluster](#torchtitan-on-a-shared-cluster)); `adk-agent` is ephemeral CPU only in this pipeline. |
 | `_BUCKET_TYPE` | `regional` | `regional`, `zonal`, `hns`, or a Rapid Cache Ultra type `{standard,hns}_rcu_{z,warm,cold}` (see below). `_DATASET_PATH` is copied into a fresh per-run bucket of this type, so its own type need not match. |
 | `_MACHINE_TYPE` | `c4-standard-192` | Node machine type for the workload pool. |
 | `_ENABLE_TIER1_NETWORKING` | `true` | Enable TIER_1 high-bandwidth egress (requires gVNIC / C-series). |
@@ -173,7 +174,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `_PER_DEVICE_BATCH` | `8` | Per-rank micro-batch size. |
 | `_GRAD_ACCUM` | `1` | Gradient-accumulation steps. |
 | `_DATALOADER_WORKERS` | `16` | Dataloader worker processes per rank. |
-| `_IMAGE` | `nvcr.io/nvidia/pytorch:26.10-py3` | Container image for the pods. |
+| `_IMAGE` | `""` | Container image for the pods. Empty uses `nvcr.io/nvidia/pytorch:26.10-py3`, except for `torchtitan`, which then uses its chart's pinned GPU or TPU image. |
 | `_TORCH_DISTRIBUTED_TIMEOUT_SECONDS` | `900` | Per-collective Torch distributed timeout in seconds. |
 | `_WORKLOAD_TIMEOUT_SECONDS` | `14400` | Workload/JobSet completion timeout in seconds (default 4 hours). |
 | `_JOBSET_VERSION` | `v0.12.0` | JobSet controller release to install. |
@@ -181,7 +182,7 @@ Before creating the triggers, set up the following in your GCP project.
 | `_RUN_SOURCE` | `manual` | `manual` or `scheduled`. Only `scheduled` runs upload under `branch=<branch>/` for BigQuery ingestion; manual runs upload under `manual/branch=<branch>/` so ad-hoc runs on `main` stay off the dashboard. |
 | `_RCU_WARMUP_SETTLE_SECONDS` | `""` | `*_rcu_warm` only: seconds to wait after the warm-up reads. Empty means 120 + 1.5 per GiB of the warmed objects. |
 | `_SCENARIO` | `iterative-workspace` | `adk-agent` only: `iterative-workspace`, `genmedia-pipeline` or `hitl-handoff`. Each scenario is its own `workload_name` (`adk-<scenario>`). |
-| `_ACCELERATOR` | `cpu` | Accelerator type (`cpu`, `gpu`, or `tpu`). Non-`cpu` requires `_CLUSTER`. Shared-cluster mode accepts `gpu` (`hf-datasets-pytorch-lightning` or `ray-data-ray-train-pytorch`) or `tpu` (`ray-data-ray-train-pytorch` only). |
+| `_ACCELERATOR` | `cpu` | Accelerator type (`cpu`, `gpu`, or `tpu`). Non-`cpu` requires `_CLUSTER`. Shared-cluster mode accepts `gpu` (`hf-datasets-pytorch-lightning`, `ray-data-ray-train-pytorch` or `torchtitan`) or `tpu` (`ray-data-ray-train-pytorch` or `torchtitan`). |
 | `_CLUSTER` | `""` | Existing shared GKE cluster in `<project>/<location>/<cluster>` form. Empty runs in ephemeral CPU mode. |
 | `_NAMESPACE` | `default` | Kubernetes namespace on the shared cluster (DNS label). |
 | `_K8S_SERVICE_ACCOUNT` | `default` | Shared-cluster mode only: Kubernetes service account in `_NAMESPACE` (RFC 1123 subdomain, up to 253 characters) that the seed and measured pods run as. A dedicated service account keeps pods that do not name one from using the run's GCS identity. It does not isolate that identity from other tenants of `_NAMESPACE` (see [Prerequisites (shared-cluster mode)](#prerequisites-shared-cluster-mode)). Must be `default` in ephemeral CPU mode. |
@@ -196,6 +197,11 @@ Before creating the triggers, set up the following in your GCP project.
 | `_SEED_NODES` | `""` | Shared-cluster mode with seeding enabled: node count for `seed-checkpoint`. |
 | `_SEED_RANKS_PER_NODE` | `""` | Shared-cluster mode with seeding enabled: ranks per node for `seed-checkpoint`. `_SEED_NODES × _SEED_RANKS_PER_NODE` must equal `_NODES × _RANKS_PER_NODE`. |
 | `_SEED_TOLERATIONS` | `""` | Shared-cluster mode only: optional comma-separated `key=value` taints of the seed CPU node pool (e.g. `example.com/pool=cpu-pool`). Each pair adds an `Equal` / `NoSchedule` toleration to the seed pods only (never the measured run). |
+| `_TORCHTITAN_MODEL` | `""` | `torchtitan` only: `llama3_70b`, `qwen3_5_397b` or `deepseek_v3_671b` (GPU only). Empty keeps the preset's model, else `llama3_70b`. |
+| `_TORCHTITAN_FLAVOR` | `""` | `torchtitan` only: model flavor, such as `70B` or `debugmodel`, checked against the model and accelerator. Empty keeps the preset's flavor, else `70B`. |
+| `_TORCHTITAN_SEQ_LEN` | `""` | `torchtitan` only: training sequence length. Empty keeps the preset's or chart's value. When set, it is part of `workload_name` (`-s<seq-len>`). |
+| `_TORCHTITAN_PRESET` | `""` | `torchtitan` only: chart model preset `values_<preset>.yaml` (`qwen3_5_397b_gpu`, `qwen3_5_397b_tpu` or `deepseek_v3_671b_gpu`). Its suffix must match `_ACCELERATOR`, a set `_TORCHTITAN_MODEL` must match its model, and it needs `_TRAINING_STRATEGY=model_parallel_sharded`. Set `_MODEL_ID` to the preset's tokenizer. |
+| `_TORCHTITAN_REF` | `main` | `torchtitan` on TPU only: `google-pytorch/torchtitan` branch, tag or full commit SHA the recipe clones. Must stay `main` on GPU and for other workloads. |
 
 ### Interaction notes
 
@@ -319,23 +325,23 @@ mismatch fails at `import torch` with an undefined NCCL symbol.
 
 ### Substitutions for a shared-cluster TPU run
 
-Only `ray-data-ray-train-pytorch` supports `_ACCELERATOR=tpu`
+Only `ray-data-ray-train-pytorch` and `torchtitan` support `_ACCELERATOR=tpu`
 (`hf-datasets-pytorch-lightning` has no TPU mode). Set the shared-cluster
-substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pytorch`,
+substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD`,
 `_NAMESPACE`, and optionally `_KUEUE_QUEUE`) together with the TPU knobs below:
 
 | Substitution | Requirement in shared-cluster TPU mode |
 | :----------- | :------------------------------------- |
-| `_WORKLOAD` | Must be `ray-data-ray-train-pytorch`. |
+| `_WORKLOAD` | `ray-data-ray-train-pytorch` or `torchtitan`. |
 | `_MACHINE_TYPE` | TPU host instance type (e.g. `tpu7x-standard-4t`), matched via `node.kubernetes.io/instance-type`. |
 | `_TPU_ACCELERATOR` | Required. GKE TPU accelerator label (`cloud.google.com/gke-tpu-accelerator`, must be `tpu7x`). |
 | `_TPU_TOPOLOGY` | Required. 3D chip topology (`cloud.google.com/gke-tpu-topology`, `WxHxD` positive integers such as `2x2x2`). Its product must equal `_NODES × _TPU_CHIPS_PER_NODE`. |
 | `_TPU_CHIPS_PER_NODE` | Positive integer (default `4`). Sets `google.com/tpu` requests/limits per pod. |
 | `_RANKS_PER_NODE` | Must equal `2 × _TPU_CHIPS_PER_NODE` (one rank per TensorCore, e.g. `8` on 4-chip hosts). |
-| `_TRAINING_STRATEGY` | Must be `fsdp_sharded`. |
+| `_TRAINING_STRATEGY` | `fsdp_sharded` (`torchtitan` also accepts `model_parallel_sharded`). |
 | `_TPU_PRIORITY` | Optional (`""`, `medium`, `low`, or `very-low`). When set, adds `kueue.x-k8s.io/priority-class` on the JobSet and `priorityClassName` on pods; the cluster must define a matching `PriorityClass`. |
 | `_GPU_RDMA_CLAIM_TEMPLATE` | Must be empty. |
-| `_IMAGE` | TorchTPU container image bundling `torch`, `torch-tpu`, and `libtpu` (the launcher pins those packages so `pip` does not replace them). |
+| `_IMAGE` | TorchTPU container image bundling `torch`, `torch-tpu`, and `libtpu` (the launcher pins those packages so `pip` does not replace them). Leave empty for `torchtitan` to use its chart's pinned image. |
 | `_SIMULATED_STEP_COMPUTE_SECONDS` | Must be `0`. |
 | `_WORKLOAD_TIMEOUT_SECONDS` | At most `10800` (3 hours). Sets the pod label `declared-duration-minutes` (rounded up to whole minutes). |
 | `_ZONE` | Zone of the TPU slice and seed CPU node pool (`topology.kubernetes.io/zone` and zonal bucket placement). |
@@ -343,11 +349,13 @@ substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pyt
 `_GKE_SERVICE_ACCOUNT` is not required when `_CLUSTER` is set.
 
 * **Fail-fast validation (`init-variables`)**: before creating buckets or
-  touching the cluster, `init-variables` verifies `_WORKLOAD=ray-data-ray-train-pytorch`,
+  touching the cluster, `init-variables` verifies `_WORKLOAD` is
+  `ray-data-ray-train-pytorch` or `torchtitan`,
   `_TPU_ACCELERATOR=tpu7x`, 3D `_TPU_TOPOLOGY` format (`WxHxD`) and
   chip-count match (`product(_TPU_TOPOLOGY) == _NODES × _TPU_CHIPS_PER_NODE`),
   positive `_TPU_CHIPS_PER_NODE`, `_RANKS_PER_NODE == 2 × _TPU_CHIPS_PER_NODE`,
-  `_TRAINING_STRATEGY=fsdp_sharded`, empty `_GPU_RDMA_CLAIM_TEMPLATE`,
+  `_TRAINING_STRATEGY=fsdp_sharded` (or `model_parallel_sharded` for
+  `torchtitan`), empty `_GPU_RDMA_CLAIM_TEMPLATE`,
   `_TPU_PRIORITY` in `{"", medium, low, very-low}`, plus the standard
   shared-cluster checks (`_BUCKET_TYPE` in `{regional, zonal, hns}`,
   `_WORKLOAD_TIMEOUT_SECONDS <= 10800`, `_SIMULATED_STEP_COMPUTE_SECONDS == 0`,
@@ -366,7 +374,7 @@ substitutions (`_CLUSTER`, `_ACCELERATOR=tpu`, `_WORKLOAD=ray-data-ray-train-pyt
   `kueue.x-k8s.io/podset-required-topology`); without it, the chart uses
   JobSet's `alpha.jobset.sigs.k8s.io/exclusive-topology`.
 * **20-character release name limit**: TPU JobSet release names must be at most
-  20 characters (enforced by the Ray chart). Cloud Build's `RUN_ID`
+  20 characters (enforced by the Ray and TorchTitan charts). Cloud Build's `RUN_ID`
   (`buildid-<8-char build id>`, 16 characters) and `SEED_RELEASE`
   (`<RUN_ID>-s`, 18 characters) satisfy this automatically.
 
@@ -409,6 +417,59 @@ _STEPS=20,\
 _CHECKPOINT_INTERVAL=10,\
 _RUN_SOURCE=manual
 ```
+
+### TorchTitan on a shared cluster
+
+`_WORKLOAD=torchtitan` runs the TorchTitan chart on a shared GPU or TPU
+cluster as a fresh run. Seeding and restore are not supported for it yet.
+
+* **Required settings**: `_CLUSTER`, `_DATASET_PATH`, a `gs://` `_MODEL_ID`, a
+  positive `_STEPS`, `_SEED_CHECKPOINT=false`, an empty
+  `_CHECKPOINT_LOAD_PATH`, `_TRAINING_STRATEGY` `fsdp_sharded` or
+  `model_parallel_sharded`, and `_CKPT_TO_KEEP >= 2` (TorchTitan rejects `1`
+  because it purges before each save, and the pipeline rejects `0`). The
+  defaults `ddp` and `1` are rejected.
+* **Model**: `_TORCHTITAN_MODEL`, `_TORCHTITAN_FLAVOR`, `_TORCHTITAN_SEQ_LEN`
+  and `_TORCHTITAN_PRESET` select the model. `init-variables` checks the flavor
+  against the model and accelerator (the same lists as the chart), that
+  `_TORCHTITAN_MODEL` matches the preset when both are set, that a preset runs
+  with `model_parallel_sharded` (every preset uses expert parallelism), and
+  that GPU `qwen3_5_397b` (multimodal) runs with `_PER_DEVICE_BATCH=1`. The
+  pipeline's own substitutions (`_NODES`, `_RANKS_PER_NODE`, `_MODEL_ID`,
+  `_TRAINING_STRATEGY`, `_TENSOR_PARALLEL_SIZE`, `_DATA_PARALLEL_SIZE` and
+  `_PER_DEVICE_BATCH`) override a preset's values, so set them to match it.
+  For `model_parallel_sharded`, `_TENSOR_PARALLEL_SIZE × _DATA_PARALLEL_SIZE`
+  must equal the world size, or only divide it with a preset, because a preset
+  can add pipeline, context and replicate dimensions. TorchTitan validates the
+  full mesh at startup.
+* **TorchTitan version**: on TPU, the recipe clones
+  `google-pytorch/torchtitan` at `_TORCHTITAN_REF` (default `main`). Set it to
+  a branch, a tag or a full 40-character commit SHA to pin a known-good
+  commit. The GPU recipe installs TorchTitan from its chart's
+  `requirements.txt`, so `_TORCHTITAN_REF` must stay `main` on GPU.
+* **Tokenizer**: `_MODEL_ID` is the `gs://` directory of the tokenizer files,
+  and it overrides the preset's. The default is the Llama 3.1 tokenizer, so set
+  `_MODEL_ID=gs://huggingface-model-weights/Qwen3.5-397B-A17B` with the
+  `qwen3_5_397b_*` presets and
+  `_MODEL_ID=gs://huggingface-model-weights/DeepSeek-V3.1-Base` with
+  `deepseek_v3_671b_gpu` (the values in the presets). The `debugmodel` flavors
+  need a 2048-token tokenizer such as TorchTitan's `tests/assets/tokenizer`.
+* **Placement**: the pipeline sets `workload.exclusiveNode=true`, so
+  macrobenchmark pods of different runs never share a node. Multi-host TPU
+  slices stay in one node pool (Kueue's
+  `kueue.x-k8s.io/podset-required-topology` with `_KUEUE_QUEUE`, JobSet's
+  `alpha.jobset.sigs.k8s.io/exclusive-topology` without it).
+* **Eviction**: the pipeline sets `workload.overwriteExistingRun=true`, so
+  node 0 of a re-admitted JobSet deletes the checkpoints of its evicted
+  attempt and trains all `_STEPS` again.
+* **Results**: rows use `workload_name`
+  `torchtitan-<model>-<flavor>-<accelerator>`, or
+  `torchtitan-<model>-<flavor>-s<seq-len>-<accelerator>` when
+  `_TORCHTITAN_SEQ_LEN` is set (for example
+  `torchtitan-llama3_70b-debugmodel-tpu`), and record the image the chart ran.
+  `run-workload` reads these from the installed JobSet, so they include the
+  preset's and chart's defaults. `global_batch_size` counts TorchTitan's
+  pipeline microbatches and DP replicate groups as well as the DP shards.
 
 ### Queueing, timeouts, and eviction
 

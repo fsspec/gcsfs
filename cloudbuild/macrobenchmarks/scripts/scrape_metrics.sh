@@ -26,6 +26,7 @@ if [ "$MIN_WRITE_DATAPOINTS" -lt 1 ]; then
 fi
 MIN_RESTORE_DATAPOINTS=0
 RESUME_ARGS=()
+CALCULATE_ARGS=()
 # Restore is expected when an external checkpoint is supplied OR the per-run seed
 # was generated (_SEED_CHECKPOINT=true). Both make the measured run a resume, so
 # select calculate.py's resume-aware validation via --resume-run.
@@ -61,6 +62,24 @@ case "${_WORKLOAD}" in
     # and full-pass Ray runs are not forced to invent a checkpoint.
     MIN_WRITE_DATAPOINTS=0
     MIN_RESTORE_DATAPOINTS=0
+    ;;
+  torchtitan)
+    # One series per model, flavor (and sequence length when the run sets it)
+    # and accelerator, as run-workload read them from the installed JobSet.
+    if [[ -z "${TORCHTITAN_MODEL_NAME:-}" || -z "${TORCHTITAN_FLAVOR_NAME:-}" ]]; then
+      echo "ERROR: the TorchTitan model or flavor of ${RUN_ID} is unknown (TORCHTITAN_MODEL_NAME='${TORCHTITAN_MODEL_NAME:-}', TORCHTITAN_FLAVOR_NAME='${TORCHTITAN_FLAVOR_NAME:-}')."
+      record_failure scrape-metrics
+      exit 1
+    fi
+    WORKLOAD_ID="torchtitan-${TORCHTITAN_MODEL_NAME}-${TORCHTITAN_FLAVOR_NAME}${TORCHTITAN_SEQ_LEN_NAME:+-s${TORCHTITAN_SEQ_LEN_NAME}}-${ACCELERATOR}"
+    PARSER_MODULE=metrics.parsers.hf
+    PROFILE_ARGS=(--require-data-loading-metrics --require-data-wait-metrics)
+    # global_batch_size counts TorchTitan's pipeline microbatches and DP
+    # replicate groups.
+    CALCULATE_ARGS+=(
+      --pipeline-parallel-size "${TORCHTITAN_PP_SIZE:-1}"
+      --dp-replicate-size "${TORCHTITAN_DP_REPLICATE_SIZE:-1}"
+    )
     ;;
   *)
     # Preserve 'hf-pytorch-lightning-cpu' as the stable workload_name ID in
@@ -101,10 +120,11 @@ run_calculate() {
       --steps "${_STEPS}" --checkpoint-interval "${_CHECKPOINT_INTERVAL}" \
       --checkpoints-to-keep "${_CKPT_TO_KEEP}" \
       --dataset-path "${_DATASET_PATH}" --model-id "${_MODEL_ID}" \
-      --image "${_IMAGE}" \
+      --image "${WORKLOAD_IMAGE:-${_IMAGE}}" \
       --training-strategy "${_TRAINING_STRATEGY}" \
       --tensor-parallel-size "${_TENSOR_PARALLEL_SIZE}" \
       --data-parallel-size "${_DATA_PARALLEL_SIZE}" \
+      "${CALCULATE_ARGS[@]}" \
       --parallel-upload "${_PARALLEL_UPLOAD:-}" \
       --simulated-step-compute-seconds "${_SIMULATED_STEP_COMPUTE_SECONDS}" \
       --per-device-batch "${_PER_DEVICE_BATCH}" --grad-accum "${_GRAD_ACCUM}" \

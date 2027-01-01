@@ -25,7 +25,9 @@ substitutions:
   # auto-generated per-run seed; with _SEED_CHECKPOINT=false, fresh run / no restore.
   _CHECKPOINT_LOAD_PATH: ""
   _REQUIREMENTS: ""
-  _IMAGE: "nvcr.io/nvidia/pytorch:26.10-py3"
+  # Empty uses nvcr.io/nvidia/pytorch:26.10-py3, except for torchtitan, which
+  # then uses its chart's pinned GPU or TPU image.
+  _IMAGE: ""
   _TRAINING_STRATEGY: "ddp"
   # ModelParallelStrategy mesh (model_parallel_* only). TP x DP must equal
   # _NODES x _RANKS_PER_NODE. Default: TP=4 intra-node, DP=2 across nodes.
@@ -96,7 +98,16 @@ substitutions:
   # Optional comma-separated key=value taints of the shared seed CPU node pool
   # (each becomes an Equal / NoSchedule toleration on the seed pods only).
   _SEED_TOLERATIONS: ""
-
+  # _WORKLOAD=torchtitan only. Empty keeps the preset's or chart's value.
+  # _TORCHTITAN_PRESET picks a values_<preset>.yaml model preset from the chart
+  # (qwen3_5_397b_gpu, qwen3_5_397b_tpu or deepseek_v3_671b_gpu).
+  _TORCHTITAN_MODEL: ""
+  _TORCHTITAN_FLAVOR: ""
+  _TORCHTITAN_SEQ_LEN: ""
+  _TORCHTITAN_PRESET: ""
+  # google-pytorch/torchtitan branch, tag or full commit SHA the TPU recipe
+  # clones (_ACCELERATOR=tpu only).
+  _TORCHTITAN_REF: "main"
 # Each step's logic lives in scripts/<step>.sh; the step bodies below are just
 # the env wiring (Cloud Build substitutions reach the scripts as environment
 # variables) plus dependency ordering. See scripts/lib.sh.
@@ -158,6 +169,11 @@ steps:
       - "_SEED_NODES=${_SEED_NODES}"
       - "_SEED_RANKS_PER_NODE=${_SEED_RANKS_PER_NODE}"
       - "_SEED_TOLERATIONS=${_SEED_TOLERATIONS}"
+      - "_TORCHTITAN_MODEL=${_TORCHTITAN_MODEL}"
+      - "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR}"
+      - "_TORCHTITAN_SEQ_LEN=${_TORCHTITAN_SEQ_LEN}"
+      - "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}"
+      - "_TORCHTITAN_REF=${_TORCHTITAN_REF}"
       - "BUILD_TIMEOUT_SECONDS=86400"
     args: ["cloudbuild/macrobenchmarks/scripts/init_variables.sh"]
     waitFor: ["-"]
@@ -351,6 +367,11 @@ steps:
       - "_TPU_TOPOLOGY=${_TPU_TOPOLOGY}"
       - "_TPU_PRIORITY=${_TPU_PRIORITY}"
       - "_TPU_CHIPS_PER_NODE=${_TPU_CHIPS_PER_NODE}"
+      - "_TORCHTITAN_MODEL=${_TORCHTITAN_MODEL}"
+      - "_TORCHTITAN_FLAVOR=${_TORCHTITAN_FLAVOR}"
+      - "_TORCHTITAN_SEQ_LEN=${_TORCHTITAN_SEQ_LEN}"
+      - "_TORCHTITAN_PRESET=${_TORCHTITAN_PRESET}"
+      - "_TORCHTITAN_REF=${_TORCHTITAN_REF}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
     waitFor: ["rcu-prepare-reads"]
 

@@ -167,6 +167,32 @@ flash_attn_requirement() {
   fi
 }
 
+# Node 0 deletes <CKPT_WRITE_PATH>/<RUN_ID> left by an earlier attempt of this
+# install (for example a Kueue eviction) when OVERWRITE_EXISTING_RUN=true, so
+# TorchTitan starts fresh instead of resuming from it. The other nodes cannot
+# pass the static rendezvous on node 0 until its torchrun starts.
+# torchtitan_common.clear_existing_run guards the path.
+maybe_clear_existing_run() {
+  if [[ "${OVERWRITE_EXISTING_RUN:-false}" != "true" || "${NODE_RANK:-0}" != "0" || -z "${CKPT_WRITE_PATH:-}" ]]; then
+    return 0
+  fi
+  # An empty RUN_ID would make the run directory the checkpoint root itself.
+  local run_id="${RUN_ID:-}"
+  if [[ -z "${run_id//[[:space:]]/}" ]]; then
+    echo "ERROR: RUN_ID must not be empty when OVERWRITE_EXISTING_RUN=true." >&2
+    return 1
+  fi
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c '
+import os
+from torchtitan_common import clear_existing_run
+clear_existing_run(
+    os.environ["CKPT_WRITE_PATH"],
+    os.environ.get("RUN_ID", ""),
+    os.environ.get("CKPT_LOAD_PATH", ""),
+)
+'
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
@@ -492,6 +518,8 @@ else
     --rdzv_conf="timeout=${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-3600}"
   )
 fi
+
+maybe_clear_existing_run
 
 echo "Launching TorchTitan (${ACCELERATOR}) distributed training via torchrun..."
 echo "  NNODES=${NNODES}"

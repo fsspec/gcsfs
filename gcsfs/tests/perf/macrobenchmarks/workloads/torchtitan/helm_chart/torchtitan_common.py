@@ -10,6 +10,7 @@ import dataclasses
 import importlib
 import logging
 import os
+import posixpath
 import re
 import sys
 import time
@@ -338,6 +339,77 @@ def checkpointer_kwargs(
         "initial_load_model_only": False,
         "load_only": bool(ckpt_load_path) and not ckpt_write_path,
     }
+
+
+def _normalize_checkpoint_uri(uri: str) -> tuple[str, str]:
+    """Return (scheme, normalized path), treating gcs:// as gs://."""
+    raw = uri.strip()
+    if "://" not in raw:
+        return "", posixpath.normpath(raw)
+    scheme, rest = raw.split("://", 1)
+    scheme = scheme.lower()
+    if scheme == "gcs":
+        scheme = "gs"
+    if scheme == "file":
+        return "", posixpath.normpath(rest)
+    bucket, sep, path = rest.partition("/")
+    normalized = posixpath.normpath(f"{bucket}/{path}") if sep and path else bucket
+    return scheme, normalized.rstrip("/")
+
+
+def checkpoint_run_path(checkpoint_root: str, run_id: str) -> str:
+    """``<checkpoint_root>/<run_id>``, which must be a strict child of the root."""
+    if not run_id or run_id in {".", ".."} or "/" in run_id or "\\" in run_id:
+        raise ValueError(f"RUN_ID must be one safe path component (got {run_id!r})")
+    root = checkpoint_root.rstrip("/")
+    target = posixpath.join(root, run_id)
+    if not root or target == root or not target.startswith(f"{root}/"):
+        raise ValueError(
+            f"RUN_ID {run_id!r} does not give a strict child of {checkpoint_root!r}"
+        )
+    return target
+
+
+def clear_existing_run(
+    ckpt_write_path: str, run_id: str, ckpt_load_path: str = ""
+) -> bool:
+    """Delete ``<ckpt_write_path>/<run_id>`` left by an earlier attempt.
+
+    A JobSet re-admitted after a Kueue eviction keeps its RUN_ID, so TorchTitan
+    would otherwise resume from the evicted attempt's checkpoints. Refuses when
+    ``ckpt_load_path`` overlaps the run directory. Returns whether it deleted.
+    Strips surrounding whitespace from every argument, as ``env_str`` does for
+    the trainer's view of the same variables.
+    """
+    import fsspec
+
+    ckpt_write_path = ckpt_write_path.strip()
+    run_id = run_id.strip()
+    ckpt_load_path = ckpt_load_path.strip()
+    if not ckpt_write_path:
+        raise ValueError("CKPT_WRITE_PATH must not be empty")
+    if ckpt_load_path:
+        write_scheme, write_root = _normalize_checkpoint_uri(ckpt_write_path)
+        load_scheme, load_path = _normalize_checkpoint_uri(ckpt_load_path)
+        target = checkpoint_run_path(write_root, run_id)
+        if write_scheme == load_scheme and (
+            load_path == target
+            or load_path.startswith(f"{target}/")
+            or target.startswith(f"{load_path}/")
+        ):
+            raise ValueError(
+                f"OVERWRITE_EXISTING_RUN would delete {target}, which overlaps "
+                f"CKPT_LOAD_PATH {ckpt_load_path}"
+            )
+    filesystem, root = fsspec.core.url_to_fs(ckpt_write_path)
+    target = checkpoint_run_path(root, run_id)
+    if not filesystem.exists(target):
+        return False
+    emit_line(f"Deleting {target} from an earlier attempt.")
+    filesystem.rm(target, recursive=True)
+    if filesystem.exists(target):
+        raise RuntimeError(f"failed to delete the earlier attempt's run: {target}")
+    return True
 
 
 def config_init_kwargs(base: Any, overrides: Mapping[str, Any]) -> dict[str, Any]:

@@ -1151,6 +1151,10 @@ def main(argv=None) -> None:
     parser.add_argument("--training-strategy")
     parser.add_argument("--tensor-parallel-size", type=int)
     parser.add_argument("--data-parallel-size", type=int)
+    # TorchTitan model_parallel only: pipeline stages each consume their own
+    # microbatch per step, and DP replicate groups train on distinct samples.
+    parser.add_argument("--pipeline-parallel-size", type=int, default=1)
+    parser.add_argument("--dp-replicate-size", type=int, default=1)
     parser.add_argument("--simulated-step-compute-seconds", type=float)
     parser.add_argument("--per-device-batch", type=int)
     parser.add_argument("--grad-accum", type=int)
@@ -1232,7 +1236,9 @@ def main(argv=None) -> None:
         )
 
     # Tensor-parallel ranks cooperate on each sample, so model-parallel runs
-    # scale batch size by DP replicas. Other strategies use every world rank as
+    # scale batch size by DP replicas (TorchTitan also by its pipeline
+    # microbatches and DP replicate groups; context-parallel ranks split one
+    # sequence and add no samples). Other strategies use every world rank as
     # a data replica. Leave the result N/A when a required input is absent.
     global_batch_size = None
     model_parallel = (args.training_strategy or "").startswith("model_parallel")
@@ -1241,6 +1247,8 @@ def main(argv=None) -> None:
             args.per_device_batch,
             args.grad_accum,
             args.data_parallel_size,
+            args.pipeline_parallel_size,
+            args.dp_replicate_size,
         )
     else:
         components = (

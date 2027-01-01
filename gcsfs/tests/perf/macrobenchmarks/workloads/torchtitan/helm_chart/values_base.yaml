@@ -8,6 +8,11 @@ serviceAccount: ""
 zone: ""
 # Job activeDeadlineSeconds. Empty or 0 omits the deadline.
 activeDeadlineSeconds: 14400
+# Pod label declared-duration-minutes on GPU and TPU. Empty uses
+# tpu.durationMinutes on TPU and omits the label on GPU.
+declaredDurationMinutes: ""
+# Extra labels added to the JobSet metadata.labels.
+jobsetLabels: {}
 
 image:
   gpu: "nvcr.io/nvidia/pytorch:26.08-py3@sha256:3becd068f49bd2ad38f90db5f9a4803019a76933a24e63d821376c44e7a9200a"
@@ -39,6 +44,9 @@ tpu:
   # already bundle torchtitan.experiments.tpu.
   torchtitanRepo: "https://github.com/google-pytorch/torchtitan.git"
   torchtitanRef: "main"
+  # Chip topology (cloud.google.com/gke-tpu-topology): a map from workload.nodes
+  # to WxHxD, or one WxHxD string whose chip count is workload.nodes *
+  # chipsPerNode.
   topology:
     "1": "2x2x1"
     "2": "2x2x2"
@@ -75,10 +83,17 @@ gcsfs:
 workload:
   # Optional container image override. Empty uses image.gpu or image.tpu.
   image: ""
+  # Delete <ckptWritePath>/<RUN_ID> before training, so a re-admitted JobSet
+  # (for example after a Kueue eviction) starts fresh instead of resuming.
+  overwriteExistingRun: false
   nodes: 2
   # 8 H200 GPUs per a3-ultragpu-8g node, or 4 tpu7x chips x 2 TensorCores per node.
   ranksPerNode: 8
   singlePodPerNode: true
+  # Label pods gcsfs-macrobench/exclusive-node and keep them off nodes that run
+  # another pod with that label (in any namespace), so concurrent macrobenchmark
+  # runs on a shared cluster never share a node.
+  exclusiveNode: false
   # /dev/shm size (in-memory emptyDir).
   shmSize: "250Gi"
   # Optional node-local cache directory mounted at /workload/cache. Empty avoids

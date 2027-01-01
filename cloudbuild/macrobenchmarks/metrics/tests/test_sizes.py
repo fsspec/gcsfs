@@ -155,3 +155,23 @@ def test_size_rows_skips_missing_inputs():
     client = _FakeStorage({"ds": []})  # dataset du -> None
     rows = sizes.size_rows(client, dataset_bucket="ds", restored_location=None)
     assert rows == []
+
+
+def test_hf_num_rows_counts_multimodal_webdataset_shard(tmp_path):
+    # Multimodal presets read WebDataset shards of jpg + txt pairs. Decoding
+    # their images needs Pillow, which metrics/requirements.txt installs.
+    import io
+    import tarfile
+
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(image, format="JPEG")
+    shard = tmp_path / "shard-000000.tar"
+    with tarfile.open(shard, "w") as tar:
+        for key in ("a", "b", "c"):
+            for ext, data in (("jpg", image.getvalue()), ("txt", key.encode())):
+                info = tarfile.TarInfo(f"{key}.{ext}")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    assert sizes._hf_num_rows(str(tmp_path), shard.name) == 3
