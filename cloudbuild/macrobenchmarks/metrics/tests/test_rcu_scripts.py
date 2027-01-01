@@ -948,6 +948,8 @@ def test_rcu_stage_z_copies_the_dataset_in_a_job_on_the_workload_pool(env):
         "stage-rapid",
         "gs://src-bucket",
         "gs://dataset-bucket/",
+        "--check-buckets",
+        "gs://ckpt-bucket",
     ]
     # The RAPID check lists the staged objects after the Job finished.
     (listing,) = _calls(calls, "gcloud storage objects list")
@@ -990,7 +992,10 @@ def test_rcu_job_installs_requirements_then_runs_the_mounted_prepare_py(env, tmp
     )
     assert (tmp_path / "container.log").read_text().splitlines() == [
         "pip3 install --no-cache-dir gcsfs-under-test other-pkg",
-        "python3 /rcu/prepare.py stage-rapid gs://src-bucket gs://dataset-bucket/",
+        (
+            "python3 /rcu/prepare.py stage-rapid gs://src-bucket "
+            "gs://dataset-bucket/ --check-buckets gs://ckpt-bucket"
+        ),
     ]
 
 

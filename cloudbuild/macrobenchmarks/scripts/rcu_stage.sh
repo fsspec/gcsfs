@@ -17,7 +17,7 @@ fi
 source "${BUILD_VARS_FILE}" || { record_failure rcu-stage; exit 1; }
 
 if [ "${RCU_STATE}" = "z" ]; then
-  run_rcu_job stage stage-rapid "${_DATASET_PATH}" "${RUN_DATASET_PATH}"
+  run_rcu_job stage stage-rapid "${_DATASET_PATH}" "${RUN_DATASET_PATH}" --check-buckets "gs://${CHECKPOINT_BUCKET}"
   verify_storage_class "${RUN_DATASET_PATH}" RAPID
 else
   # z proves the gcsfs under test writes RAPID. Warm and cold only read, so
