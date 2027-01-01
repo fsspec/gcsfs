@@ -3468,6 +3468,89 @@ def test_zonal_overwrite_rejects_generation(extended_gcsfs, zonal_write_mocks, m
     zonal_write_mocks["init_aaow"].assert_not_awaited()
 
 
+@pytest.mark.parametrize("finalized", [True, False])
+def test_cold_open_defers_full_details_and_pins_generation(finalized):
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    meta = Object(
+        name=file,
+        generation=123,
+        size=4,
+        content_type="text/plain",
+        metadata={"key": "value"},
+        cache_control="no-cache",
+        finalize_time="2026-01-01T00:00:00Z" if finalized else None,
+    )
+    mrd = mock.AsyncMock(object_metadata=meta, persisted_size=4)
+    details = {"generation": "123", "size": 4, "mediaLink": "link"}
+    with (
+        mock.patch.object(fs, "_grpc_client", mock.Mock()),
+        mock.patch("gcsfs.zb_hns_utils.init_mrd", return_value=mrd) as create,
+        mock.patch.object(fs, "_info", return_value=details) as info,
+        mock.patch.object(fs, "_cat_file", return_value=b"data"),
+        ZonalFile(fs, file_path, cache_type="none", finalize_on_close=False) as f,
+    ):
+        assert f.read(4) == b"data"
+        assert f.size == 4
+        assert f.content_type == "text/plain"
+        assert f.metadata == {"key": "value"}
+        assert f.fixed_key_metadata == {"cache_control": "no-cache"}
+        assert f.mrd_pool.finalized is finalized
+        assert f.mrd_pool.generation == "123"
+        create.assert_awaited_once()
+        info.assert_not_awaited()
+        assert f.info() == f.details == details
+        info.assert_awaited_once_with(file_path, generation="123")
+
+
+@pytest.mark.asyncio
+async def test_reopen_checks_generation_before_reusing_idle_stream():
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    meta = Object(name=file, generation=1, size=4, finalize_time="2026-01-01T00:00:00Z")
+    first = mock.AsyncMock(object_metadata=meta, persisted_size=4)
+    second = mock.AsyncMock(persisted_size=8)
+    cache = fs._mrd_pool_cache
+    with (
+        mock.patch.object(fs, "_grpc_client", mock.Mock()),
+        mock.patch(
+            "gcsfs.zb_hns_utils.init_mrd", side_effect=[first, second]
+        ) as create,
+        mock.patch.object(
+            fs, "_info", return_value={"generation": "2", "size": 8}
+        ) as info,
+    ):
+        pool = await cache.get(TEST_ZONAL_BUCKET, file, None, 1, for_open=True)
+        await pool.close()
+        info.assert_not_awaited()
+        pool = await cache.get(TEST_ZONAL_BUCKET, file, None, 1, for_open=True)
+        info.assert_awaited_once_with(file_path, generation=None)
+        assert create.await_args.args[3] == "2"
+        assert pool.persisted_size == 8
+        await pool.close()
+        await cache.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_open_without_stream_metadata_reopens_pinned_generation():
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    first = mock.AsyncMock(object_metadata=None)
+    pinned = mock.AsyncMock(persisted_size=8)
+    with (
+        mock.patch.object(fs, "_grpc_client", mock.Mock()),
+        mock.patch(
+            "gcsfs.zb_hns_utils.init_mrd", side_effect=[first, pinned]
+        ) as create,
+        mock.patch.object(fs, "_info", return_value={"generation": "42", "size": 8}),
+    ):
+        pool = await fs._mrd_pool_cache.get(
+            TEST_ZONAL_BUCKET, file, None, 1, for_open=True
+        )
+        first.close.assert_awaited_once()
+        assert create.await_args.args[3] == "42"
+        assert pool.persisted_size == 8
+        await pool.close()
+        await fs._mrd_pool_cache.close()
+
+
 def _make_versioned_mrd_env(versions_by_gen):
     """Build fake HTTP object metadata and MRD factory keyed by generation string."""
 

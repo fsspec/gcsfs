@@ -983,6 +983,7 @@ class MRDPool:
         # Shares _lock. get_mrd() callers wait on it while streams are opening.
         self._cond = asyncio.Condition(self._lock)
         self.details = None
+        self.open_metadata = None
         self.persisted_size = None
         self.finalized = finalized
         self._initialized = False
@@ -1094,13 +1095,15 @@ class MRDPool:
                 else:
                     # Always create a new MRD for unfinalized objects to get the up-to-date persisted_size
                     mrd = await self._create_mrd()
-                self._all_mrds.append(mrd)
-                if mrd.persisted_size is not None:
-                    self.persisted_size = mrd.persisted_size
-                self._free_mrds.put_nowait(mrd)
-                self._active_count += 1
+                self._set_initial_mrd(mrd)
 
-            self._initialized = True
+    def _set_initial_mrd(self, mrd):
+        self._all_mrds.append(mrd)
+        if mrd.persisted_size is not None:
+            self.persisted_size = mrd.persisted_size
+        self._free_mrds.put_nowait(mrd)
+        self._active_count += 1
+        self._initialized = True
 
     @contextlib.asynccontextmanager
     async def get_mrd(self):
@@ -1357,6 +1360,8 @@ class MRDPoolCache:
         pool_size,
         cache_type=None,
         cache_source=None,
+        *,
+        for_open=False,
     ):
         """
         Gets an MRDPool for the specified object.
@@ -1368,6 +1373,7 @@ class MRDPoolCache:
             pool_size (int): Requested pool size.
             cache_type (str, optional): The cache type string.
             cache_source (str, optional): The cache source string.
+            for_open (bool): Allow a file reader to defer fetching full details.
 
         Returns:
             MRDPool: An initialized MRDPool instance.
@@ -1379,6 +1385,61 @@ class MRDPoolCache:
             raise RuntimeError("ExtendedGcsFileSystem has been garbage collected.")
 
         path = f"{bucket_name}/{object_name}"
+        # A cold file open needs a stream anyway. Use its snapshot instead of
+        # doing a separate metadata lookup. Keep _info for cached listings and
+        # reopens: an idle stream may belong to a previous generation.
+        if (
+            for_open
+            and generation is None
+            and hasattr(AsyncMultiRangeDownloader, "object_metadata")
+            and fs._ls_from_cache(fs._parent(path)) is None
+            and not any(
+                key[:2] == (bucket_name, object_name) and queue
+                for key, queue in self._mrd_queues.items()
+            )
+        ):
+            mrd = await init_mrd(
+                await fs._get_grpc_client(),
+                bucket_name,
+                object_name,
+                cache_type=cache_type,
+                cache_source=cache_source,
+            )
+            try:
+                meta = getattr(mrd, "object_metadata", None)
+                if self._closed:
+                    raise RuntimeError("MRDPoolCache is closed.")
+                if (
+                    meta is not None
+                    and meta.name == object_name
+                    and meta.generation > 0
+                    and meta.size == mrd.persisted_size
+                ):
+                    pool = MRDPool(
+                        fs,
+                        bucket_name,
+                        object_name,
+                        str(meta.generation),
+                        meta.finalize_time is not None,
+                        pool_size,
+                        cache=self,
+                        cache_type=cache_type,
+                        cache_source=cache_source,
+                    )
+                    pool.open_metadata = type(meta).to_dict(
+                        meta,
+                        preserving_proto_field_name=False,
+                        always_print_fields_with_no_presence=False,
+                    )
+                    pool._set_initial_mrd(mrd)
+                    self._incref(pool._key)
+                    return pool
+            except BaseException:
+                await close_mrd(mrd)
+                raise
+            # Without a complete snapshot, resolve and open the same generation.
+            await close_mrd(mrd)
+
         if fs.version_aware and generation is not None:
             # _info re-splits the path: keep a key ending in "#<digits>" intact
             # by making the generation the final selector.

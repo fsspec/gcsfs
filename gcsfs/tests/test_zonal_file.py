@@ -401,6 +401,7 @@ def test_zonal_file_generation_kwarg_handling(mock_gcsfs):
         pool_size=mock.ANY,
         cache_type=mock.ANY,
         cache_source=mock.ANY,
+        for_open=True,
     )
     zf.close()
 
@@ -420,6 +421,7 @@ def test_zonal_file_generation_path_handling(mock_gcsfs):
         pool_size=mock.ANY,
         cache_type=mock.ANY,
         cache_source=mock.ANY,
+        for_open=True,
     )
     zf.close()
 

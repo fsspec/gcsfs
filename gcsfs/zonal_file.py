@@ -172,6 +172,7 @@ class ZonalFile(GCSFile):
                 pool_size=self.pool_size,
                 cache_type=resolved_cache_type,
                 cache_source=resolved_cache_source,
+                for_open=True,
             )
             with handoff_lock:
                 if not handoff["aborted"]:
@@ -186,6 +187,8 @@ class ZonalFile(GCSFile):
             if self.mrd_pool is not None:
                 if getattr(self.mrd_pool, "details", None) is not None:
                     self._details = self.mrd_pool.details
+                elif isinstance(getattr(self.mrd_pool, "open_metadata", None), dict):
+                    self._open_metadata = self.mrd_pool.open_metadata
                 object_size = self.mrd_pool.persisted_size
 
                 if object_size is None:
