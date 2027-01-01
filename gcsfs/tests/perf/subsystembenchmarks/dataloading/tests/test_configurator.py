@@ -37,21 +37,18 @@ scenarios:
     scenario: "read"
     variants:
       - {axis: "workers", num_workers: 1}
-      - {axis: "bucket_type", bucket_type: "hns"}   # run-level key -> must reject
 """
 
 
-def _write(tmp_path, text):
+def _write(tmp_path, extra_variant="", *, text=_YAML):
+    if extra_variant:
+        text = f"{text}      - {extra_variant}\n"
     (tmp_path / "configs.yaml").write_text(text)
     return _FakeConfigurator(str(tmp_path / "configs.py"))
 
 
 def test_baseline_and_variant_expand_with_stable_ids(tmp_path):
-    text = _YAML.replace(
-        '      - {axis: "bucket_type", bucket_type: "hns"}   # run-level key -> must reject\n',
-        "",
-    )
-    cases = _write(tmp_path, text).generate_cases()
+    cases = _write(tmp_path).generate_cases()
     assert [c.name for c in cases] == [
         "read-fk-ptpq-seq-nw8-fc8x4096-reg",
         "read-fk-ptpq-seq-nw1-fc8x4096-reg",
@@ -60,26 +57,46 @@ def test_baseline_and_variant_expand_with_stable_ids(tmp_path):
     assert [c.sweep_axis for c in cases] == ["baseline", "workers"]
 
 
-def test_variant_setting_run_level_key_is_rejected(tmp_path):
-    with pytest.raises(ValueError, match="run-level"):
-        _write(tmp_path, _YAML).generate_cases()
+@pytest.mark.parametrize(
+    ("variant", "match"),
+    [
+        ('{axis: "bucket_type", bucket_type: "hns"}', "run-level"),
+        ('{axis: "smoke", rounds: 0}', "rounds must be >= 1"),
+        ('{axis: "access", access: "shuffle"}', "access must be one of"),
+        ('{axis: "fmt", fmt: "unknown"}', "fmt must be one of"),
+        ('{axis: "files", file_count: 0}', "file_count must be >= 1"),
+        ('{axis: "rows", rows_per_file: 0}', "rows_per_file must be >= 1"),
+        (
+            '{axis: "ws", split_by_node: true, world_size: 0}',
+            "world_size must be >= 1",
+        ),
+        ('{axis: "bs", batch_size: 0}', "batch_size must be >= 1"),
+        ('{axis: "nw", num_workers: -1}', "num_workers must be >= 0"),
+        ('{axis: "pf", prefetch_factor: 0}', "prefetch_factor must be >= 1"),
+        ('{axis: "b_rounds", rounds: true}', "rounds must be an int"),
+        ('{axis: "b_fc", file_count: true}', "file_count must be an int"),
+        ('{axis: "b_rpf", rows_per_file: true}', "rows_per_file must be an int"),
+        ('{axis: "b_ws", world_size: true}', "world_size must be an int"),
+        ('{axis: "b_bs", batch_size: true}', "batch_size must be an int"),
+        ('{axis: "b_nw", num_workers: false}', "num_workers must be an int"),
+        ('{axis: "b_pf", prefetch_factor: true}', "prefetch_factor must be an int"),
+        ('{axis: "sbn_str", split_by_node: "false"}', "split_by_node must be a bool"),
+        ('{axis: "sbn_int", split_by_node: 1}', "split_by_node must be a bool"),
+    ],
+)
+def test_invalid_fmt_and_counts_are_rejected(tmp_path, variant, match):
+    with pytest.raises(ValueError, match=match):
+        _write(tmp_path, variant).generate_cases()
 
 
-def test_zero_rounds_is_rejected(tmp_path):
-    text = _YAML.replace(
-        '      - {axis: "bucket_type", bucket_type: "hns"}   # run-level key -> must reject\n',
-        '      - {axis: "smoke", rounds: 0}\n',
-    )
-    with pytest.raises(ValueError, match="rounds must be >= 1"):
-        _write(tmp_path, text).generate_cases()
+def test_invalid_bucket_type_raises_value_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_TYPE", "bogus")
+    with pytest.raises(ValueError, match="bucket_type must be one of"):
+        _write(tmp_path).generate_cases()
 
 
 def test_extra_columns_and_id_hooks_default_empty(tmp_path):
-    text = _YAML.replace(
-        '      - {axis: "bucket_type", bucket_type: "hns"}   # run-level key -> must reject\n',
-        "",
-    )
-    cases = _write(tmp_path, text).generate_cases()
+    cases = _write(tmp_path).generate_cases()
     assert cases[0].extra_columns() == {}
     assert cases[0]._id_extra_tokens() == []
 
@@ -101,11 +118,7 @@ def test_rapid_cache_bucket_types_produce_expected_id_tokens(
     tmp_path, monkeypatch, bucket_type, token
 ):
     monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_TYPE", bucket_type)
-    text = _YAML.replace(
-        '      - {axis: "bucket_type", bucket_type: "hns"}   # run-level key -> must reject\n',
-        "",
-    )
-    cases = _write(tmp_path, text).generate_cases()
+    cases = _write(tmp_path).generate_cases()
     assert cases[0].name == f"read-fk-ptpq-seq-nw8-fc8x4096-{token}"
     assert cases[0].rounds == 3
 
@@ -114,11 +127,13 @@ def test_max_world_size_matches_active_ranks(tmp_path):
     text = _YAML.replace(
         "    split_by_node: false\n    world_size: 1\n",
         "    split_by_node: true\n    world_size: 8\n",
-    ).replace(
-        '      - {axis: "bucket_type", bucket_type: "hns"}   # run-level key -> must reject\n',
-        '      - {axis: "nosplit", split_by_node: false}\n',
     )
-    by_axis = {c.sweep_axis: c for c in _write(tmp_path, text).generate_cases()}
+    by_axis = {
+        c.sweep_axis: c
+        for c in _write(
+            tmp_path, '{axis: "nosplit", split_by_node: false}', text=text
+        ).generate_cases()
+    }
     assert by_axis["baseline"].max_world_size() == 8
     assert by_axis["nosplit"].world_size == 8
     assert by_axis["nosplit"].max_world_size() == 1

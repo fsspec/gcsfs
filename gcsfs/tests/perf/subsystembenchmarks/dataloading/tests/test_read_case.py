@@ -36,17 +36,35 @@ class _P(ReadParameters):
 class _FakeDriver:
     formats = ("pretok_parquet",)
 
-    def __init__(self, rows, build_seconds=0.5, extra_columns=None):
+    def __init__(
+        self,
+        rows,
+        build_seconds=0.5,
+        extra_columns=None,
+        *,
+        durations=None,
+        rows_per_epoch=None,
+        per_round=False,
+    ):
         self._rows = rows
         self._build = build_seconds
         self._extra = extra_columns or {}
+        self._durations = durations
+        self._rows_per_epoch = rows_per_epoch
+        self._per_round = per_round
 
     def run_read(self, prefix, params, manifest):
         from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import ReadResult
 
+        count = params.rounds if self._per_round else 2
+        default_durs = [1.0] * params.rounds if self._per_round else [1.0, 2.0]
         return ReadResult(
-            durations=[1.0, 2.0],
-            rows_per_epoch=[self._rows, self._rows],
+            durations=default_durs if self._durations is None else self._durations,
+            rows_per_epoch=(
+                [self._rows] * count
+                if self._rows_per_epoch is None
+                else self._rows_per_epoch
+            ),
             ttfb_seconds=0.25,
             build_seconds=self._build,
             extra_columns=self._extra,
@@ -298,7 +316,7 @@ def test_run_read_case_stages_checks_and_warms_rcu_corpora_before_timing(
         _Bench(),
         _Monitor(),
         params,
-        _RoundDriver(rows=10),
+        _RoundDriver(rows=10, per_round=True),
         bucket_ctx=_local_bucket_ctx(tmp_path),
     )
 
@@ -310,3 +328,54 @@ def test_run_read_case_stages_checks_and_warms_rcu_corpora_before_timing(
         ("warm", prefix, bucket_type),
         ("run_read", 3),
     ]
+
+
+@pytest.mark.parametrize(
+    "durations, rows_per_epoch",
+    [
+        ([], []),
+        ([1.0], [10]),
+        ([1.0, 2.0], [10]),
+        ([1.0], [10, 10]),
+    ],
+    ids=["empty", "too-few-rounds", "mismatched-rows", "mismatched-durations"],
+)
+def test_run_read_case_rejects_mismatched_round_counts(
+    tmp_path, monkeypatch, durations, rows_per_epoch
+):
+    monkeypatch.setattr(read_case, "assert_fsspec_gcsfs", lambda prefix: None)
+    with pytest.raises(ValueError, match="round count mismatch"):
+        read_case.run_read_case(
+            _Bench(),
+            _Monitor(),
+            _params(rounds=2),
+            _FakeDriver(
+                rows=10,
+                build_seconds=0.1,
+                durations=durations,
+                rows_per_epoch=rows_per_epoch,
+            ),
+            bucket_ctx=_local_bucket_ctx(tmp_path),
+        )
+
+
+def test_run_read_case_normalizes_world_size_when_split_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(read_case, "assert_fsspec_gcsfs", lambda prefix: None)
+    seen_world_sizes = []
+
+    class _RecordingDriver(_FakeDriver):
+        def run_read(self, prefix, params, manifest):
+            seen_world_sizes.append(params.world_size)
+            return super().run_read(prefix, params, manifest)
+
+    bench = _Bench()
+    read_case.run_read_case(
+        bench,
+        _Monitor(),
+        _params(split_by_node=False, world_size=8),
+        _RecordingDriver(rows=10),
+        bucket_ctx=_local_bucket_ctx(tmp_path),
+    )
+
+    assert seen_world_sizes == [1]
+    assert bench.extra_info["world_size"] == 1

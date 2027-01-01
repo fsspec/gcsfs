@@ -1,3 +1,8 @@
+import os
+import pathlib
+import subprocess
+import sys
+
 import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data import configs
@@ -167,6 +172,32 @@ def test_baseline_has_no_features_or_gcsfs_settings():
             "projection_run_length: 4",
             "between 1 and projected_feature_count",
         ),
+        ("block_size: 0", "block_size must be >= 1"),
+        ("block_size: -1", "block_size must be >= 1"),
+        ("seq_len: 0", "seq_len must be >= 1"),
+        ("row_group_size: 0", "row_group_size must be >= 1"),
+        ("shuffle_buffer_size: -1", "shuffle_buffer_size must be >= 0"),
+        ("feature_column_count: -1", "feature_column_count must be >= 0"),
+        ("feature_value_bytes: 0", "feature_value_bytes must be >= 1"),
+        ("projected_feature_count: -1", "projected_feature_count must be >= 0"),
+        ("projection_run_length: 0", "projection_run_length must be >= 1"),
+        ("seq_len: true", "seq_len must be an int"),
+        ("row_group_size: true", "row_group_size must be an int"),
+        ("shuffle_buffer_size: false", "shuffle_buffer_size must be an int"),
+        ("feature_column_count: false", "feature_column_count must be an int"),
+        ("feature_value_bytes: true", "feature_value_bytes must be an int"),
+        ("projected_feature_count: false", "projected_feature_count must be an int"),
+        ("projection_run_length: true", "projection_run_length must be an int"),
+        ("block_size: true", "block_size must be an int"),
+        ("cache_type: bogus", "cache_type must be one of"),
+        ("cache_type: 123", "cache_type must be one of"),
+        ('file_shuffle: "true"', "file_shuffle must be a bool"),
+        ("file_shuffle: 1", "file_shuffle must be a bool"),
+        ("file_shuffle: null", "file_shuffle must be a bool"),
+        (
+            "access: shuffled, file_shuffle: false, shuffle_buffer_size: 0",
+            "file_shuffle or shuffle_buffer_size",
+        ),
     ],
 )
 def test_feature_validation(tmp_path, variant, match):
@@ -176,6 +207,85 @@ def test_feature_validation(tmp_path, variant, match):
     (tmp_path / "configs.yaml").write_text(yaml_text)
     with pytest.raises(ValueError, match=match):
         RayDataReadConfigurator(str(tmp_path / "configs.py")).generate_cases()
+
+
+def test_invalid_bucket_type_raises_value_error(monkeypatch):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_TYPE", "bogus")
+    with pytest.raises(ValueError, match="bucket_type must be one of"):
+        RayDataReadConfigurator(CONFIG).generate_cases()
+
+
+@pytest.mark.parametrize(
+    "bucket_type",
+    ["regional", "hns", "rapid_cache_cold", "rapid_cache_warm"],
+)
+def test_readahead_chunked_rejected_on_http_bucket_types(
+    tmp_path, monkeypatch, bucket_type
+):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_TYPE", bucket_type)
+    yaml_text = _YAML_WITH_BASELINE_CLASH.replace("    rounds: 5\n", "").replace(
+        "variants: []",
+        "variants:\n      - { axis: cache, cache_type: readahead_chunked }",
+    )
+    (tmp_path / "configs.yaml").write_text(yaml_text)
+    with pytest.raises(ValueError, match="cache_type must be one of") as exc_info:
+        RayDataReadConfigurator(str(tmp_path / "configs.py")).generate_cases()
+    assert "readahead_chunked" not in str(exc_info.value).split(", got ")[0]
+
+
+@pytest.mark.parametrize(
+    "bucket_type",
+    [
+        "zonal",
+        "standard_rcu_z",
+        "standard_rcu_warm",
+        "standard_rcu_cold",
+        "hns_rcu_z",
+        "hns_rcu_warm",
+        "hns_rcu_cold",
+    ],
+)
+def test_readahead_chunked_allowed_on_zonal_and_rcu_bucket_types(
+    tmp_path, monkeypatch, bucket_type
+):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_TYPE", bucket_type)
+    yaml_text = _YAML_WITH_BASELINE_CLASH.replace("    rounds: 5\n", "").replace(
+        "variants: []",
+        "variants:\n      - { axis: cache, cache_type: readahead_chunked }",
+    )
+    (tmp_path / "configs.yaml").write_text(yaml_text)
+    cases = RayDataReadConfigurator(str(tmp_path / "configs.py")).generate_cases()
+    assert any(c.cache_type == "readahead_chunked" for c in cases)
+
+
+def test_readahead_chunked_allowed_when_zb_hns_env_is_false(tmp_path):
+    yaml_text = _YAML_WITH_BASELINE_CLASH.replace("    rounds: 5\n", "").replace(
+        "variants: []",
+        "variants:\n      - { axis: cache, cache_type: readahead_chunked }",
+    )
+    (tmp_path / "configs.yaml").write_text(yaml_text)
+    root = pathlib.Path(__file__).resolve().parents[7]
+    env = {
+        **os.environ,
+        "GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT": "false",
+        "GCSFS_SUBSYSTEM_BUCKET_TYPE": "zonal",
+        "PYTHONPATH": str(root),
+    }
+    code = (
+        "import sys; "
+        "import gcsfs.tests.perf.subsystembenchmarks.run; "
+        "from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.configs "
+        "import RayDataReadConfigurator; "
+        "assert 'gcsfs.extended_gcsfs' not in sys.modules; "
+        "cases = RayDataReadConfigurator(sys.argv[1]).generate_cases(); "
+        "assert any(c.cache_type == 'readahead_chunked' for c in cases)"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "configs.py")],
+        env=env,
+        check=True,
+        timeout=60,
+    )
 
 
 def test_columns_in_schema():
