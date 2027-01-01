@@ -27,7 +27,9 @@ from torch.distributed.checkpoint.planner import (
 from torch.distributed.tensor import DTensor
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-pytest.importorskip("transformers")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("transformers")
 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (  # noqa: E402
     setup_distributed_env,

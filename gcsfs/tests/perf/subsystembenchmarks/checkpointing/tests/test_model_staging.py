@@ -10,6 +10,7 @@ import traceback
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import model_staging
 
@@ -527,8 +528,8 @@ def _prepare_worker(cache_dir_str, model_id, counter_path, barrier, err_q):
 
 
 def test_prepare_serializes_canonicalization(tmp_path, cache_dir):
-    pytest.importorskip("torch")
-    pytest.importorskip("transformers")
+    import_optional("torch")
+    import_optional("transformers")
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.reference import (
         CANONICAL_FILENAME,
     )
@@ -589,10 +590,10 @@ def test_prepare_serializes_canonicalization(tmp_path, cache_dir):
 def test_lightning_and_ray_loaders_pass_local_files_only_for_gcs(
     cache_dir, monkeypatch, model_id, expected_local_only
 ):
-    torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
-    pytest.importorskip("lightning.pytorch")
-    pytest.importorskip("ray")
+    torch = import_optional("torch")
+    transformers = import_optional("transformers")
+    import_optional("lightning.pytorch")
+    import_optional("ray")
     from types import SimpleNamespace
 
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning import (

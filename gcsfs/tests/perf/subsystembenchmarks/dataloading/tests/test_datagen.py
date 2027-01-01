@@ -2,7 +2,9 @@ import json
 
 import pytest
 
-pytest.importorskip("pyarrow")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("pyarrow")
 
 import fsspec  # noqa: E402
 

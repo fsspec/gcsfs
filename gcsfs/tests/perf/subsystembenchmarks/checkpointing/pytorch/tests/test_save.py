@@ -9,7 +9,9 @@ import fsspec
 import pytest
 import torch
 
-pytest.importorskip("transformers")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("transformers")
 
 from torch.distributed.checkpoint.metadata import (  # noqa: E402
     MetadataIndex,

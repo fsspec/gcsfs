@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, nodes, ports
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
@@ -532,7 +533,7 @@ def test_spawn_split_raises_soft_nofile_limit_for_shared_tensors(tmp_path):
     import resource
     import types
 
-    torch = pytest.importorskip("torch")
+    torch = import_optional("torch")
     old_soft, old_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if old_hard != resource.RLIM_INFINITY and old_hard < 4096:
         pytest.skip("hard RLIMIT_NOFILE too low for shared-tensor test")

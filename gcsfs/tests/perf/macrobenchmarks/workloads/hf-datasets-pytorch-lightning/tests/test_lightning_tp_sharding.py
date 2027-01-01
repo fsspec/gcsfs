@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
+
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
 TRAIN_SCRIPT = WORKLOAD_DIR / "helm_chart" / "train_pytorch_lightning.py"
 
@@ -195,12 +197,12 @@ def test_cpu_seed_for_gpu_dataloader_state_roundtrip(tmp_path, monkeypatch):
     it on the resuming GPU run must succeed and align TP partners.
     """
     num_shards, world_size, tp_size, dp_size = 20, 8, 4, 2
-    datasets = pytest.importorskip("datasets")
-    pytest.importorskip("datasets.distributed")
-    pa = pytest.importorskip("pyarrow")
-    pq = pytest.importorskip("pyarrow.parquet")
-    torch = pytest.importorskip("torch")
-    StatefulDataLoader = pytest.importorskip(
+    datasets = import_optional("datasets")
+    import_optional("datasets.distributed")
+    pa = import_optional("pyarrow")
+    pq = import_optional("pyarrow.parquet")
+    torch = import_optional("torch")
+    StatefulDataLoader = import_optional(
         "torchdata.stateful_dataloader"
     ).StatefulDataLoader
 

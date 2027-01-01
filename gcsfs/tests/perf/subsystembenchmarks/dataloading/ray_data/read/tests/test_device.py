@@ -9,8 +9,10 @@ import types
 
 import pytest
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("ray")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+torch = import_optional("torch")
+import_optional("ray")
 
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402

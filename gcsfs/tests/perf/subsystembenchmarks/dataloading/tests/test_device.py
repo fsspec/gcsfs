@@ -9,7 +9,9 @@ import os
 
 import pytest
 
-torch = pytest.importorskip("torch")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+torch = import_optional("torch")
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import device as device_lib

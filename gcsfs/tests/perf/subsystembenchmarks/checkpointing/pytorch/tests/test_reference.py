@@ -14,7 +14,9 @@ from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tenso
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-pytest.importorskip("transformers")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("transformers")
 from transformers import AutoModelForCausalLM  # noqa: E402
 
 import gcsfs  # noqa: E402

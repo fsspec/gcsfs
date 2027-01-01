@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks._common import launcher
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.tests import _worker_entries
@@ -98,7 +99,7 @@ def test_assert_fsspec_gcsfs_ignores_non_gs_prefix():
 
 
 def test_assert_gcsfs_backed_rejects_non_pyfilesystem():
-    pytest.importorskip("pyarrow")
+    import_optional("pyarrow")
     with pytest.raises(AssertionError, match="PyFileSystem"):
         driver.assert_gcsfs_backed(object())
 
@@ -118,7 +119,7 @@ def _asymmetric_round_probe(rank, barrier, queue):
 
 
 def test_round_barrier_keeps_every_rank_inside_its_own_round():
-    mp = pytest.importorskip("torch.multiprocessing")
+    mp = import_optional("torch.multiprocessing")
 
     world_size = 3
     ctx = mp.get_context("spawn")

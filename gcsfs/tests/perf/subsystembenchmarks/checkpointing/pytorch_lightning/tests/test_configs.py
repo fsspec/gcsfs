@@ -1,5 +1,6 @@
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning import configs
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.configs import (
     PyTorchLightningCheckpointConfigurator,
@@ -88,7 +89,7 @@ def test_cross_topology_cases():
 
 
 def test_is_distributed_strategy():
-    pytest.importorskip("lightning")
+    import_optional("lightning")
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.common import (
         is_distributed_strategy,
     )

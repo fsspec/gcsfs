@@ -2,6 +2,7 @@ import io
 
 import pytest
 
+from gcsfs.tests.perf._common.test_imports import import_optional
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset import gcsfs_opener
 
 
@@ -155,8 +156,8 @@ class _WorkerProbe(torch_dataset_base()):
 def test_a_spawned_dataloader_worker_gets_the_handler_and_the_read_environment(
     monkeypatch,
 ):
-    pytest.importorskip("webdataset")
-    torch = pytest.importorskip("torch")
+    import_optional("webdataset")
+    torch = import_optional("torch")
     monkeypatch.setenv(gcsfs_opener.READ_MODE_ENV, "readahead_32mb")
     monkeypatch.setenv(gcsfs_opener.READ_CONCURRENCY_ENV, "16")
     monkeypatch.setenv(gcsfs_opener.READ_BUFFER_ENV, str(8 << 20))

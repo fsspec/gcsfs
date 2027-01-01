@@ -9,7 +9,9 @@ from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 from torch.distributed.checkpoint.planner import LoadItemType
 from torch.multiprocessing.spawn import ProcessRaisedException
 
-pytest.importorskip("transformers")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("transformers")
 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (  # noqa: E402

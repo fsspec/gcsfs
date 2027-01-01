@@ -9,7 +9,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-pytest.importorskip("transformers")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+import_optional("transformers")
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import (  # noqa: E402

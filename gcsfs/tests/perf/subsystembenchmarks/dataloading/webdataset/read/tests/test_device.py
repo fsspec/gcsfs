@@ -8,9 +8,11 @@ from pathlib import Path
 
 import pytest
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("webdataset")
-pytest.importorskip("PIL")
+from gcsfs.tests.perf._common.test_imports import import_optional
+
+torch = import_optional("torch")
+import_optional("webdataset")
+import_optional("PIL")
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
     accelerator,
