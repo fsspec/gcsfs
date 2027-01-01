@@ -2010,7 +2010,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     "Successfully renamed folder from '%s' to '%s'", path1, path2
                 )
                 return
-            elif not is_folder:
+            elif not is_folder and not key2.endswith("/"):
+                # A trailing slash means "into this directory". The object-level mv
+                # below adds the file name, moveTo would take "dir/" literally.
                 await self._mv_file(path1, path2)
                 return
         except Exception as e:

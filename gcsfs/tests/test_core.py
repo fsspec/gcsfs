@@ -2210,6 +2210,26 @@ def test_mv_file_fallback(gcs):
         mock_super_mv_file.assert_awaited_once_with(path1, path2)
 
 
+@pytest.mark.parametrize(
+    "path1,path2,recursive",
+    [
+        ("gs://{}/file1", "{}/file1", False),
+        ("{}/dir/file1", "{}/dir/", False),
+        ("{}/dir/", "{}/dir", True),
+    ],
+)
+def test_mv_onto_itself_keeps_object(gcs, path1, path2, recursive):
+    names = [TEST_BUCKET + "/file1", TEST_BUCKET + "/dir/file1"]
+    for name in names:
+        gcs.pipe(name, b"data")
+
+    gcs.mv(path1.format(TEST_BUCKET), path2.format(TEST_BUCKET), recursive=recursive)
+
+    gcs.invalidate_cache()
+    for name in names:
+        assert gcs.cat(name) == b"data"
+
+
 def test_mv_file_raises_filenotfound_from_moveto(gcs):
     path1 = TEST_BUCKET + "/file1.txt"
     path2 = TEST_BUCKET + "/file2.txt"
@@ -4755,6 +4775,26 @@ def test_mv_file_raises_error_for_specific_generation(gcs):
             gcs.mv_file(src, dest)
     finally:
         gcs.version_aware = original_version_aware
+
+
+def test_mv_file_same_object_with_source_generation(gcs, monkeypatch):
+    # Moving an old generation onto the live object restores it.
+    monkeypatch.setattr(gcs, "version_aware", True)
+    path = f"{TEST_BUCKET}/file1"
+
+    with mock.patch.object(
+        gcs, "_call", new_callable=mock.AsyncMock, return_value={}
+    ) as mock_call:
+        gcs.mv_file(f"{path}#123456", path)
+
+    mock_call.assert_awaited_once()
+    assert mock_call.await_args.args[1:] == (
+        "b/{}/o/{}/moveTo/o/{}",
+        TEST_BUCKET,
+        "file1",
+        "file1",
+    )
+    assert mock_call.await_args.kwargs["sourceGeneration"] == "123456"
 
 
 def test_cat_file_routing_and_thresholds(gcs, skip_if_grpc_read, monkeypatch):
