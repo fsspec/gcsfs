@@ -538,11 +538,235 @@ helm_uninstall_retry() {
   return 0
 }
 
+# Redact plaintext env values matching known secret key patterns (e.g.,
+# HF_TOKEN) from `kubectl describe jobset` CRD output (`Name:` / `Value:`
+# blocks, including multi-line values) without touching benign keys like
+# `Topology Key:`, `Key:`, or `TOKENIZE_BATCH_SIZE`.
+_redact_kubectl_describe_secrets() {
+  awk '
+    BEGIN {
+      redact = 0
+      in_redacted_value = 0
+      val_indent = 0
+      secret_re = "(TOKEN|SECRETS?|PASSWORD|PASSWD|CREDENTIALS?)([^A-Z0-9]|$)|(^|[^A-Z0-9])((API|ACCESS|PRIVATE|SSH|AUTH)[_.-]?KEY|AUTH_HEADER|AUTHORIZATION|BEARER|COOKIE|DSN)([^A-Z0-9]|$)"
+    }
+    in_redacted_value {
+      tmp = $0
+      sub(/[^[:space:]].*/, "", tmp)
+      line_indent = length(tmp)
+      if ((val_indent > 0 && line_indent > 0 && line_indent >= val_indent - 2 && line_indent <= val_indent && $0 ~ /^[[:space:]]+[A-Z][A-Za-z0-9 ]*:([[:space:]]|$)/) ||
+          (val_indent > 0 && line_indent == 0 && $0 ~ /^(Status|Events):([[:space:]]|$)/) ||
+          (val_indent == 0 && $0 ~ /^[A-Z][A-Za-z0-9 ]*:([[:space:]]|$)/)) {
+        in_redacted_value = 0
+      } else {
+        next
+      }
+    }
+    /^[[:space:]]*Name:[[:space:]]*/ {
+      val = $0
+      sub(/^[[:space:]]*Name:[[:space:]]*/, "", val)
+      sub(/[[:space:]]+$/, "", val)
+      if (toupper(val) ~ secret_re) {
+        redact = 1
+      } else {
+        redact = 0
+      }
+      print
+      next
+    }
+    redact && /^[[:space:]]*Value:[[:space:]]*/ {
+      val_indent = index($0, "V") - 1
+      sub(/:[[:space:]]*.*/, ": <REDACTED>")
+      redact = 0
+      in_redacted_value = 1
+      print
+      next
+    }
+    {
+      if (redact && $0 !~ /^[[:space:]]*$/) {
+        redact = 0
+      }
+      print
+    }
+  '
+}
+
+# Filter and chronologically sort `kubectl get events -o go-template=...` rows
+# (tab-separated: timestamp, type, reason, kind/name, quoted message) for a
+# JobSet. Keeps only events whose involvedObject is the JobSet itself, one of
+# its listed pods, a child object prefixed with `${jobset}-` (excluding sibling
+# `${jobset}-s` / `${jobset}-s-*` seed releases and `${jobset}-rcu-*` RCU jobs),
+# or its Kueue Workload (`jobset-${jobset}-<5-hex>`). Normalizes RFC 3339
+# timestamps to fixed-width UTC nanoseconds so fractional-second events sort
+# after whole-second events and missing timestamps sort earliest, then keeps the
+# last 100 matching events.
+_filter_and_sort_jobset_events() {
+  local jobset="$1" pods="$2" pods_csv
+  pods_csv="${pods//$'\n'/,}"
+  JOBSET="$jobset" PODS_CSV="$pods_csv" awk -F'\t' '
+    function is_leap(y) {
+      return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+    }
+    function days_in_month(y, m) {
+      if (m == 2) return is_leap(y) ? 29 : 28
+      if (m == 4 || m == 6 || m == 9 || m == 11) return 30
+      return 31
+    }
+    function norm_rfc3339(ts,    u, base, rest, frac, sign, oh, om, y, mo, d, h, mi, s, sec) {
+      if (ts == "") return "0000-00-00T00:00:00.000000000Z"
+      u = toupper(ts)
+      if (u !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?(Z|[+-][0-9][0-9]:[0-9][0-9])$/) {
+        return ts
+      }
+      base = substr(u, 1, 19)
+      rest = substr(u, 20)
+      frac = ""
+      if (substr(rest, 1, 1) == ".") {
+        rest = substr(rest, 2)
+        if (match(rest, /^[0-9]+/)) {
+          frac = substr(rest, 1, RLENGTH)
+          rest = substr(rest, RLENGTH + 1)
+        }
+      }
+      frac = substr(frac "000000000", 1, 9)
+      if (rest == "Z" || rest == "+00:00" || rest == "-00:00") {
+        return base "." frac "Z"
+      }
+      sign = (substr(rest, 1, 1) == "+") ? 1 : -1
+      oh = substr(rest, 2, 2) + 0
+      om = substr(rest, 5, 2) + 0
+      y = substr(base, 1, 4) + 0
+      mo = substr(base, 6, 2) + 0
+      d = substr(base, 9, 2) + 0
+      h = substr(base, 12, 2) + 0
+      mi = substr(base, 15, 2) + 0
+      s = substr(base, 18, 2) + 0
+      sec = h * 3600 + mi * 60 + s - sign * (oh * 3600 + om * 60)
+      while (sec < 0) {
+        sec += 86400
+        d--
+        if (d < 1) {
+          mo--
+          if (mo < 1) {
+            mo = 12
+            y--
+          }
+          d = days_in_month(y, mo)
+        }
+      }
+      while (sec >= 86400) {
+        sec -= 86400
+        d++
+        if (d > days_in_month(y, mo)) {
+          d = 1
+          mo++
+          if (mo > 12) {
+            mo = 1
+            y++
+          }
+        }
+      }
+      h = int(sec / 3600)
+      mi = int((sec % 3600) / 60)
+      s = sec % 60
+      return sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%sZ", y, mo, d, h, mi, s, frac)
+    }
+    BEGIN {
+      jobset = ENVIRON["JOBSET"]
+      js_prefix = jobset "-"
+      seed_exact = jobset "-s"
+      seed_prefix = jobset "-s-"
+      rcu_prefix = jobset "-rcu-"
+      wl_prefix = "jobset-" jobset "-"
+      n = split(ENVIRON["PODS_CSV"], pod_arr, ",")
+      for (i = 1; i <= n; i++) {
+        if (pod_arr[i] != "") pod_set[pod_arr[i]] = 1
+      }
+    }
+    {
+      slash = index($4, "/")
+      if (slash == 0) next
+      obj_kind = substr($4, 1, slash - 1)
+      obj_name = substr($4, slash + 1)
+      if (obj_name == "") next
+      keep = 0
+      if (obj_name == jobset || (obj_name in pod_set)) {
+        keep = 1
+      } else if (substr(obj_name, 1, length(js_prefix)) == js_prefix &&
+                 obj_name != seed_exact &&
+                 substr(obj_name, 1, length(seed_prefix)) != seed_prefix &&
+                 substr(obj_name, 1, length(rcu_prefix)) != rcu_prefix) {
+        keep = 1
+      } else if (obj_kind == "Workload" &&
+                 substr(obj_name, 1, length(wl_prefix)) == wl_prefix &&
+                 substr(obj_name, length(wl_prefix) + 1) ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/) {
+        keep = 1
+      }
+      if (keep) {
+        print norm_rfc3339($1) "\t" $0
+      }
+    }
+  ' | LC_ALL=C sort | cut -f2- | tail -n 100
+}
+
+# Dump bounded diagnostics for a failed or timed-out JobSet before Helm
+# uninstall / cluster teardown removes its pods, redacting known secret env
+# vars from `kubectl describe jobset` and avoiding `kubectl describe pods`.
+# Caps pod logs at 500 lines per container, at most 16 pods (prioritizing
+# Failed, then other non-Succeeded pods ahead of Succeeded), and a 300s overall
+# pod-log wall-clock budget.
+dump_jobset_diagnostics() {
+  local jobset="$1" pod pods total_pods remaining i
+  local selector="jobset.sigs.k8s.io/jobset-name=${jobset}"
+  local tail_lines=500
+  local max_log_pods=16
+  local log_budget_seconds=300
+  local log_deadline
+  local -a pod_list=()
+  (kubectl describe jobset "$jobset" --request-timeout=30s 2>&1 || true) \
+    | _redact_kubectl_describe_secrets || true
+  kubectl get pods -l "$selector" -o wide --request-timeout=30s || true
+  # Print pod/container status fields without `kubectl describe pods`, which
+  # dumps plaintext container env vars (e.g. HF_TOKEN).
+  kubectl get pods -l "$selector" \
+    -o jsonpath='{range .items[*]}Pod: {.metadata.name} phase={.status.phase} reason={.status.reason} message={.status.message}{"\n"}{range .status.conditions[*]}  condition {.type}={.status} ({.reason}: {.message}){"\n"}{end}{range .status.initContainerStatuses[*]}  initContainer={.name} ready={.ready} restarts={.restartCount} state={.state} lastState={.lastState}{"\n"}{end}{range .status.containerStatuses[*]}  container={.name} ready={.ready} restarts={.restartCount} state={.state} lastState={.lastState}{"\n"}{end}{end}' \
+    --request-timeout=30s || true
+  pods=$( { kubectl get pods -l "$selector" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\n"}{end}' \
+    --request-timeout=30s 2>/dev/null || true; } \
+    | awk -F'\t' '$1 != "" { prio = ($2 == "Failed" ? 0 : ($2 == "Succeeded" ? 2 : 1)); printf "%d\t%s\n", prio, $1 }' \
+    | LC_ALL=C sort -u | cut -f2 || true)
+  # shellcheck disable=SC2016 # Go template variables ($ts, $kind, $name) are literal.
+  local events_tmpl='{{range .items}}{{$ts := ""}}{{with .series}}{{with .lastObservedTime}}{{$ts = .}}{{end}}{{end}}{{if not $ts}}{{with .lastTimestamp}}{{$ts = .}}{{end}}{{end}}{{if not $ts}}{{with .eventTime}}{{$ts = .}}{{end}}{{end}}{{if not $ts}}{{with .metadata}}{{with .creationTimestamp}}{{$ts = .}}{{end}}{{end}}{{end}}{{$kind := ""}}{{$name := ""}}{{with .involvedObject}}{{with .kind}}{{$kind = .}}{{end}}{{with .name}}{{$name = .}}{{end}}{{end}}{{$ts}}{{"\t"}}{{or .type ""}}{{"\t"}}{{or .reason ""}}{{"\t"}}{{$kind}}/{{$name}}{{"\t"}}{{printf "%q" (or .message "")}}{{"\n"}}{{end}}'
+  (kubectl get events --field-selector type!=Normal \
+    -o "go-template=${events_tmpl}" --request-timeout=30s || true) \
+    | _filter_and_sort_jobset_events "$jobset" "$pods" || true
+  while IFS= read -r pod; do
+    [ -n "$pod" ] || continue
+    pod_list+=("$pod")
+  done <<< "$pods"
+  total_pods=${#pod_list[@]}
+  log_deadline=$((SECONDS + log_budget_seconds))
+  for ((i = 0; i < total_pods; i++)); do
+    if (( i >= max_log_pods )); then
+      remaining=$((total_pods - i))
+      echo "Skipping logs for ${remaining} remaining pod(s) (cap: ${max_log_pods})."
+      break
+    fi
+    if (( SECONDS >= log_deadline )); then
+      echo "Reached pod log diagnostics time budget (${log_budget_seconds}s); skipping remaining pods."
+      break
+    fi
+    pod="${pod_list[i]}"
+    echo "=== Logs for pod ${pod} (last ${tail_lines} lines per container) ==="
+    kubectl logs "$pod" --all-containers=true --ignore-errors=true --prefix=true --tail="${tail_lines}" --timestamps=true --request-timeout=30s || true
+  done
+}
+
 _fail_wait_jobset() {
   local jobset="$1" step="$2" msg="$3" uninstall="${4:-false}"
   echo "$msg"
-  kubectl describe jobset "$jobset" || true
-  kubectl get pods -l jobset.sigs.k8s.io/jobset-name="$jobset" -o wide || true
+  dump_jobset_diagnostics "$jobset"
   if [[ "$uninstall" == "true" ]]; then
     uninstall_release "$jobset" || true
   fi
