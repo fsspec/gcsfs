@@ -214,6 +214,39 @@ _CHILD_ONLY_CACHE = {"cb/a": [_CACHED_A_B]}
 _A_OBJECTS = {"a": b"aaaaa", "a/b": b"bbbbbbb"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
+@pytest.mark.parametrize(
+    "operation, transfer",
+    [("_copy", "_cp_file"), ("_mv", "_mv_file"), ("_put", "_put_file")],
+)
+@pytest.mark.parametrize("forbidden", [False, True])
+async def test_transfer_destination_lookup_error(
+    fs_cls, operation, transfer, forbidden
+):
+    fs = _isfile_fs(fs_cls)
+    fs.dircache["cb"] = [_CACHED_A]
+    source = __file__ if operation == "_put" else "cb/a"
+    listing_error = (
+        OSError("Forbidden: listing")
+        if forbidden
+        else TimeoutError("listing timed out")
+    )
+    call = _fake_call({}, listing_error=listing_error)
+    with (
+        mock.patch.object(fs, "_call", new=call),
+        mock.patch.object(fs, transfer) as transfer_file,
+    ):
+        if forbidden:
+            await getattr(fs, operation)(source, "other/destination")
+            transfer_file.assert_awaited_once()
+            assert transfer_file.await_args.args[1] == "other/destination"
+        else:
+            with pytest.raises(TimeoutError, match="listing timed out"):
+                await getattr(fs, operation)(source, "other/destination")
+            transfer_file.assert_not_awaited()
+
+
 @pytest.mark.parametrize("fs_cls", [CoreGCSFileSystem, GCSFileSystem])
 @pytest.mark.parametrize(
     "objects, query, dircache, expected",
