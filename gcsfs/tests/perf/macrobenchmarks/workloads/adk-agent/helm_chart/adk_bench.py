@@ -21,6 +21,7 @@ import json
 import math
 import os
 import random
+import signal
 import sys
 import tempfile
 import time
@@ -808,64 +809,43 @@ class Bench:
         """Check version contiguity and read any latest version not yet verified."""
         await asyncio.gather(*(self._validate_session(s) for s in sessions))
         for user_id, scope in self.user_scopes.items():
-            for filename, saved in scope.versions.items():
-                versions = await self.service.list_versions(
-                    app_name=APP_NAME, user_id=user_id, filename=filename
-                )
-                expected = sorted(saved)
-                self.checks.expect(
-                    None if versions == expected else f"{versions} != {expected}",
-                    f"{user_id}/{filename} final versions",
-                )
-                if expected != list(range(len(expected))):
-                    self.checks.expect(
-                        f"versions {expected} are not contiguous",
-                        f"{user_id}/{filename}",
-                    )
-                latest = scope.latest(filename)
-                if not saved or (latest is not None and latest.verified):
-                    continue
-                part = await self.service.load_artifact(
-                    app_name=APP_NAME, user_id=user_id, filename=filename
-                )
-                self.untimed_read_bytes += part_size(part)
-                self.checks.expect(
-                    await self._verify_part(part, latest),
-                    f"{user_id}/{filename} final latest",
-                )
+            await self._validate_scope(scope, user_id, user_id=user_id)
 
     async def _validate_session(self, state: SessionState) -> None:
-        scope = state.session_scope
+        await self._validate_scope(
+            state.session_scope,
+            state.session_id,
+            user_id=state.user_id,
+            session_id=state.session_id,
+        )
+
+    async def _validate_scope(
+        self, scope: Scope, label: str, **scope_kwargs: str
+    ) -> None:
         for filename, saved in scope.versions.items():
             expected = sorted(saved)
             versions = await self.service.list_versions(
-                app_name=APP_NAME,
-                user_id=state.user_id,
-                session_id=state.session_id,
-                filename=filename,
+                app_name=APP_NAME, filename=filename, **scope_kwargs
             )
             self.checks.expect(
                 None if versions == expected else f"{versions} != {expected}",
-                f"{state.session_id}/{filename} final versions",
+                f"{label}/{filename} final versions",
             )
             if expected != list(range(len(expected))):
                 self.checks.expect(
                     f"versions {expected} are not contiguous",
-                    f"{state.session_id}/{filename}",
+                    f"{label}/{filename}",
                 )
             latest = scope.latest(filename)
             if not saved or (latest is not None and latest.verified):
                 continue
             part = await self.service.load_artifact(
-                app_name=APP_NAME,
-                user_id=state.user_id,
-                session_id=state.session_id,
-                filename=filename,
+                app_name=APP_NAME, filename=filename, **scope_kwargs
             )
             self.untimed_read_bytes += part_size(part)
             self.checks.expect(
                 await self._verify_part(part, latest),
-                f"{state.session_id}/{filename} final latest",
+                f"{label}/{filename} final latest",
             )
 
     async def validate_metadata_and_concurrency(self) -> None:
@@ -1064,7 +1044,12 @@ async def run_scenario(args, scenario: Scenario) -> Dict[str, Any]:
             result["resume_ops"] = resume.get("ops", 0)
             bench.untimed_read_bytes += resume.get("untimed_read_bytes", 0)
             bench.checks.count += resume.get("checks", 0)
-            bench.checks.failures += resume.get("failures", ["resume process failed"])
+            if "failures" in resume:
+                bench.checks.failures += resume["failures"]
+            else:
+                msg = "resume process failed"
+                print(f"VALIDATION FAILURE resume: {msg}", file=sys.stderr)
+                bench.checks.failures.append(msg)
         result["total_s"] = time.perf_counter() - start
         result["window_end"] = datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
@@ -1109,21 +1094,44 @@ async def run_resume_process(args, bench: Bench) -> Dict[str, Any]:
             output,
         ]
         process = await asyncio.create_subprocess_exec(*command)
-        returncode = await process.wait()
+        try:
+            returncode = await process.wait()
+        except BaseException:
+            if process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=5.0)
+                except TimeoutError:
+                    process.kill()
+                    await process.wait()
+            raise
+
+        def _record_failure(message: str) -> str:
+            print(f"VALIDATION FAILURE resume: {message}", file=sys.stderr)
+            return message
+
         if not os.path.exists(output):
             return {
-                "failures": [f"resume process exited {returncode} without a result"]
+                "failures": [
+                    _record_failure(
+                        f"resume process exited {returncode} without a result"
+                    )
+                ]
             }
         try:
             with open(output) as fh:
                 resume = json.load(fh)
         except (OSError, json.JSONDecodeError) as exc:
-            return {"failures": [f"resume process wrote unreadable result ({exc})"]}
+            return {
+                "failures": [
+                    _record_failure(f"resume process wrote unreadable result ({exc})")
+                ]
+            }
         failures = list(resume.get("failures", []))
         if returncode != 0:
-            failures.append(f"resume process exited {returncode}")
+            failures.append(_record_failure(f"resume process exited {returncode}"))
         if "state" not in resume:
-            failures.append("resume process omitted session state")
+            failures.append(_record_failure("resume process omitted session state"))
         resume["failures"] = failures
         return resume
 
@@ -1143,7 +1151,41 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     scenario = SCENARIOS[args.scenario]
-    result = asyncio.run(run_scenario(args, scenario))
+    sigterm_received = False
+
+    async def _run_with_sigterm() -> Dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task(loop)
+        sigterm_registered = False
+        prev_sigterm = None
+        if task is not None and hasattr(signal, "SIGTERM"):
+
+            def _handle_sigterm() -> None:
+                nonlocal sigterm_received
+                if not sigterm_received:
+                    sigterm_received = True
+                    task.cancel()
+
+            try:
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+                sigterm_registered = True
+            except (NotImplementedError, RuntimeError):
+                prev_sigterm = None
+        try:
+            return await run_scenario(args, scenario)
+        finally:
+            if sigterm_registered:
+                loop.remove_signal_handler(signal.SIGTERM)
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+
+    try:
+        result = asyncio.run(_run_with_sigterm())
+    except asyncio.CancelledError:
+        if sigterm_received:
+            return 143
+        raise
     if args.phase == "resume":
         tmp_file = f"{args.result_file}.tmp"
         with open(tmp_file, "w") as fh:

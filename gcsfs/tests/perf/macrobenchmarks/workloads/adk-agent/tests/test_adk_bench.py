@@ -9,40 +9,60 @@ fails in CI.
 import asyncio
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
-import fsspec
 import pytest
 
 from gcsfs.tests.perf._common.test_imports import import_optional
+from gcsfs.tests.utils import is_real_gcs
 
 import_optional("google.adk")
+import_optional("google.adk.integrations.fsspec")
+import_optional("google.genai")
 
 HELM_CHART_DIR = Path(__file__).resolve().parents[1] / "helm_chart"
-MICROBENCH_DIR = Path(__file__).resolve().parents[4] / "microbenchmarks"
 REPO_ROOT = Path(__file__).resolve().parents[7]
 METRICS_DIR = REPO_ROOT / "cloudbuild" / "macrobenchmarks"
-for _extra_path in (HELM_CHART_DIR, MICROBENCH_DIR, METRICS_DIR):
-    if str(_extra_path) not in sys.path:
-        sys.path.insert(0, str(_extra_path))
+_added_paths = [
+    str(_p) for _p in (HELM_CHART_DIR, METRICS_DIR) if str(_p) not in sys.path
+]
+for _p in _added_paths:
+    sys.path.insert(0, _p)
+try:
+    import adk_bench  # noqa: E402
 
-import adk_bench  # noqa: E402
-from google.adk.artifacts.in_memory_artifact_service import (  # noqa: E402
-    InMemoryArtifactService,
-)
-from google.adk.integrations.fsspec import FsspecArtifactService  # noqa: E402
-from google.genai import types  # noqa: E402
-from metrics.parsers import adk as adk_parser  # noqa: E402
-from metrics.parsers.common import LogEntry  # noqa: E402
+    # Pre-load request_counter because adk_bench.Bench.probe imports it lazily.
+    import request_counter  # noqa: E402, F401
+    from google.adk.artifacts.in_memory_artifact_service import (  # noqa: E402
+        InMemoryArtifactService,
+    )
+    from google.adk.integrations.fsspec import FsspecArtifactService  # noqa: E402
+    from google.genai import types  # noqa: E402
+    from metrics.parsers import adk as adk_parser  # noqa: E402
+    from metrics.parsers.common import LogEntry  # noqa: E402
+finally:
+    for _p in _added_paths:
+        if _p in sys.path:
+            sys.path.remove(_p)
 
 
 class CorruptingService(InMemoryArtifactService):
-    """Flips one byte of every inline payload it returns."""
+    """Flips one byte of every (or only user-scoped) inline payload it returns."""
+
+    def __init__(self, *, user_only: bool = False):
+        super().__init__()
+        self._user_only = user_only
 
     async def load_artifact(self, **kwargs):
         part = await super().load_artifact(**kwargs)
-        if part is not None and part.inline_data is not None and part.inline_data.data:
+        if (
+            (not self._user_only or kwargs.get("session_id") is None)
+            and part is not None
+            and part.inline_data is not None
+            and part.inline_data.data
+        ):
             data = bytearray(part.inline_data.data)
             data[0] ^= 0xFF
             part = part.model_copy(deep=True)
@@ -106,16 +126,31 @@ def in_memory(monkeypatch, tmp_path):
     return store
 
 
-def _run(scenario, capsys):
+def _run(scenario, capsys, *, run_tag="t1"):
     code = adk_bench.main(
-        ["--scenario", scenario, "--base-url", "memory://bench", "--run-tag", "t1"]
+        ["--scenario", scenario, "--base-url", "memory://bench", "--run-tag", run_tag]
     )
-    return code, capsys.readouterr().out.splitlines()
+    captured = capsys.readouterr()
+    return code, captured.out.splitlines(), captured.err
+
+
+def _parse(lines):
+    return adk_parser.parse_entries(
+        LogEntry(timestamp=0.0, message=line) for line in lines
+    )
+
+
+def _assert_validation_failed(code, lines, err, *expected_substrings):
+    assert code == 1
+    (workload,) = [line for line in lines if line.startswith("Artifact Workload")]
+    assert not workload.endswith("Failures: 0")
+    for substring in expected_substrings:
+        assert substring in err, err
 
 
 @pytest.mark.parametrize("scenario", sorted(adk_bench.SCENARIOS))
 def test_scenarios_pass_validation(in_memory, capsys, scenario):
-    code, lines = _run(scenario, capsys)
+    code, lines, _ = _run(scenario, capsys)
 
     assert code == 0, "\n".join(lines[-20:])
     op_lines = [line for line in lines if line.startswith("Artifact Op")]
@@ -126,10 +161,10 @@ def test_scenarios_pass_validation(in_memory, capsys, scenario):
     )
     (workload,) = [line for line in lines if line.startswith("Artifact Workload")]
     assert workload.endswith("Failures: 0")
+    if scenario == "hitl-handoff":
+        assert "Cold First Op: N/A" not in workload
     # The scrape parser reads every line the driver printed.
-    parsed = adk_parser.parse_entries(
-        LogEntry(timestamp=0.0, message=line) for line in lines
-    )
+    parsed = _parse(lines)
     assert len(parsed.artifact_op_metrics) == len(op_lines)
     assert len(parsed.artifact_probe_metrics) == len(adk_bench.OPS)
     (row,) = parsed.artifact_workload_metrics
@@ -138,21 +173,11 @@ def test_scenarios_pass_validation(in_memory, capsys, scenario):
     assert row.validation_failures == 0
 
 
-def test_hitl_reports_the_resume_process_cold_op(in_memory, capsys):
-    _, lines = _run("hitl-handoff", capsys)
-
-    (workload,) = [line for line in lines if line.startswith("Artifact Workload")]
-    assert "Cold First Op: N/A" not in workload
-
-
 def test_corrupted_payloads_fail_validation(in_memory, capsys):
     in_memory["service"] = CorruptingService()
-
-    code, lines = _run("genmedia-pipeline", capsys)
-
-    assert code == 1
-    (workload,) = [line for line in lines if line.startswith("Artifact Workload")]
-    assert not workload.endswith("Failures: 0")
+    _assert_validation_failed(
+        *_run("genmedia-pipeline", capsys), "payload sha256 mismatch"
+    )
 
 
 def test_payloads_are_deterministic_and_typed():
@@ -209,8 +234,10 @@ def test_bench_names_and_times_ops(capsys):
         await bench.get_artifact_version(state, "f.md", 0)
         await bench.delete(state, "f.md")
 
-    asyncio.run(calls())
-    bench.close()
+    try:
+        asyncio.run(calls())
+    finally:
+        bench.close()
 
     lines = capsys.readouterr().out.splitlines()
     assert [line.split("Op: ")[1].split(" :")[0] for line in lines] == list(
@@ -221,23 +248,12 @@ def test_bench_names_and_times_ops(capsys):
 
 
 def test_seed_is_independent_of_run_tag(in_memory, capsys):
-    code_a = adk_bench.main(
-        ["--scenario", "hitl-handoff", "--base-url", "memory://bench", "--run-tag", "a"]
-    )
-    lines_a = capsys.readouterr().out.splitlines()
+    code_a, lines_a, _ = _run("hitl-handoff", capsys, run_tag="a")
     in_memory["service"] = InMemoryArtifactService()
-    code_b = adk_bench.main(
-        ["--scenario", "hitl-handoff", "--base-url", "memory://bench", "--run-tag", "b"]
-    )
-    lines_b = capsys.readouterr().out.splitlines()
+    code_b, lines_b, _ = _run("hitl-handoff", capsys, run_tag="b")
 
     assert code_a == 0 and code_b == 0
-    parsed_a = adk_parser.parse_entries(
-        LogEntry(timestamp=0.0, message=line) for line in lines_a
-    )
-    parsed_b = adk_parser.parse_entries(
-        LogEntry(timestamp=0.0, message=line) for line in lines_b
-    )
+    parsed_a, parsed_b = _parse(lines_a), _parse(lines_b)
     assert sorted((m.op, m.bytes) for m in parsed_a.artifact_op_metrics) == sorted(
         (m.op, m.bytes) for m in parsed_b.artifact_op_metrics
     )
@@ -269,38 +285,25 @@ def test_rewind_handles_missing_historical_version_without_aborting():
         await bench.rewind(state, snapshot)
         await bench.validate_final_state([state])
 
-    asyncio.run(calls())
-    bench.close()
+    try:
+        asyncio.run(calls())
+    finally:
+        bench.close()
 
     assert len(bench.checks.failures) == 1
     assert "load returned None" in bench.checks.failures[0]
 
 
 def test_corrupted_user_artifact_fails_final_validation(in_memory, capsys):
-    class CorruptUserOnlyService(InMemoryArtifactService):
-        async def load_artifact(self, **kwargs):
-            part = await super().load_artifact(**kwargs)
-            if (
-                kwargs.get("session_id") is None
-                and part is not None
-                and part.inline_data is not None
-                and part.inline_data.data
-            ):
-                data = bytearray(part.inline_data.data)
-                data[0] ^= 0xFF
-                part = part.model_copy(deep=True)
-                part.inline_data.data = bytes(data)
-            return part
-
-    in_memory["service"] = CorruptUserOnlyService()
-
-    code, lines = _run("hitl-handoff", capsys)
-
-    assert code == 1
-    (workload,) = [line for line in lines if line.startswith("Artifact Workload")]
-    assert not workload.endswith("Failures: 0")
+    in_memory["service"] = CorruptingService(user_only=True)
+    _assert_validation_failed(
+        *_run("hitl-handoff", capsys), "payload sha256 mismatch", "final latest"
+    )
 
 
+@pytest.mark.skipif(
+    is_real_gcs(), reason="Emulator integration test; skipped on real GCS."
+)
 def test_driver_runs_against_fsspec_artifact_service_and_gcsfs(
     gcs_factory, flat_bucket, monkeypatch, capsys
 ):
@@ -337,9 +340,7 @@ def test_driver_runs_against_fsspec_artifact_service_and_gcsfs(
     lines = capsys.readouterr().out.splitlines()
 
     assert code == 0, "\n".join(lines[-20:])
-    parsed = adk_parser.parse_entries(
-        LogEntry(timestamp=0.0, message=line) for line in lines
-    )
+    parsed = _parse(lines)
     assert any(m.op == "list_versions" for m in parsed.artifact_op_metrics)
     assert any(m.op == "save" and m.bytes == 0 for m in parsed.artifact_op_metrics)
     probes = {p.op: p.requests_per_op for p in parsed.artifact_probe_metrics}
@@ -349,6 +350,9 @@ def test_driver_runs_against_fsspec_artifact_service_and_gcsfs(
     assert workload.validation_failures == 0
 
 
+@pytest.mark.skipif(
+    is_real_gcs(), reason="Emulator integration test; skipped on real GCS."
+)
 def test_hitl_handoff_runs_real_resume_subprocess(
     docker_gcs, gcs_factory, flat_bucket, monkeypatch
 ):
@@ -358,17 +362,17 @@ def test_hitl_handoff_runs_real_resume_subprocess(
     monkeypatch.setenv("STORAGE_EMULATOR_HOST", docker_gcs)
     monkeypatch.setenv("FSSPEC_GCS", json.dumps(emulator_opts))
     monkeypatch.setenv("FSSPEC_GS", json.dumps(emulator_opts))
-    monkeypatch.setitem(fsspec.config.conf, "gcs", emulator_opts)
-    monkeypatch.setitem(fsspec.config.conf, "gs", emulator_opts)
     monkeypatch.setenv(
         "PYTHONPATH",
         os.pathsep.join(
-            [
-                str(REPO_ROOT),
-                str(HELM_CHART_DIR),
-                str(MICROBENCH_DIR),
-                os.environ.get("PYTHONPATH", ""),
-            ]
+            filter(
+                None,
+                [
+                    str(REPO_ROOT),
+                    str(HELM_CHART_DIR),
+                    os.environ.get("PYTHONPATH", ""),
+                ],
+            )
         ),
     )
     args = adk_bench.parse_args(
@@ -430,7 +434,7 @@ def test_hitl_handoff_runs_real_resume_subprocess(
     assert bench.checks.failures == []
 
 
-def test_run_resume_process_reports_nonzero_exit_and_corrupt_json(monkeypatch):
+def test_run_resume_process_reports_nonzero_exit_and_corrupt_json(monkeypatch, capsys):
     bench = adk_bench.Bench(
         InMemoryArtifactService(),
         adk_bench.SCENARIOS["hitl-handoff"],
@@ -453,20 +457,80 @@ def test_run_resume_process_reports_nonzero_exit_and_corrupt_json(monkeypatch):
         Path(result_file).write_text(json.dumps({"failures": []}))
         return StubProc(2)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", nonzero_with_result)
-    resume = asyncio.run(adk_bench.run_resume_process(args, bench))
-    assert any("exited 2" in f for f in resume["failures"])
-    assert any("omitted session state" in f for f in resume["failures"])
+    try:
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", nonzero_with_result)
+        resume = asyncio.run(adk_bench.run_resume_process(args, bench))
+        err = capsys.readouterr().err
+        assert any("exited 2" in f for f in resume["failures"])
+        assert any("omitted session state" in f for f in resume["failures"])
+        assert "VALIDATION FAILURE resume: resume process exited 2" in err
+        assert "VALIDATION FAILURE resume: resume process omitted session state" in err
 
-    async def corrupt_result(*command):
-        result_file = command[command.index("--result-file") + 1]
-        Path(result_file).write_text("{truncated")
-        return StubProc(0)
+        async def corrupt_result(*command):
+            result_file = command[command.index("--result-file") + 1]
+            Path(result_file).write_text("{truncated")
+            return StubProc(0)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", corrupt_result)
-    resume_corrupt = asyncio.run(adk_bench.run_resume_process(args, bench))
-    assert any("unreadable result" in f for f in resume_corrupt["failures"])
-    bench.close()
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", corrupt_result)
+        resume_corrupt = asyncio.run(adk_bench.run_resume_process(args, bench))
+        err_corrupt = capsys.readouterr().err
+        assert any("unreadable result" in f for f in resume_corrupt["failures"])
+        assert (
+            "VALIDATION FAILURE resume: resume process wrote unreadable result"
+            in err_corrupt
+        )
+    finally:
+        bench.close()
+
+
+def test_run_resume_process_kills_subprocess_when_terminate_times_out(monkeypatch):
+    bench = adk_bench.Bench(
+        InMemoryArtifactService(),
+        adk_bench.SCENARIOS["hitl-handoff"],
+        seed="42",
+        uri_scheme="memory",
+    )
+    args = adk_bench.parse_args(
+        ["--scenario", "hitl-handoff", "--base-url", "memory://b", "--run-tag", "t"]
+    )
+    state = {"terminated": False, "killed": False, "waits": 0}
+
+    class StubbornProc:
+        def __init__(self):
+            self.returncode = None
+
+        async def wait(self):
+            state["waits"] += 1
+            if state["waits"] == 1:
+                raise asyncio.CancelledError
+            assert state["killed"]
+            return self.returncode
+
+        def terminate(self):
+            state["terminated"] = True
+
+        def kill(self):
+            state["killed"] = True
+            self.returncode = -9
+
+    async def fake_spawn(*command):
+        del command
+        return StubbornProc()
+
+    async def immediate_timeout(awaitable, timeout):
+        assert timeout == 5.0
+        awaitable.close()
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(asyncio, "wait_for", immediate_timeout)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(adk_bench.run_resume_process(args, bench))
+    finally:
+        bench.close()
+
+    assert state == {"terminated": True, "killed": True, "waits": 2}
 
 
 def test_duplicate_and_gapped_save_versions_fail_validation(in_memory, capsys):
@@ -485,10 +549,7 @@ def test_duplicate_and_gapped_save_versions_fail_validation(in_memory, capsys):
             return version
 
     in_memory["service"] = DuplicateUserVersionService()
-    code, lines = _run("hitl-handoff", capsys)
-    assert code == 1
-    (workload,) = [line for line in lines if line.startswith("Artifact Workload")]
-    assert not workload.endswith("Failures: 0")
+    _assert_validation_failed(*_run("hitl-handoff", capsys), "duplicate version")
 
     class GappedSessionVersionService(InMemoryArtifactService):
         async def save_artifact(self, **kwargs):
@@ -498,12 +559,7 @@ def test_duplicate_and_gapped_save_versions_fail_validation(in_memory, capsys):
             return version
 
     in_memory["service"] = GappedSessionVersionService()
-    code_gap, lines_gap = _run("iterative-workspace", capsys)
-    assert code_gap == 1
-    (workload_gap,) = [
-        line for line in lines_gap if line.startswith("Artifact Workload")
-    ]
-    assert not workload_gap.endswith("Failures: 0")
+    _assert_validation_failed(*_run("iterative-workspace", capsys), "!= expected")
 
 
 def test_hitl_resume_does_not_serialize_other_sessions_behind_session0_think(
@@ -524,10 +580,12 @@ def test_hitl_resume_does_not_serialize_other_sessions_behind_session0_think(
     async def seed_uploads():
         await asyncio.gather(*(upload.hitl_upload_session(s) for s in states))
 
-    asyncio.run(seed_uploads())
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps(adk_bench.state_to_json(upload)))
-    upload.close()
+    try:
+        asyncio.run(seed_uploads())
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text(json.dumps(adk_bench.state_to_json(upload)))
+    finally:
+        upload.close()
 
     orig_list_keys = adk_bench.Bench.list_keys
 
@@ -567,3 +625,112 @@ def test_hitl_resume_does_not_serialize_other_sessions_behind_session0_think(
         idx for idx, item in enumerate(events) if item[0] == "think_end"
     )
     assert s1_list_idx < first_think_end_idx
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGTERM"), reason="requires SIGTERM")
+def test_sigterm_cancels_run_cleans_resume_subprocess_and_exits_143(monkeypatch):
+    monkeypatch.setattr(
+        adk_bench, "build_service", lambda base_url: InMemoryArtifactService()
+    )
+    monkeypatch.setattr(
+        adk_bench,
+        "SCENARIOS",
+        {
+            "hitl-handoff": adk_bench.Scenario(
+                sessions=1, turns=1, think_time_s=0.0, users=1, files_min=1, files_max=1
+            )
+        },
+    )
+    monkeypatch.setattr(adk_bench, "KIB", 16)
+    monkeypatch.setattr(adk_bench, "CONCURRENT_SAVES", 1)
+    monkeypatch.setattr(adk_bench, "MIB", 16 * 1024)
+
+    def prior_handler(signum, frame):
+        del signum, frame
+
+    state = {"tmp_dir": None, "terminated": False, "killed": False}
+
+    class StubProc:
+        def __init__(self):
+            self.returncode = None
+            self._done = asyncio.Event()
+            self._signaled = False
+
+        async def wait(self):
+            if not self._signaled:
+                self._signaled = True
+                assert signal.getsignal(signal.SIGTERM) is not prior_handler
+                os.kill(os.getpid(), signal.SIGTERM)
+            await self._done.wait()
+            return self.returncode
+
+        def terminate(self):
+            state["terminated"] = True
+            self.returncode = -signal.SIGTERM
+            self._done.set()
+
+        def kill(self):
+            state["killed"] = True
+            self.returncode = -signal.SIGKILL
+            self._done.set()
+
+    async def fake_spawn(*command):
+        manifest = Path(command[command.index("--manifest") + 1])
+        state["tmp_dir"] = manifest.parent
+        assert state["tmp_dir"].is_dir()
+        return StubProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    original_handler = signal.signal(signal.SIGTERM, prior_handler)
+    try:
+        code = adk_bench.main(
+            [
+                "--scenario",
+                "hitl-handoff",
+                "--base-url",
+                "memory://bench",
+                "--run-tag",
+                "t",
+            ]
+        )
+        assert signal.getsignal(signal.SIGTERM) is prior_handler
+    finally:
+        if original_handler is not None:
+            signal.signal(signal.SIGTERM, original_handler)
+    assert code == 143
+    assert state["terminated"] is True
+    assert state["killed"] is False
+    assert state["tmp_dir"] is not None and not state["tmp_dir"].exists()
+
+
+def test_main_reraises_non_sigterm_cancelled_error(monkeypatch):
+    async def cancel_run(args, scenario):
+        del args, scenario
+        raise asyncio.CancelledError
+
+    def prior_handler(signum, frame):
+        del signum, frame
+
+    monkeypatch.setattr(adk_bench, "run_scenario", cancel_run)
+    original_handler = (
+        signal.signal(signal.SIGTERM, prior_handler)
+        if hasattr(signal, "SIGTERM")
+        else None
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            adk_bench.main(
+                [
+                    "--scenario",
+                    "hitl-handoff",
+                    "--base-url",
+                    "memory://bench",
+                    "--run-tag",
+                    "t",
+                ]
+            )
+        if hasattr(signal, "SIGTERM"):
+            assert signal.getsignal(signal.SIGTERM) is prior_handler
+    finally:
+        if original_handler is not None:
+            signal.signal(signal.SIGTERM, original_handler)
