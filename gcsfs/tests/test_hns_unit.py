@@ -5292,3 +5292,31 @@ def test_classify_layout_error_unverified_client_cert(error, expected):
         )
         is _LayoutLookupOutcome[expected]
     )
+
+
+def test_mkdir_cache_update_keeps_leading_slash_of_object_key():
+    """In ``bucket//a/b`` the key is ``/a/b``, and its parent's key is ``/a``."""
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    fs.dircache["bucket//a"] = []
+    fs.dircache["bucket/"] = []
+
+    fs._update_dircache_after_mkdir("bucket//a/b", create_parents=True)
+
+    assert [(e["name"], e["Key"]) for e in fs.dircache["bucket//a"]] == [
+        ("bucket//a/b", "/a/b")
+    ]
+    assert [(e["name"], e["Key"]) for e in fs.dircache["bucket/"]] == [
+        ("bucket//a", "/a")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_rmdir", "_rm_file"])
+@pytest.mark.parametrize("path", ["bucket", "/bucket"])
+async def test_delete_bucket_ignores_leading_slash(method, path):
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+
+    with mock.patch.object(fs, "_call", new_callable=mock.AsyncMock) as mock_call:
+        await getattr(fs, method)(path)
+
+    mock_call.assert_awaited_once_with("DELETE", "b/{}", "bucket", json_out=False)

@@ -85,3 +85,15 @@ def test_split_path_preserves_object_key(protocol, key, expected_key, generation
     assert GCSFileSystem._split_path(
         f"{protocol}bucket/{key}", version_aware=False
     ) == ("bucket", key, None)
+
+
+@pytest.mark.parametrize(
+    "path", ["bucket/dir//f", "/bucket/dir//f", "gs:///bucket/dir//f"]
+)
+def test_strip_protocol_leading_slash(path):
+    assert GCSFileSystem._strip_protocol(path) == "bucket/dir//f"
+
+
+@pytest.mark.parametrize("path", ["", "/", "gs://", "gs:///"])
+def test_strip_protocol_root(path):
+    assert GCSFileSystem._strip_protocol(path) == ""

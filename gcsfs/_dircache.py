@@ -161,7 +161,7 @@ class HnsDirCacheUpdater(DirCacheUpdater):
             if not create_parents:
                 break
             cur_path = parent_path
-            cur_key = self._parent(cur_key)
+            cur_key = cur_key.rpartition("/")[0]
 
     def _update_dircache_after_rename(self, path1, path2):
         """

@@ -696,6 +696,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 path = path[len(protocol) + 3 :]
             elif path.startswith(protocol + "::"):
                 path = path[len(protocol) + 2 :]
+        # Like ``_split_path``, ignore leading slashes, so that listings are looked
+        # up, cached and invalidated under the "bucket/key" names they contain.
+        path = path.lstrip("/")
         # use of root_marker to make minimum required path, e.g., "/"
         return path or cls.root_marker
 
@@ -847,6 +850,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     async def _get_object(self, path, generation=None):
         """Return object information at the given path."""
+        path = self._strip_protocol(path)
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
 
@@ -900,22 +904,29 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         return self._process_object(bucket, res)
 
     async def _list_objects(self, path, prefix="", versions=False, **kwargs):
+        path = self._strip_protocol(path).rstrip("/")
         bucket, key, generation = self.split_path(path)
-        path = path.rstrip("/")
+        versions = versions or generation is not None
 
         # NOTE: the inventory report logic is experimental.
         inventory_report_info = kwargs.get("inventory_report_info", None)
 
         max_results = kwargs.get("max_results")
+        custom_params = kwargs.get("delimiter", "/") != "/" or any(
+            name in _VALID_LIST_PARAMS and name != "delimiter" and value is not None
+            for name, value in kwargs.items()
+        )
 
         # The directory cache holds complete listings of live objects only. A
         # version listing can include multiple generations of a name or even
         # deleted objects, and prefix/max_results ask for part of a listing.
+        # Other API parameters, such as delimiter or pageToken, change it as well.
         if (
             not versions
             and not inventory_report_info
             and not prefix
             and not max_results
+            and not custom_params
         ):
             try:
                 clisting = self._ls_from_cache(path)
@@ -960,7 +971,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
         # Don't cache prefixed/partial listings, in addition to
         # not using the inventory report service to do listing directly.
-        if not versions and not prefix and not use_snapshot_listing and not max_results:
+        if (
+            not versions
+            and not prefix
+            and not use_snapshot_listing
+            and not max_results
+            and not custom_params
+        ):
             self.dircache[path] = out
         return out
 
