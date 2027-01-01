@@ -10,17 +10,24 @@ import itertools
 import json
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
 import textwrap
 import time
 import tomllib
+from pathlib import Path
 
 import pytest
-import yaml
 
+from gcsfs.tests.perf._common.cloudbuild_helpers import (
+    clean_env,
+    install_bin,
+    load_yaml,
+    render_cloudbuild,
+    write_argv_logger,
+    write_env_file,
+)
 from gcsfs.tests.perf.subsystembenchmarks import run
 
 # group -> (configurator class, uses PyTorch DataLoader workers)
@@ -52,9 +59,7 @@ def test_ci_config_yields_one_lifecycle_case(group, monkeypatch):
         assert case.num_workers >= 1
 
 
-_REPO_ROOT = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "..")
-)
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 _RUN_CI = os.path.join(
     _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-ci.sh"
 )
@@ -611,8 +616,7 @@ def _wait_until_gone(pids, timeout_s=10):
 
 
 def _cloudbuild_step_script(step_id):
-    with open(_CLOUDBUILD) as f:
-        steps = yaml.safe_load(f)["steps"]
+    steps = load_yaml(_CLOUDBUILD)["steps"]
     (step,) = [s for s in steps if s["id"] == step_id]
     return step["args"][-1]
 
@@ -620,22 +624,21 @@ def _cloudbuild_step_script(step_id):
 def _init_variables(tmp_path, **subs):
     """Runs the init-variables step and returns the build_vars.env it writes."""
     env_file = tmp_path / "build_vars.env"
-    script = (
-        _cloudbuild_step_script("init-variables")
-        .replace("$$", "$")
-        .replace("/workspace/build_vars.env", str(env_file))
+    script = render_cloudbuild(_cloudbuild_step_script("init-variables")).replace(
+        "/workspace/build_vars.env", str(env_file)
     )
-    env = {
-        "PATH": os.environ["PATH"],
-        "BUILD_ID": "62b31d50-92de-4aa3-9095-82ada77a76b6",
-        "BRANCH_NAME": "feat/x",
-        "_INFRA_PREFIX": "gcsfs-ci-ssb",
-        "_ZONE": "us-central1-b",
-        "_MACHINE_TYPE": "c4-highmem-96",
-        "_BUCKET_TYPE": "regional",
-        "_MODE": "nightly",
-        **subs,
-    }
+    env = clean_env(
+        **{
+            "BUILD_ID": "62b31d50-92de-4aa3-9095-82ada77a76b6",
+            "BRANCH_NAME": "feat/x",
+            "_INFRA_PREFIX": "gcsfs-ci-ssb",
+            "_ZONE": "us-central1-b",
+            "_MACHINE_TYPE": "c4-highmem-96",
+            "_BUCKET_TYPE": "regional",
+            "_MODE": "nightly",
+            **subs,
+        }
+    )
     proc = subprocess.run(
         ["bash", "-c", script], env=env, capture_output=True, text=True
     )
@@ -662,7 +665,7 @@ def test_cloudbuild_nightly_mode_names_and_checks_the_bucket_type(tmp_path):
 
 
 def test_cloudbuild_declares_parallel_upload_substitution():
-    cb = yaml.safe_load(_cloudbuild_yaml())
+    cb = load_yaml(_CLOUDBUILD)
     assert cb["substitutions"]["_PARALLEL_UPLOAD"] == ""
     (step,) = [s for s in cb["steps"] if s["id"] == "init-variables"]
     assert "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}" in step["env"]
@@ -714,11 +717,10 @@ def test_run_benchmarks_passes_parallel_upload_only_when_set(tmp_path, value):
     home = tmp_path / "home"
     activate = home / "gcsfs" / "env" / "bin" / "activate"
     activate.parent.mkdir(parents=True)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     argv_log = tmp_path / "python_argv"
-    (bin_dir / "python").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {argv_log}\n')
-    (bin_dir / "python").chmod(0o755)
+    bin_dir = install_bin(
+        tmp_path, "python", f'#!/bin/sh\nprintf "%s\\n" "$@" > {argv_log}\n'
+    )
     activate.write_text(f'export PATH="{bin_dir}:$PATH"\n')
     build_vars = {
         "GROUP": "checkpointing/pytorch_lightning",
@@ -732,16 +734,14 @@ def test_run_benchmarks_passes_parallel_upload_only_when_set(tmp_path, value):
         "MODEL_ID": "",
         "PARALLEL_UPLOAD": value,
     }
-    (home / "ssb_cloudbuild.env").write_text(
-        "".join(f"export {k}={shlex.quote(v)}\n" for k, v in build_vars.items())
-    )
+    write_env_file(home / "ssb_cloudbuild.env", build_vars)
     script = os.path.join(
         _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-benchmarks.sh"
     )
 
     subprocess.run(
         ["bash", script],
-        env={"HOME": str(home), "PATH": os.environ["PATH"]},
+        env=clean_env(HOME=str(home)),
         check=True,
         capture_output=True,
     )
@@ -768,32 +768,17 @@ def _run_step_with_fake_gcloud(tmp_path, step_id, build_vars, gcloud_body=""):
     The step must succeed. Returns the gcloud calls in order.
     """
     workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "build_vars.env").write_text(
-        "".join(f"export {k}={v}\n" for k, v in build_vars.items())
-    )
+    write_env_file(workspace / "build_vars.env", build_vars)
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     calls = tmp_path / "gcloud_calls"
     calls.touch()
-    (bin_dir / "gcloud").write_text(
-        f'#!/bin/bash\nGCLOUD_CALLS={calls}\necho "$*" >> "$GCLOUD_CALLS"\n'
-        f"{gcloud_body}\n"
+    write_argv_logger(bin_dir, "gcloud", calls, extra_body=gcloud_body)
+    install_bin(tmp_path, "sleep", "")
+    subs = {"PROJECT_ID": "proj", "_INFRA_PREFIX": "gcsfs-ci-ssb"}
+    script = render_cloudbuild(_cloudbuild_step_script(step_id), subs).replace(
+        "/workspace/", f"{workspace}/"
     )
-    (bin_dir / "gcloud").chmod(0o755)
-    (bin_dir / "sleep").write_text("#!/bin/sh\n")
-    (bin_dir / "sleep").chmod(0o755)
-    script = (
-        _cloudbuild_step_script(step_id)
-        .replace("$$", "$")
-        .replace("/workspace/", f"{workspace}/")
-    )
-    env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        # Cloud Build substitutions, which bash sees as plain variables here.
-        "PROJECT_ID": "proj",
-        "_INFRA_PREFIX": "gcsfs-ci-ssb",
-    }
+    env = clean_env(PATH=f"{bin_dir}:{os.environ['PATH']}")
     proc = subprocess.run(
         ["bash", "-c", script], env=env, capture_output=True, text=True
     )
@@ -844,7 +829,7 @@ def test_cloudbuild_disables_rcu_caches_before_removing_their_bucket(tmp_path, s
 
 
 def test_cloudbuild_run_source_defaults_to_manual_and_rejects_unknown_values(tmp_path):
-    cb = yaml.safe_load(_cloudbuild_yaml())
+    cb = load_yaml(_CLOUDBUILD)
     assert cb["substitutions"]["_RUN_SOURCE"] == "manual"
     (init_step,) = [s for s in cb["steps"] if s["id"] == "init-variables"]
     assert "_RUN_SOURCE=${_RUN_SOURCE}" in init_step["env"]
@@ -878,20 +863,22 @@ def test_upload_results_keeps_ci_and_manual_artifacts_out_of_bigquery_ingestion(
     # The ingestion external table reads gs://<prefix>-run-results/subsystembenchmarks/*.csv.
     home = tmp_path / "home"
     (home / "gcsfs/gcsfs/tests/perf/subsystembenchmarks/__run__/ci").mkdir(parents=True)
-    run_source_line = f"export RUN_SOURCE={run_source}\n" if run_source else ""
-    (home / "ssb_cloudbuild.env").write_text(
-        f"export MODE={mode}\n{run_source_line}export RESULTS_BUCKET=b-run-results\n"
-        "export BRANCH_NAME=main\nexport RUN_ID=build-1\n"
-    )
+    env_vars = {
+        "MODE": mode,
+        "RESULTS_BUCKET": "b-run-results",
+        "BRANCH_NAME": "main",
+        "RUN_ID": "build-1",
+    }
+    if run_source:
+        env_vars["RUN_SOURCE"] = run_source
+    write_env_file(home / "ssb_cloudbuild.env", env_vars)
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     calls = tmp_path / "gcloud_calls"
-    (bin_dir / "gcloud").write_text(f'#!/bin/sh\necho "$@" >> {calls}\n')
-    (bin_dir / "gcloud").chmod(0o755)
+    write_argv_logger(bin_dir, "gcloud", calls)
     script = os.path.join(
         _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "upload-results.sh"
     )
-    env = {"HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    env = clean_env(HOME=str(home), PATH=f"{bin_dir}:{os.environ['PATH']}")
 
     subprocess.run(["bash", script], env=env, check=True, capture_output=True)
 
@@ -915,7 +902,7 @@ def test_upload_results_keeps_ci_and_manual_artifacts_out_of_bigquery_ingestion(
 
 
 def test_cloudbuild_default_model_id_is_empty():
-    subs = yaml.safe_load(_cloudbuild_yaml())["substitutions"]
+    subs = load_yaml(_CLOUDBUILD)["substitutions"]
     assert subs["_MODEL_ID"] == ""
 
 
@@ -932,20 +919,20 @@ def test_setup_stages_model_for_legacy_checkpoint_groups_only(tmp_path):
         1,
     )[1].split('\nread -r -a REQUIREMENT_SPECS <<< "$REQUIREMENTS_OVERRIDE"', 1)[0]
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     calls = tmp_path / "gcloud_calls"
-    (bin_dir / "curl").write_text(
-        "#!/bin/sh\ntouch google-cloud-cli-linux-x86_64.tar.gz\n"
+    install_bin(
+        tmp_path,
+        "curl",
+        "#!/bin/sh\ntouch google-cloud-cli-linux-x86_64.tar.gz\n",
     )
-    (bin_dir / "curl").chmod(0o755)
-    (bin_dir / "tar").write_text(
+    bin_dir = install_bin(
+        tmp_path,
+        "tar",
         "#!/bin/sh\n"
         "mkdir -p google-cloud-sdk/bin\n"
         f'printf "#!/bin/sh\\necho \\"\\$@\\" >> {calls}\\n" > google-cloud-sdk/bin/gcloud\n'
-        "chmod 0755 google-cloud-sdk/bin/gcloud\n"
+        "chmod 0755 google-cloud-sdk/bin/gcloud\n",
     )
-    (bin_dir / "tar").chmod(0o755)
 
     py_bin = os.path.dirname(sys.executable)
     env_path = f"{bin_dir}:{py_bin}:{os.environ['PATH']}"
@@ -1062,9 +1049,7 @@ _GITHUB_CI = os.path.join(_REPO_ROOT, ".github", "workflows", "ci.yml")
 
 
 def _github_ci_job(job_name):
-    with open(_GITHUB_CI) as f:
-        workflow = yaml.safe_load(f)
-    return workflow["jobs"][job_name]
+    return load_yaml(_GITHUB_CI)["jobs"][job_name]
 
 
 def _expected_ci_requirements():
@@ -1118,31 +1103,13 @@ def test_ci_installs_every_group_requirements(tmp_path):
     subprocess.run(["bash", "-n"], input=install_script, text=True, check=True)
 
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     calls_file = tmp_path / "pip_calls.jsonl"
     calls_file.touch()
 
-    fake_python = bin_dir / "python"
-    fake_python.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
-        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-    )
-    fake_python.chmod(0o755)
-    fake_pip = bin_dir / "pip"
-    fake_pip.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
-        '    f.write(json.dumps(["-m", "pip", *sys.argv[1:]]) + "\\n")\n'
-    )
-    fake_pip.chmod(0o755)
+    write_argv_logger(bin_dir, "python", calls_file, jsonl=True)
+    write_argv_logger(bin_dir, "pip", calls_file, jsonl=True, prefix=("-m", "pip"))
 
-    env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "PIP_CALLS": str(calls_file),
-    }
+    env = clean_env(PATH=f"{bin_dir}:{os.environ['PATH']}")
     subprocess.run(
         ["bash", "-eo", "pipefail", "-c", install_script],
         cwd=_REPO_ROOT,
@@ -1248,21 +1215,10 @@ def test_ci_runs_common_and_subsystem_tests(tmp_path):
     registered_markers = {entry.split(":", 1)[0].strip() for entry in markers}
 
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     calls_file = tmp_path / "pytest_calls.jsonl"
     calls_file.touch()
-    fake_pytest = bin_dir / "pytest"
-    fake_pytest.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        'with open(os.environ["PYTEST_CALLS"], "a") as f:\n'
-        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-    )
-    fake_pytest.chmod(0o755)
-    base_env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "PYTEST_CALLS": str(calls_file),
-    }
+    write_argv_logger(bin_dir, "pytest", calls_file, jsonl=True)
+    base_env = clean_env(PATH=f"{bin_dir}:{os.environ['PATH']}")
 
     # Missing TARGETS must fail fast rather than invoking pytest with no paths.
     missing_targets = subprocess.run(

@@ -4,7 +4,8 @@ Each step runs its real script under bash the way Cloud Build does: from the
 repo root, with only the env entries its macrobenchmarks-cloudbuild.yaml step
 passes (so the wiring is tested too). Stub ``gcloud``/``kubectl``/``helm``/
 ``curl``/``sleep`` executables on PATH log every call, print canned output and
-fail on demand; ``python3``/``pip3`` fail, as the gcloud image has neither.
+fail on demand; ``python``/``python3``/``pip``/``pip3`` fail, as the
+cloud-sdk image has none of them.
 """
 
 import os
@@ -18,12 +19,23 @@ from pathlib import Path
 import pytest
 import yaml
 
+from gcsfs.tests.perf._common.cloudbuild_helpers import (
+    CLOUDBUILD_BUILTINS,
+    assert_valid_cloudbuild_dag,
+    install_no_python_stubs,
+    load_yaml,
+    render_cloudbuild,
+    write_exe,
+)
+
 from .test_create_cluster import firewall_rule_rows
 
 REPO = Path(__file__).resolve().parents[4]
-STEP_LIST = yaml.safe_load(
-    (REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml").read_text()
-)["steps"]
+
+PIPELINE = load_yaml(
+    REPO / "cloudbuild/macrobenchmarks/macrobenchmarks-cloudbuild.yaml"
+)
+STEP_LIST = PIPELINE["steps"]
 STEPS = {step["id"]: step for step in STEP_LIST}
 PLUMBING = (
     "PATH",
@@ -107,19 +119,15 @@ HELM_STUB = _stub(
 def env(tmp_path):
     """Stub plumbing plus default substitution values."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
     for name, body in {
         "gcloud": GCLOUD_STUB,
         "kubectl": KUBECTL_STUB,
         "helm": HELM_STUB,
         "curl": _stub('echo "curl $*" >> "$STUB_LOG"'),
         "sleep": _stub('echo "sleep $*" >> "$STUB_LOG"'),
-        "python3": _stub('echo "python3 is not in the gcloud image" >&2; exit 1'),
-        "pip3": _stub('echo "pip3 is not in the gcloud image" >&2; exit 1'),
     }.items():
-        stub = bin_dir / name
-        stub.write_text(body)
-        stub.chmod(0o755)
+        write_exe(bin_dir / name, body)
+    install_no_python_stubs(bin_dir)
 
     build_vars = tmp_path / "build_vars.env"
     build_vars.write_text(
@@ -159,11 +167,14 @@ def _run_step(step_id, env, **overrides):
     step = STEPS[step_id]
     run_env = {k: values[k] for k in PLUMBING}
     run_env.update({k: v for k, v in values.items() if k.startswith("STUB_")})
+    subs = {
+        **dict.fromkeys(PIPELINE.get("substitutions") or {}, ""),
+        **dict.fromkeys(CLOUDBUILD_BUILTINS, ""),
+        **values,
+    }
     for entry in step.get("env", []):
         name, template = entry.split("=", 1)
-        run_env[name] = re.sub(
-            r"\$\{(\w+)\}", lambda m: values.get(m.group(1), ""), template
-        )
+        run_env[name] = render_cloudbuild(template, subs)
     proc = subprocess.run(
         ["bash", *step["args"]], cwd=REPO, env=run_env, capture_output=True, text=True
     )
@@ -228,17 +239,7 @@ def test_rcu_steps_run_after_provisioning_and_seeding_and_before_the_clock():
 
 def test_wait_for_references_only_earlier_steps():
     # Cloud Build rejects forward waitFor references with INVALID_ARGUMENT.
-    seen_step_ids = set()
-    for step in STEP_LIST:
-        step_id = step["id"]
-        assert step_id not in seen_step_ids, f"duplicate step id: {step_id}"
-        for dependency in step.get("waitFor", []):
-            if dependency != "-":
-                assert dependency in seen_step_ids, (
-                    f"step {step_id!r} waits for {dependency!r}, "
-                    "which is not defined earlier in steps"
-                )
-        seen_step_ids.add(step_id)
+    assert_valid_cloudbuild_dag(PIPELINE)
 
 
 # --- init-variables -------------------------------------------------------
@@ -979,11 +980,11 @@ def test_rcu_job_installs_requirements_then_runs_the_mounted_prepare_py(env, tmp
 
     # Run the container command with stub pip3/python3.
     container_bin = tmp_path / "container_bin"
-    container_bin.mkdir()
     for tool in ("pip3", "python3"):
-        stub = container_bin / tool
-        stub.write_text(_stub(f'echo "{tool} $*" >> "{tmp_path}/container.log"'))
-        stub.chmod(0o755)
+        write_exe(
+            container_bin / tool,
+            _stub(f'echo "{tool} $*" >> "{tmp_path}/container.log"'),
+        )
     container_env = {e["name"]: e["value"] for e in container["env"]}
     subprocess.run(
         container["command"] + container["args"],

@@ -5,12 +5,19 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
-_REPO_ROOT = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "..")
+from gcsfs.tests.perf._common.cloudbuild_helpers import (
+    load_yaml,
+    render_cloudbuild,
+    write_argv_logger,
+    write_exe,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[5]
+
 _SCRIPTS_DIR = os.path.join(_REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts")
 _GKE_YAML = os.path.join(
     _REPO_ROOT,
@@ -46,20 +53,13 @@ _HELM_STUB = (
 )
 
 
-def _load_yaml(path):
-    import yaml
-
-    with open(path) as f:
-        return yaml.safe_load(f)
-
-
 def _run_step(tmp_path, step_id, path_stubs=None, gke_vars=None, build_vars=None):
     """Render and execute a Cloud Build step body with stubbed external CLIs.
 
     ``python3`` fails (matching the bare cloud-sdk image) until ``apt-get``
     installs ``python3`` or ``python3-venv``.
     """
-    cfg = _load_yaml(_GKE_YAML)
+    cfg = load_yaml(_GKE_YAML)
     step = {s["id"]: s for s in cfg["steps"]}[step_id]
     ws = tmp_path / "ws"
     ws.mkdir(exist_ok=True)
@@ -67,7 +67,7 @@ def _run_step(tmp_path, step_id, path_stubs=None, gke_vars=None, build_vars=None
         (ws / "build_vars.env").write_text(build_vars or _base_build_vars())
     if not (ws / "gke_vars.env").exists() or gke_vars is not None:
         (ws / "gke_vars.env").write_text(gke_vars or _base_gke_vars())
-    bin_dir = _bin_dir(tmp_path)
+    bin_dir = tmp_path / "bin"
     apt_log = tmp_path / "apt.log"
     py_marker = tmp_path / "python3_installed"
     defaults = {
@@ -92,13 +92,10 @@ def _run_step(tmp_path, step_id, path_stubs=None, gke_vars=None, build_vars=None
     }
     defaults.update(path_stubs or {})
     for name, body in defaults.items():
-        _write_exe(bin_dir / name, body)
-    script = (
-        step["args"][-1]
-        .replace("${PROJECT_ID}", "my-bucket-proj")
-        .replace("$$", "$")
-        .replace("/workspace", str(ws))
-    )
+        write_exe(bin_dir / name, body)
+    script = render_cloudbuild(
+        step["args"][-1], {"PROJECT_ID": "my-bucket-proj"}
+    ).replace("/workspace", str(ws))
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
     proc = subprocess.run(
         ["bash", "-c", script],
@@ -109,18 +106,6 @@ def _run_step(tmp_path, step_id, path_stubs=None, gke_vars=None, build_vars=None
         timeout=60,
     )
     return proc, ws, apt_log
-
-
-def _write_exe(path, text):
-    path.write_text(text)
-    path.chmod(0o755)
-    return path
-
-
-def _bin_dir(tmp_path):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    return bin_dir
 
 
 def _base_gke_vars(**overrides):
@@ -256,28 +241,31 @@ def test_init_gke_variables_writes_quoted_env(tmp_path):
 
 
 def _init_step_runner(tmp_path):
-    cfg = _load_yaml(_GKE_YAML)
+    cfg = load_yaml(_GKE_YAML)
     step = {s["id"]: s for s in cfg["steps"]}["init-gke-variables"]
-    bin_dir = _bin_dir(tmp_path)
+    bin_dir = tmp_path / "bin"
     gcloud_log = tmp_path / "gcloud.log"
-    _write_exe(
-        bin_dir / "gcloud",
-        f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\n'
-        'if [[ "${STUB_GCLOUD_FAIL:-0}" == "1" ]]; then\n'
-        '  echo "ERROR: gcloud failed" >&2\n'
-        "  exit 1\n"
-        "fi\n"
-        'if [[ "$1 $2 $3" == "container node-pools list" ]]; then\n'
-        '  if [[ -n "${STUB_POOL_ZONES+x}" ]]; then\n'
-        '    printf "%s\\n" "$STUB_POOL_ZONES"\n'
-        "  else\n"
-        '    printf "us-central1-a;us-central1-c\\n"\n'
-        "  fi\n"
-        'elif [[ "$1 $2 $3" == "container clusters describe" ]]; then\n'
-        '  if [[ -n "${STUB_NAP+x}" ]]; then\n'
-        '    printf "%b\\n" "$STUB_NAP"\n'
-        "  fi\n"
-        "fi\n",
+    write_argv_logger(
+        bin_dir,
+        "gcloud",
+        gcloud_log,
+        extra_body=(
+            'if [[ "${STUB_GCLOUD_FAIL:-0}" == "1" ]]; then\n'
+            '  echo "ERROR: gcloud failed" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [[ "$1 $2 $3" == "container node-pools list" ]]; then\n'
+            '  if [[ -n "${STUB_POOL_ZONES+x}" ]]; then\n'
+            '    printf "%s\\n" "$STUB_POOL_ZONES"\n'
+            "  else\n"
+            '    printf "us-central1-a;us-central1-c\\n"\n'
+            "  fi\n"
+            'elif [[ "$1 $2 $3" == "container clusters describe" ]]; then\n'
+            '  if [[ -n "${STUB_NAP+x}" ]]; then\n'
+            '    printf "%b\\n" "$STUB_NAP"\n'
+            "  fi\n"
+            "fi\n"
+        ),
     )
 
     def run_step(overrides):
@@ -302,17 +290,12 @@ def _init_step_runner(tmp_path):
                 stub_env[key] = overrides.pop(key)
         subs.update(overrides)
 
-        def render(text):
-            for k, v in subs.items():
-                text = text.replace(f"${{{k}}}", str(v))
-            return text.replace("$$", "$")
-
         env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", **stub_env)
         for item in step.get("env", []):
             k, v = item.split("=", 1)
-            env[k] = render(v)
+            env[k] = render_cloudbuild(v, subs)
         script = (
-            render(step["args"][-1])
+            render_cloudbuild(step["args"][-1], subs)
             .replace("/workspace/gke_vars.env", str(tmp_path / "gke_vars.env"))
             .replace("/workspace/build_vars.env", str(tmp_path / "build_vars.env"))
         )
@@ -458,12 +441,9 @@ def test_init_gke_variables_step_rejects_misconfiguration(tmp_path, overrides, m
 
 def test_gke_credentials_dns_endpoint_is_opt_in(tmp_path):
     script = os.path.join(_SCRIPTS_DIR, "gke-credentials.sh")
-    bin_dir = _bin_dir(tmp_path)
+    bin_dir = tmp_path / "bin"
     gcloud_log = tmp_path / "gcloud.log"
-    _write_exe(
-        bin_dir / "gcloud",
-        f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\necho "noise"\n',
-    )
+    write_argv_logger(bin_dir, "gcloud", gcloud_log, extra_body='echo "noise"\n')
     env = dict(
         os.environ,
         PATH=f"{bin_dir}:{os.environ['PATH']}",
@@ -511,7 +491,7 @@ def _cleanup_env(tmp_path, releases):
     """
     import json
 
-    bin_dir = _bin_dir(tmp_path)
+    bin_dir = tmp_path / "bin"
     helm_log = tmp_path / "helm.log"
 
     def updated(hours, offset):
@@ -531,7 +511,7 @@ def _cleanup_env(tmp_path, releases):
             json.dumps({"buildId": build, "infraPrefix": prefix})
         )
     (tmp_path / "list.json").write_text(json.dumps(listing))
-    _write_exe(
+    write_exe(
         bin_dir / "helm",
         "#!/usr/bin/env bash\n"
         f'if [[ "$1" == "version" ]]; then echo "{_PINNED_HELM_VERSION}"; exit 0; fi\n'
@@ -707,7 +687,7 @@ def test_gke_cleanup_skips_a_release_uninstalled_after_listing(tmp_path):
 def test_gke_cleanup_defaults_helm_driver_to_configmap_and_allows_override(tmp_path):
     env, _ = _cleanup_env(tmp_path, {})
     driver_log = tmp_path / "driver.log"
-    _write_exe(
+    write_exe(
         tmp_path / "bin" / "helm",
         "#!/usr/bin/env bash\n"
         f'if [[ "$1" == "version" ]]; then echo "{_PINNED_HELM_VERSION}"; exit 0; fi\n'
@@ -746,13 +726,13 @@ def _gke_run(tmp_path, gke_vars=None, build_vars=None, skip_venv=True, **extra):
     gke_file = tmp_path / "gke_vars.env"
     build_file.write_text(build_vars or _base_build_vars())
     gke_file.write_text(gke_vars or _base_gke_vars())
-    bin_dir = _bin_dir(tmp_path)
+    bin_dir = tmp_path / "bin"
     if not (bin_dir / "gcloud").exists():
-        _write_exe(bin_dir / "gcloud", "#!/usr/bin/env bash\nexit 0\n")
+        write_exe(bin_dir / "gcloud", "#!/usr/bin/env bash\nexit 0\n")
     if not (bin_dir / "helm").exists():
-        _write_exe(bin_dir / "helm", _HELM_STUB.format(log=tmp_path / "helm.log"))
+        write_exe(bin_dir / "helm", _HELM_STUB.format(log=tmp_path / "helm.log"))
     recorded = tmp_path / "run_gke_argv.txt"
-    fake_run_gke = _write_exe(
+    fake_run_gke = write_exe(
         tmp_path / "fake_run_gke.sh",
         f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{recorded}"\nexit 7\n',
     )
@@ -778,10 +758,7 @@ def _gke_run(tmp_path, gke_vars=None, build_vars=None, skip_venv=True, **extra):
 
 def test_gke_run_maps_build_vars_to_run_gke(tmp_path):
     gcloud_log = tmp_path / "gcloud.log"
-    _write_exe(
-        _bin_dir(tmp_path) / "gcloud",
-        f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\n',
-    )
+    write_argv_logger(tmp_path / "bin", "gcloud", gcloud_log)
     proc, argv = _gke_run(
         tmp_path,
         gke_vars=_base_gke_vars(
@@ -939,9 +916,9 @@ def test_gke_run_fails_when_the_build_has_no_time_left(tmp_path):
 
 
 def test_gke_run_uses_the_shared_checksum_verified_helm(tmp_path):
-    bin_dir = _bin_dir(tmp_path)
-    _write_exe(bin_dir / "helm", "#!/usr/bin/env bash\necho v3.0.0\n")
-    _write_exe(
+    bin_dir = tmp_path / "bin"
+    write_exe(bin_dir / "helm", "#!/usr/bin/env bash\necho v3.0.0\n")
+    write_exe(
         bin_dir / "curl",
         "#!/usr/bin/env bash\n"
         'while [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && out="$2"; shift; done\n'
@@ -959,14 +936,14 @@ def test_gke_run_uses_the_shared_checksum_verified_helm(tmp_path):
 def test_gke_run_timeout_matches_cloudbuild_timeout():
     text = open(os.path.join(_SCRIPTS_DIR, "gke-run.sh")).read()
     timeout = re.search(r"^BUILD_TIMEOUT_SECONDS=(\d+)$", text, re.M).group(1)
-    assert _load_yaml(_GKE_YAML)["timeout"] == f"{timeout}s"
+    assert load_yaml(_GKE_YAML)["timeout"] == f"{timeout}s"
 
 
 def test_gke_run_reinstalls_local_gcsfs_after_group_requirements(tmp_path):
-    bin_dir = _bin_dir(tmp_path)
+    bin_dir = tmp_path / "bin"
     pip_log = tmp_path / "pip.log"
-    _write_exe(bin_dir / "pip", f'#!/usr/bin/env bash\necho "$@" >> "{pip_log}"\n')
-    _write_exe(
+    write_argv_logger(bin_dir, "pip", pip_log)
+    write_exe(
         bin_dir / "python3",
         "#!/usr/bin/env bash\n"
         'if [[ "$1" == "-m" && "$2" == "venv" ]]; then\n'
@@ -996,7 +973,7 @@ def test_gke_run_reinstalls_local_gcsfs_after_group_requirements(tmp_path):
 
 
 def test_gke_substitutions():
-    subs = _load_yaml(_GKE_YAML)["substitutions"]
+    subs = load_yaml(_GKE_YAML)["substitutions"]
     assert subs == {
         "_ZONE": "",
         "_INFRA_PREFIX": "",
@@ -1024,7 +1001,7 @@ def test_gke_substitutions():
 
 
 def test_gke_pipeline_steps_are_wired_for_long_queue_waits():
-    cfg = _load_yaml(_GKE_YAML)
+    cfg = load_yaml(_GKE_YAML)
     # Queueing for many hours is expected: the build waits as long as Cloud Build
     # allows, and the leaked-release reaper never touches a live build's releases.
     assert cfg["timeout"] == "86400s"
@@ -1058,7 +1035,7 @@ def test_gke_pipeline_steps_are_wired_for_long_queue_waits():
 
 @pytest.mark.parametrize("step_id", ["cleanup-leaked-gke", "cleanup-gke"])
 def test_gke_cleanup_steps_install_python3_first(tmp_path, step_id):
-    steps = {s["id"]: s for s in _load_yaml(_GKE_YAML)["steps"]}
+    steps = {s["id"]: s for s in load_yaml(_GKE_YAML)["steps"]}
     code = "\n".join(
         line
         for line in steps[step_id]["args"][-1].splitlines()
@@ -1137,7 +1114,7 @@ def test_delete_buckets_removes_objects_with_single_slash(tmp_path):
 
 
 def test_init_step_passes_every_validated_substitution():
-    steps = {s["id"]: s for s in _load_yaml(_GKE_YAML)["steps"]}
+    steps = {s["id"]: s for s in load_yaml(_GKE_YAML)["steps"]}
     env_names = {e.split("=", 1)[0] for e in steps["init-gke-variables"]["env"]}
     script = open(os.path.join(_SCRIPTS_DIR, "init-gke-variables.sh")).read()
     used = set(re.findall(r"\$\{(_[A-Z_]+)", script))
@@ -1147,7 +1124,7 @@ def test_init_step_passes_every_validated_substitution():
 
 
 def test_gke_defaults_are_empty_and_documented():
-    subs = _load_yaml(_GKE_YAML)["substitutions"]
+    subs = load_yaml(_GKE_YAML)["substitutions"]
     for key in (
         "_GKE_CLUSTER",
         "_GKE_CLUSTER_PROJECT",

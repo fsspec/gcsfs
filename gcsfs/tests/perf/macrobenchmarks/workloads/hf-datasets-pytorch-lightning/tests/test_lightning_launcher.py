@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from gcsfs.tests.perf._common.launcher_test_utils import (
+    read_pip_calls,
+    setup_pip_stub,
+    write_exe,
+)
+
 WORKLOAD_DIR = Path(__file__).resolve().parents[1]
 LAUNCHER = WORKLOAD_DIR / "helm_chart" / "launcher.sh"
-
-
-def _write_exe(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 def _setup_launcher_env(
@@ -24,7 +24,6 @@ def _setup_launcher_env(
     extra_env: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], Path, Path]:
     stub_dir = tmp_path / "bin"
-    stub_dir.mkdir()
     config_dir = tmp_path / "configs"
     config_dir.mkdir()
     (config_dir / "requirements.txt").write_text("datasets>=5.2.0\n", encoding="utf-8")
@@ -32,21 +31,8 @@ def _setup_launcher_env(
     pip_log = tmp_path / "pip_calls.log"
     torchrun_env_log = tmp_path / "torchrun_env.log"
 
-    _write_exe(
-        stub_dir / "pip3",
-        f"""#!/bin/bash
-if [[ "$1" == "list" && "$2" == "--format=columns" ]]; then
-  printf 'Package             Version        Editable project location\\n'
-  printf -- '------------------- -------------- -------------------------\\n'
-  printf 'torch               2.99.0a0+nv    /opt/pytorch\\n'
-  printf 'nvidia-nccl-cu13    2.30.7\\n'
-  printf 'requests            2.0\\n'
-  exit 0
-fi
-printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
-""",
-    )
-    _write_exe(
+    setup_pip_stub(stub_dir, pip_log)
+    write_exe(
         stub_dir / "torchrun",
         f"""#!/bin/bash
 printf 'ACCELERATOR=%s\\n' "${{ACCELERATOR:-}}" > "{torchrun_env_log}"
@@ -56,9 +42,9 @@ printf 'ARGS=%s\\n' "$*" >> "{torchrun_env_log}"
 """,
     )
     for name in ("gcloud", "curl"):
-        _write_exe(stub_dir / name, "#!/bin/bash\nexit 0\n")
+        write_exe(stub_dir / name, "#!/bin/bash\nexit 0\n")
     if include_nvidia_smi:
-        _write_exe(stub_dir / "nvidia-smi", "#!/bin/bash\nexit 0\n")
+        write_exe(stub_dir / "nvidia-smi", "#!/bin/bash\nexit 0\n")
 
     env = {
         "PATH": f"{stub_dir}:/usr/bin:/bin",
@@ -75,16 +61,6 @@ printf 'ARGS=%s\\n' "$*" >> "{torchrun_env_log}"
     if extra_env:
         env.update(extra_env)
     return env, pip_log, torchrun_env_log
-
-
-def _read_pip_calls(pip_log: Path) -> list[tuple[str, str]]:
-    if not pip_log.exists():
-        return []
-    calls = []
-    for line in pip_log.read_text(encoding="utf-8").splitlines():
-        argv, _, constraint = line.partition("\tPIP_CONSTRAINT=")
-        calls.append((argv, constraint))
-    return calls
 
 
 @pytest.mark.parametrize(
@@ -114,7 +90,7 @@ def test_launcher_pins_image_torch_and_skips_cpu_index(
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
-    pip_calls = _read_pip_calls(pip_log)
+    pip_calls = read_pip_calls(pip_log)
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "download.pytorch.org/whl/cpu" not in argv
@@ -145,7 +121,7 @@ def test_cpu_launcher_installs_cpu_torch_unchanged(tmp_path):
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert "ACCELERATOR=cpu" in torchrun_env_log.read_text(encoding="utf-8")
 
-    pip_calls = _read_pip_calls(pip_log)
+    pip_calls = read_pip_calls(pip_log)
     assert pip_calls[0] == (
         "install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch",
         "",

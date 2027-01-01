@@ -1,12 +1,17 @@
 import json
 import os
 import pathlib
-import re
-import stat
 import subprocess
 
 import pytest
-import yaml
+
+from gcsfs.tests.perf._common.cloudbuild_helpers import (
+    assert_valid_cloudbuild_substitutions,
+    load_yaml,
+    render_cloudbuild,
+    write_argv_logger,
+    write_exe,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 CLOUDBUILD_YAML_PATH = (
@@ -22,20 +27,7 @@ BUILTIN_SUBSTITUTIONS = {
 
 
 def _load_cloudbuild():
-    with open(CLOUDBUILD_YAML_PATH, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
-
-
-def _render_cloudbuild_str(raw: str, substitutions: dict[str, str]) -> str:
-    def _replace(match: re.Match) -> str:
-        if match.group(0) == "$$":
-            return "$"
-        key = match.group(1)
-        if key not in substitutions:
-            raise KeyError(f"Unescaped or unknown Cloud Build substitution: ${{{key}}}")
-        return substitutions[key]
-
-    return re.sub(r"\$\$|\$\{([^}]+)\}", _replace, raw)
+    return load_yaml(CLOUDBUILD_YAML_PATH)
 
 
 def _get_step(doc: dict, step_id: str) -> dict:
@@ -61,14 +53,14 @@ def _run_step(
     subs = {k: v.replace("/workspace", str(workspace_dir)) for k, v in subs.items()}
 
     step = _get_step(doc, step_id)
-    script = _render_cloudbuild_str(step["args"][1], subs).replace(
+    script = render_cloudbuild(step["args"][1], subs).replace(
         "/workspace", str(workspace_dir)
     )
 
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     for env_entry in step.get("env", []):
-        rendered_entry = _render_cloudbuild_str(env_entry, subs)
+        rendered_entry = render_cloudbuild(env_entry, subs)
         k, _, v = rendered_entry.partition("=")
         env[k] = v
     if extra_env:
@@ -83,24 +75,10 @@ def _run_step(
     )
 
 
-def _write_executable(path: pathlib.Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
-
-
 def test_cloudbuild_substitutions_and_dollar_escaping():
     doc = _load_cloudbuild()
-    subs = dict(doc.get("substitutions", {}))
-    subs.update(BUILTIN_SUBSTITUTIONS)
-
-    for step in doc["steps"]:
-        for arg in step.get("args", []):
-            _render_cloudbuild_str(arg, subs)
-        for env_entry in step.get("env", []):
-            _render_cloudbuild_str(env_entry, subs)
-
-    pool_name = doc["options"]["pool"]["name"]
-    _render_cloudbuild_str(pool_name, subs)
+    assert_valid_cloudbuild_substitutions(doc)
+    assert doc["options"]["pool"]["name"]
 
 
 def test_init_variables_exports_standard_and_hns_rcu_buckets(tmp_path):
@@ -150,7 +128,7 @@ def test_create_buckets_provisions_flat_and_hns_rcu_buckets_and_caches(tmp_path)
     created_buckets_dir = tmp_path / "created_buckets"
     created_buckets_dir.mkdir()
 
-    _write_executable(
+    write_exe(
         bin_dir / "gcloud",
         f"""#!/usr/bin/env python3
 import fcntl
@@ -255,7 +233,7 @@ def test_create_buckets_puts_test_buckets_in_the_region_of_the_zone(tmp_path):
     bin_dir.mkdir()
     calls_file = tmp_path / "gcloud_calls.jsonl"
 
-    _write_executable(
+    write_exe(
         bin_dir / "gcloud",
         f"""#!/usr/bin/env python3
 import fcntl
@@ -309,7 +287,7 @@ def test_create_buckets_fails_when_background_rcu_creation_fails(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
 
-    _write_executable(
+    write_exe(
         bin_dir / "gcloud",
         """#!/usr/bin/env python3
 import sys
@@ -352,7 +330,7 @@ def _run_py_invocations(tmp_path, overrides):
     vm_home.mkdir()
     run_py_calls = tmp_path / "run_py_calls.jsonl"
 
-    _write_executable(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
+    write_exe(bin_dir / "sleep", "#!/usr/bin/env bash\nexit 0\n")
 
     # Prepare fake remote ~/gcsfs/env/bin/activate that puts stub `python` first on PATH.
     venv_bin = vm_home / "gcsfs" / "env" / "bin"
@@ -360,18 +338,9 @@ def _run_py_invocations(tmp_path, overrides):
     (venv_bin / "activate").write_text(
         f'export PATH="{venv_bin}:$PATH"\n', encoding="utf-8"
     )
-    _write_executable(
-        venv_bin / "python",
-        f"""#!/usr/bin/env python3
-import json
-import sys
+    write_argv_logger(venv_bin, "python", run_py_calls, jsonl=True)
 
-with open({str(run_py_calls)!r}, "a", encoding="utf-8") as f:
-    f.write(json.dumps(sys.argv[1:]) + "\\n")
-""",
-    )
-
-    _write_executable(
+    write_exe(
         bin_dir / "gcloud",
         f"""#!/usr/bin/env python3
 import os
@@ -506,7 +475,7 @@ def test_delete_buckets_and_cleanup_leaked_resources_handle_rcu_buckets(tmp_path
     calls_file = tmp_path / "gcloud_cleanup_calls.jsonl"
     calls_file.write_text("", encoding="utf-8")
 
-    _write_executable(
+    write_exe(
         bin_dir / "gcloud",
         f"""#!/usr/bin/env python3
 import fcntl
@@ -611,7 +580,7 @@ def test_cleanup_leaked_resources_preserves_rapid_caches_list_stderr(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
 
-    _write_executable(
+    write_exe(
         bin_dir / "gcloud",
         """#!/usr/bin/env python3
 import sys

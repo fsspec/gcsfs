@@ -13,7 +13,10 @@ from pathlib import Path
 
 import pytest
 
+from gcsfs.tests.perf._common.cloudbuild_helpers import write_exe
+
 REPO = Path(__file__).resolve().parents[4]
+
 LIB = "cloudbuild/macrobenchmarks/scripts/lib.sh"
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
@@ -31,11 +34,6 @@ OLD_HELM_STUB = """#!/usr/bin/env bash
 [[ "$1" == version ]] && { echo v0.0.0; exit 0; }
 echo old-helm
 """
-
-
-def _write_exe(path, body):
-    path.write_text(body)
-    path.chmod(0o755)
 
 
 @pytest.fixture
@@ -56,9 +54,8 @@ def release(tmp_path):
 def _install_helm(tmp_path, tarball, pinned_sha256):
     """Run install_helm against ``pinned_sha256``, then whichever helm is on PATH."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    _write_exe(bin_dir / "curl", CURL_STUB)
-    _write_exe(bin_dir / "helm", OLD_HELM_STUB)
+    write_exe(bin_dir / "curl", CURL_STUB)
+    write_exe(bin_dir / "helm", OLD_HELM_STUB)
     tmpdir = tmp_path / "tmpdir"
     tmpdir.mkdir()
     proc = subprocess.run(

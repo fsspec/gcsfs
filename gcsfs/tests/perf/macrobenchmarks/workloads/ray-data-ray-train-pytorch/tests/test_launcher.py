@@ -3,29 +3,23 @@
 from __future__ import annotations
 
 import os
-import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-LAUNCHER = Path(__file__).parents[1] / "helm_chart" / "launcher.sh"
-
-
-def _write_exe(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-
-DEFAULT_PIP_COLUMNS = (
-    "Package            Version      Editable project location\\n"
-    "------------------ ------------ -------------------------\\n"
-    "torch              2.99.0a0+nv  /opt/pytorch/pytorch\\n"
-    "nvidia-nccl-cu13   2.30.7\\n"
-    "requests           2.0\\n"
+from gcsfs.tests.perf._common.cloudbuild_helpers import write_argv_logger
+from gcsfs.tests.perf._common.launcher_test_utils import (
+    DEFAULT_PIP_COLUMNS,
+    build_safe_bin,
+    make_apt_git_stub,
+    read_pip_calls,
+    setup_pip_stub,
+    write_exe,
 )
+
+LAUNCHER = Path(__file__).parents[1] / "helm_chart" / "launcher.sh"
 
 
 def _setup_launcher_env(
@@ -37,7 +31,6 @@ def _setup_launcher_env(
     columns_output: str = DEFAULT_PIP_COLUMNS,
 ) -> tuple[dict[str, str], Path, Path]:
     stub_dir = tmp_path / "bin"
-    stub_dir.mkdir()
     config_dir = tmp_path / "configs"
     config_dir.mkdir()
     (config_dir / "requirements-cpu.txt").write_text("torch==2.5.0\n", encoding="utf-8")
@@ -45,42 +38,15 @@ def _setup_launcher_env(
 
     pip_log = tmp_path / "pip_calls.log"
 
-    _write_exe(
-        stub_dir / "pip3",
-        f"""#!/bin/bash
-if [[ "$1" == "list" && "$2" == "--format=columns" ]]; then
-  printf '{columns_output}'
-  exit 0
-fi
-printf '%s\\tPIP_CONSTRAINT=%s\\n' "$*" "${{PIP_CONSTRAINT:-}}" >> "{pip_log}"
-""",
-    )
+    setup_pip_stub(stub_dir, pip_log, columns_output=columns_output)
     if include_nvidia_smi:
-        _write_exe(stub_dir / "nvidia-smi", "#!/bin/bash\nexit 0\n")
+        write_exe(stub_dir / "nvidia-smi", "#!/bin/bash\nexit 0\n")
 
     if not hermetic_path:
         path_val = f"{stub_dir}:/usr/bin:/bin"
     else:
         # Hermetic PATH without host binaries (e.g. git, apt-get).
-        safe_bin = tmp_path / "safe_bin"
-        safe_bin.mkdir()
-        for tool in (
-            "awk",
-            "basename",
-            "bash",
-            "dirname",
-            "grep",
-            "mkdir",
-            "mktemp",
-            "mv",
-            "rm",
-            "test",
-            "touch",
-        ):
-            resolved = shutil.which(tool)
-            if resolved:
-                (safe_bin / tool).symlink_to(resolved)
-        path_val = f"{stub_dir}:{safe_bin}"
+        path_val = f"{stub_dir}:{build_safe_bin(tmp_path)}"
 
     tmpdir = tmp_path / "tmp"
     ray_tmpdir = tmp_path / "ray_tmp"
@@ -111,16 +77,6 @@ def _run_install_requirements(env: dict[str, str]) -> subprocess.CompletedProces
     )
 
 
-def _read_pip_calls(pip_log: Path) -> list[tuple[str, str]]:
-    if not pip_log.exists():
-        return []
-    calls = []
-    for line in pip_log.read_text(encoding="utf-8").splitlines():
-        argv, _, constraint = line.partition("\tPIP_CONSTRAINT=")
-        calls.append((argv, constraint))
-    return calls
-
-
 def test_cpu_installs_cpu_requirements_unchanged(tmp_path):
     env, pip_log, config_dir = _setup_launcher_env(
         tmp_path,
@@ -131,7 +87,7 @@ def test_cpu_installs_cpu_requirements_unchanged(tmp_path):
     res = _run_install_requirements(env)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
-    pip_calls = _read_pip_calls(pip_log)
+    pip_calls = read_pip_calls(pip_log)
     assert len(pip_calls) == 2
     assert (
         pip_calls[0][0]
@@ -171,7 +127,7 @@ def test_gpu_or_seed_pins_image_torch_and_skips_cpu_requirements(
     res = _run_install_requirements(env)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
-    pip_calls = _read_pip_calls(pip_log)
+    pip_calls = read_pip_calls(pip_log)
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "requirements-cpu.txt" not in argv
@@ -187,25 +143,16 @@ def test_gpu_or_seed_pins_image_torch_and_skips_cpu_requirements(
     reason="host has /dev/nvidia0 so missing-device path cannot be triggered",
 )
 def test_gpu_launcher_fails_fast_before_gcloud_download(tmp_path):
+    # Hermetic PATH without gcloud so a late GPU check would invoke curl.
     env, pip_log, _ = _setup_launcher_env(
         tmp_path,
         include_nvidia_smi=False,
+        hermetic_path=True,
         extra_env={"ACCELERATOR": "gpu"},
     )
     stub_dir = tmp_path / "bin"
     curl_log = tmp_path / "curl.log"
-    _write_exe(
-        stub_dir / "curl",
-        f'#!/bin/bash\necho "$*" >> "{curl_log}"\nexit 0\n',
-    )
-    # Hermetic PATH without gcloud so a late GPU check would invoke curl.
-    safe_bin = tmp_path / "safe_bin_no_gcloud"
-    safe_bin.mkdir()
-    for tool in ("awk", "basename", "bash", "dirname", "mkdir", "test"):
-        resolved = shutil.which(tool)
-        if resolved:
-            (safe_bin / tool).symlink_to(resolved)
-    env["PATH"] = f"{stub_dir}:{safe_bin}"
+    write_argv_logger(stub_dir, "curl", curl_log)
 
     res = subprocess.run(
         ["bash", str(LAUNCHER)],
@@ -217,7 +164,7 @@ def test_gpu_launcher_fails_fast_before_gcloud_download(tmp_path):
     assert res.returncode != 0
     assert "no NVIDIA device" in res.stderr
     assert not curl_log.exists(), "launcher attempted gcloud download before GPU check"
-    assert _read_pip_calls(pip_log) == []
+    assert read_pip_calls(pip_log) == []
 
 
 def test_unknown_accelerator_fails(tmp_path):
@@ -229,7 +176,7 @@ def test_unknown_accelerator_fails(tmp_path):
     res = _run_install_requirements(env)
     assert res.returncode == 1
     assert "unsupported ACCELERATOR" in res.stderr
-    assert _read_pip_calls(pip_log) == []
+    assert read_pip_calls(pip_log) == []
 
 
 TPU_COLUMNS = (
@@ -258,7 +205,7 @@ def test_tpu_pins_image_tpu_stack_and_skips_cpu_requirements(tmp_path):
     res = _run_install_requirements(env)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
-    pip_calls = _read_pip_calls(pip_log)
+    pip_calls = read_pip_calls(pip_log)
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "requirements-cpu.txt" not in argv
@@ -290,7 +237,7 @@ def test_collect_tpu_slice_env_exports_from_module_output(tmp_path):
         },
     )
     stub_dir = tmp_path / "bin"
-    _write_exe(
+    write_exe(
         stub_dir / "python3",
         f"""#!/bin/bash
 if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "torch.tpu.distributed" ]]; then
@@ -358,7 +305,7 @@ def test_collect_tpu_slice_env_fails_without_addresses(tmp_path):
         },
     )
     stub_dir = tmp_path / "bin"
-    _write_exe(
+    write_exe(
         stub_dir / "python3",
         f"""#!/bin/bash
 if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "torch.tpu.distributed" ]]; then
@@ -405,9 +352,9 @@ def test_tpu_driver_and_checks_disable_backend_autoload(tmp_path):
     stub_dir = tmp_path / "bin"
     python_log = tmp_path / "python_calls.log"
     ray_log = tmp_path / "ray_calls.log"
-    _write_exe(stub_dir / "curl", "#!/bin/bash\nexit 0\n")
-    _write_exe(stub_dir / "gcloud", "#!/bin/bash\nexit 0\n")
-    _write_exe(
+    write_exe(stub_dir / "curl", "#!/bin/bash\nexit 0\n")
+    write_exe(stub_dir / "gcloud", "#!/bin/bash\nexit 0\n")
+    write_exe(
         stub_dir / "ray",
         f"""#!/bin/bash
 printf '%s\\tAUTOLOAD=%s\\tTOPO=%s\\tADDRS=%s\\tDPH=%s\\tWORKER_ID=%s\\n' \\
@@ -421,7 +368,7 @@ printf '%s\\tAUTOLOAD=%s\\tTOPO=%s\\tADDRS=%s\\tDPH=%s\\tWORKER_ID=%s\\n' \\
 exit 0
 """,
     )
-    _write_exe(
+    write_exe(
         stub_dir / "python3",
         f"""#!/bin/bash
 if [[ "${{1:-}}" == "-m" ]]; then
@@ -494,10 +441,10 @@ def test_cpu_seed_for_tpu_passes_autoload_disabled_to_ray_start(tmp_path):
     image_pins = Path(env["TMPDIR"]) / "image-pins.txt"
     stub_dir = tmp_path / "bin"
     ray_log = tmp_path / "ray_calls.log"
-    _write_exe(stub_dir / "curl", "#!/bin/bash\nexit 0\n")
-    _write_exe(stub_dir / "gcloud", "#!/bin/bash\nexit 0\n")
-    _write_exe(stub_dir / "python3", "#!/bin/bash\nexit 0\n")
-    _write_exe(
+    write_exe(stub_dir / "curl", "#!/bin/bash\nexit 0\n")
+    write_exe(stub_dir / "gcloud", "#!/bin/bash\nexit 0\n")
+    write_exe(stub_dir / "python3", "#!/bin/bash\nexit 0\n")
+    write_exe(
         stub_dir / "ray",
         f"""#!/bin/bash
 printf '%s\\tAUTOLOAD=%s\\n' "$*" "${{TORCH_DEVICE_BACKEND_AUTOLOAD-<unset>}}" >> "{ray_log}"
@@ -513,7 +460,7 @@ exit 0
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
 
-    pip_calls = _read_pip_calls(pip_log)
+    pip_calls = read_pip_calls(pip_log)
     assert pip_calls, "expected pip3 install calls"
     for argv, constraint in pip_calls:
         assert "requirements-cpu.txt" not in argv
@@ -554,7 +501,7 @@ def _setup_vcs_env(
     stub_dir = tmp_path / "bin"
     trace_log = tmp_path / "trace.log"
 
-    _write_exe(
+    write_exe(
         stub_dir / "pip3",
         f"""#!/bin/bash
 if [[ "$1" == "list" && "$2" == "--format=columns" ]]; then
@@ -565,22 +512,10 @@ printf 'pip3 %s\\n' "$*" >> "{trace_log}"
 """,
     )
     if has_git:
-        _write_exe(stub_dir / "git", "#!/bin/bash\nexit 0\n")
+        write_exe(stub_dir / "git", "#!/bin/bash\nexit 0\n")
     if has_apt_get:
-        chmod_bin = shutil.which("chmod") or "/bin/chmod"
-        _write_exe(
-            stub_dir / "apt-get",
-            f"""#!/bin/bash
-printf 'apt-get %s\\n' "$*" >> "{trace_log}"
-if [[ "{apt_exit_code}" -ne 0 ]]; then
-  exit {apt_exit_code}
-fi
-if [[ "$1" == "install" ]]; then
-  printf '#!/bin/bash\\nexit 0\\n' > "{stub_dir}/git"
-  "{chmod_bin}" +x "{stub_dir}/git"
-fi
-exit 0
-""",
+        make_apt_git_stub(
+            stub_dir, trace_log, log_prefix="apt-get ", exit_code=apt_exit_code
         )
     return env, trace_log
 
