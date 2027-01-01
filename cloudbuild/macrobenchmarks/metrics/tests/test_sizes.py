@@ -1,5 +1,9 @@
+import io
+import tarfile
 from types import SimpleNamespace
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from metrics import sizes
 
 
@@ -101,6 +105,50 @@ def test_dataset_du_and_sample_count_uses_largest_shard_and_respects_boundary():
     )
     assert du == 3000  # 10 + 990 + 2000
     assert count == 300  # du 3000 / 10 bytes-per-sample
+
+
+def test_shard_num_rows_uses_pyarrow_metadata_for_parquet(tmp_path, monkeypatch):
+    parquet_path = tmp_path / "shard.parquet"
+    pq.write_table(pa.table({"text": ["a", "b", "c", "d", "e"]}), parquet_path)
+
+    def fail_hf(*args, **kwargs):
+        raise AssertionError("datasets should not run for parquet")
+
+    monkeypatch.setattr(sizes, "_hf_num_rows", fail_hf)
+    assert sizes._shard_num_rows(str(tmp_path), "shard.parquet") == 5
+
+
+def test_shard_num_rows_uses_hf_for_non_parquet(tmp_path, monkeypatch):
+    called = []
+
+    def fake_hf(local_dir, filename):
+        called.append((local_dir, filename))
+        return 42
+
+    monkeypatch.setattr(sizes, "_hf_num_rows", fake_hf)
+    assert sizes._shard_num_rows(str(tmp_path), "shard.jsonl") == 42
+    assert called == [(str(tmp_path), "shard.jsonl")]
+
+
+def test_hf_num_rows_counts_webdataset_tar_without_decoding_images(tmp_path):
+    tar_path = tmp_path / "shard.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        for i in range(3):
+            for ext, data in (
+                ("jpg", b"not-a-real-jpeg"),
+                ("txt", f"cap {i}".encode()),
+            ):
+                info = tarfile.TarInfo(f"{i:04d}.{ext}")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+    assert sizes._hf_num_rows(str(tmp_path), "shard.tar") == 3
+
+
+def test_hf_num_rows_counts_jsonl_and_csv(tmp_path):
+    (tmp_path / "shard.jsonl").write_text('{"text": "a"}\n{"text": "b"}\n')
+    (tmp_path / "shard.csv").write_text("x,y\n1,2\n3,4\n5,6\n")
+    assert sizes._hf_num_rows(str(tmp_path), "shard.jsonl") == 2
+    assert sizes._hf_num_rows(str(tmp_path), "shard.csv") == 3
 
 
 def test_dataset_du_and_sample_count_none_when_no_objects():
