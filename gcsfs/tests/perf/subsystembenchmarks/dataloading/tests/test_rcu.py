@@ -33,20 +33,22 @@ def test_rcu_state(bucket_type, state):
 class _ApiFS:
     """Records fs.call requests and raises ``error`` from each call if set."""
 
-    def __init__(self, error=None):
+    def __init__(self, error=None, response=None):
         self.calls = []
         self.error = error
+        self.response = {} if response is None else response
 
     def call(self, method, path, *args, json=None, json_out=False):
         self.calls.append((method, path, args, json))
         if self.error is not None:
             raise self.error
-        return {}
+        return self.response
 
 
 def test_create_asks_for_a_rapid_cache_ultra_cache_in_the_zone():
-    fs = _ApiFS()
-    rcu.create(fs, "bkt", "us-central1-c")
+    lro = {"name": "projects/_/buckets/bkt/operations/op-1"}
+    fs = _ApiFS(response=lro)
+    assert rcu.create(fs, "bkt", "us-central1-c") == lro
     assert fs.calls == [
         (
             "POST",
@@ -67,7 +69,7 @@ def test_create_accepts_a_cache_that_already_exists():
     error = HttpError(
         {"code": 409, "message": "Rapid Cache Ultra instance already exists."}
     )
-    rcu.create(_ApiFS(error), "bkt", "us-central1-c")
+    assert rcu.create(_ApiFS(error), "bkt", "us-central1-c") is None
 
 
 def test_create_raises_other_errors():
@@ -82,6 +84,60 @@ def test_disable_posts_the_disable_and_never_raises():
         ("POST", "b/{}/rapidCaches/{}/disable", ("bkt", "us-central1-c"), None)
     ]
     rcu.disable(_ApiFS(HttpError({"code": 503, "message": "x"})), "bkt", "zone")
+
+
+def test_check_create_operation_raises_on_done_error():
+    fs = _ApiFS(
+        response={"done": True, "error": {"code": 8, "message": "quota exceeded"}}
+    )
+    with pytest.raises(RuntimeError, match="op-1.*bkt.*quota exceeded"):
+        rcu.check_create_operation(
+            fs, "bkt", {"name": "projects/_/buckets/bkt/operations/op-1"}
+        )
+    assert fs.calls == [("GET", "b/{}/operations/{}", ("bkt", "op-1"), None)]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [{"done": True}, {"done": True, "error": None}, {"done": False}],
+    ids=["done-ok", "done-none-error", "pending"],
+)
+def test_check_create_operation_allows_pending_or_succeeded(response):
+    fs = _ApiFS(response=response)
+    rcu.check_create_operation(
+        fs, "bkt", {"name": "projects/_/buckets/bkt/operations/op-1"}
+    )
+    assert fs.calls == [("GET", "b/{}/operations/{}", ("bkt", "op-1"), None)]
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        None,
+        "op-1",
+        {},
+        {"name": 123},
+        {"name": "op-1"},
+        {"name": "projects/_/buckets/bkt/operations/"},
+        {"name": "projects/_/buckets/bkt/operations/a/b"},
+    ],
+)
+def test_check_create_operation_ignores_missing_or_invalid_name(operation):
+    fs = _ApiFS()
+    rcu.check_create_operation(fs, "bkt", operation)
+    assert fs.calls == []
+
+
+def test_check_create_operation_logs_and_ignores_poll_error(caplog):
+    fs = _ApiFS(error=HttpError({"code": 503, "message": "transient"}))
+    with caplog.at_level(logging.DEBUG):
+        rcu.check_create_operation(
+            fs, "bkt", {"name": "projects/_/buckets/bkt/operations/op-7"}
+        )
+    assert fs.calls == [("GET", "b/{}/operations/{}", ("bkt", "op-7"), None)]
+    assert any(
+        "op-7" in rec.message and "transient" in rec.message for rec in caplog.records
+    )
 
 
 @pytest.fixture
@@ -166,6 +222,34 @@ def test_wait_for_rcu_layout_rejects_a_bucket_with_the_wrong_namespace(
         )
 
     assert clock.sleeps == []
+
+
+def test_wait_for_rcu_layout_fails_fast_on_create_operation_error(
+    storage_layout_rpc, monkeypatch
+):
+    storage_layout_rpc.responses = (layouts.STANDARD,)
+    op_calls = []
+
+    def fake_call(self, method, path, *args, json_out=False, **kwargs):
+        op_calls.append((method, path, args, json_out))
+        return {"done": True, "error": {"code": 8, "message": "quota exceeded"}}
+
+    monkeypatch.setattr(ExtendedGcsFileSystem, "call", fake_call)
+    clock = FakeClock()
+
+    with pytest.raises(RuntimeError, match="op-42.*rcu-bkt.*quota exceeded"):
+        rcu.wait_for_rcu_layout(
+            "rcu-bkt",
+            "standard_rcu_warm",
+            "proj",
+            sleep=clock.sleep,
+            clock=clock,
+            operation={"name": "projects/_/buckets/rcu-bkt/operations/op-42"},
+        )
+
+    assert op_calls == [("GET", "b/{}/operations/{}", ("rcu-bkt", "op-42"), True)]
+    assert clock.sleeps == []
+    assert storage_layout_rpc.closed == 1
 
 
 class _FakeGCS:

@@ -44,7 +44,7 @@ def create(fs, bucket, zone):
     through reports that the cache already exists, which is fine on the case's bucket.
     """
     try:
-        fs.call(
+        return fs.call(
             "POST",
             "b/{}/rapidCaches",
             bucket,
@@ -58,6 +58,34 @@ def create(fs, bucket, zone):
     except HttpError as exc:
         if exc.code != 409:
             raise
+        return None
+
+
+def check_create_operation(fs, bucket, operation):
+    """Raise RuntimeError if a cache-creation LRO finished with an error."""
+    if not isinstance(operation, dict):
+        return
+    name = operation.get("name")
+    if not isinstance(name, str) or "/operations/" not in name:
+        return
+    op_id = name.rsplit("/operations/", 1)[1]
+    if not op_id or "/" in op_id:
+        return
+    try:
+        op = fs.call("GET", "b/{}/operations/{}", bucket, op_id, json_out=True)
+    except Exception as exc:
+        logging.debug(
+            "could not poll cache creation operation %s for bucket %r: %s",
+            op_id,
+            bucket,
+            exc,
+        )
+        return
+    if isinstance(op, dict) and op.get("done") and op.get("error"):
+        raise RuntimeError(
+            f"cache creation operation {op_id} for bucket {bucket!r} failed: "
+            f"{op['error']}"
+        )
 
 
 def disable(fs, bucket, zone):
@@ -87,7 +115,13 @@ def _close(fs):
 
 
 def wait_for_rcu_layout(
-    bucket, bucket_type, project, *, sleep=time.sleep, clock=time.monotonic
+    bucket,
+    bucket_type,
+    project,
+    *,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    operation=None,
 ):
     """Wait up to 10 minutes until bucket reports a running RCU cache.
 
@@ -106,6 +140,7 @@ def wait_for_rcu_layout(
             layout = fs._sync_lookup_bucket_layout(bucket)
             if layout.is_rcu:
                 break
+            check_create_operation(fs, bucket, operation)
             if clock() >= deadline:
                 raise TimeoutError(
                     f"bucket {bucket!r} reported no running Rapid Cache Ultra cache "
