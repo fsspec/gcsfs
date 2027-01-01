@@ -5,65 +5,88 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
+REPO_ROOT = Path(__file__).resolve().parents[5]
+CHECKPOINTING_CONFTEST = "gcsfs.tests.perf.subsystembenchmarks.checkpointing.conftest"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _preexisting_env_probes():
-    probes = {
-        "SSB_ENV_ISO_MODIFY_PROBE": "original",
-        "SSB_ENV_ISO_DELETE_PROBE": "keep",
+def _run_conftest_probe(tmp_path, test_source, *, env, plugins=(), extra_args=()):
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        "    parser.addoption('--run-benchmarks', action='store_true', default=False)\n"
+    )
+    (tmp_path / "test_probe.py").write_text(test_source)
+    plugin_args = [
+        arg
+        for plugin in ("gcsfs.tests.perf.conftest", *plugins, "no:cacheprovider")
+        for arg in ("-p", plugin)
+    ]
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            *plugin_args,
+            "-q",
+            str(tmp_path),
+            *extra_args,
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+
+def test_env_isolation_restores_env_between_tests(tmp_path):
+    """Per-test env guard reverts new, modified, deleted, and monkeypatched vars."""
+    test_source = (
+        "import os\n"
+        "import pytest\n"
+        "@pytest.fixture(scope='module', autouse=True)\n"
+        "def _preexisting():\n"
+        "    os.environ['SSB_ENV_ISO_MODIFY_PROBE'] = 'original'\n"
+        "    os.environ['SSB_ENV_ISO_DELETE_PROBE'] = 'keep'\n"
+        "    yield\n"
+        "def test_a_leaks_env():\n"
+        "    os.environ['SSB_LEAK_PROBE'] = '1'\n"
+        "def test_b_sees_no_leak():\n"
+        "    assert 'SSB_LEAK_PROBE' not in os.environ\n"
+        "def test_c_mutates_and_deletes_preexisting_env():\n"
+        "    os.environ['SSB_ENV_ISO_MODIFY_PROBE'] = 'mutated'\n"
+        "    del os.environ['SSB_ENV_ISO_DELETE_PROBE']\n"
+        "def test_d_sees_restored_preexisting_env():\n"
+        "    assert os.environ.get('SSB_ENV_ISO_MODIFY_PROBE') == 'original'\n"
+        "    assert os.environ.get('SSB_ENV_ISO_DELETE_PROBE') == 'keep'\n"
+        "def test_e_monkeypatch_after_raw_write(monkeypatch):\n"
+        "    os.environ['SSB_MP_PROBE'] = 'raw'\n"
+        "    monkeypatch.setenv('SSB_MP_PROBE', 'mp')\n"
+        "def test_f_sees_no_monkeypatch_leak():\n"
+        "    assert 'SSB_MP_PROBE' not in os.environ\n"
+    )
+    dropped = {
+        "SSB_LEAK_PROBE",
+        "SSB_ENV_ISO_MODIFY_PROBE",
+        "SSB_ENV_ISO_DELETE_PROBE",
+        "SSB_MP_PROBE",
     }
-    saved = {k: os.environ.get(k) for k in probes}
-    os.environ.update(probes)
-    try:
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-
-def test_a_leaks_env():
-    os.environ["SSB_LEAK_PROBE"] = "1"
-
-
-def test_b_sees_no_leak():
-    assert "SSB_LEAK_PROBE" not in os.environ
-
-
-def test_c_mutates_and_deletes_preexisting_env():
-    os.environ["SSB_ENV_ISO_MODIFY_PROBE"] = "mutated"
-    del os.environ["SSB_ENV_ISO_DELETE_PROBE"]
-
-
-def test_d_sees_restored_preexisting_env():
-    assert os.environ.get("SSB_ENV_ISO_MODIFY_PROBE") == "original"
-    assert os.environ.get("SSB_ENV_ISO_DELETE_PROBE") == "keep"
-
-
-def test_e_monkeypatch_after_raw_write(monkeypatch):
-    os.environ["SSB_MP_PROBE"] = "raw"
-    monkeypatch.setenv("SSB_MP_PROBE", "mp")
-
-
-def test_f_sees_no_monkeypatch_leak():
-    assert "SSB_MP_PROBE" not in os.environ
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
+    proc = _run_conftest_probe(tmp_path, test_source, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "6 passed" in proc.stdout, proc.stdout
 
 
 def test_perf_conftest_does_not_import_torch_or_accelerator():
-    repo_root = Path(__file__).resolve().parents[5]
     expected_conftest = (
-        repo_root / "gcsfs" / "tests" / "perf" / "conftest.py"
+        REPO_ROOT / "gcsfs" / "tests" / "perf" / "conftest.py"
     ).resolve()
     env = dict(os.environ)
     existing_pypath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
-        f"{repo_root}{os.pathsep}{existing_pypath}"
+        f"{REPO_ROOT}{os.pathsep}{existing_pypath}"
         if existing_pypath
-        else str(repo_root)
+        else str(REPO_ROOT)
     )
     proc = subprocess.run(
         [
@@ -79,21 +102,19 @@ def test_perf_conftest_does_not_import_torch_or_accelerator():
             "not in sys.modules, 'perf conftest eagerly imported accelerator'",
             str(expected_conftest),
         ],
-        cwd=repo_root,
+        cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def _run_probe_suite(tmp_path, *extra_args):
-    (tmp_path / "conftest.py").write_text(
-        "def pytest_addoption(parser):\n"
-        "    parser.addoption('--run-benchmarks', action='store_true', default=False)\n"
-    )
-    (tmp_path / "test_probe.py").write_text(
+def test_env_isolation_skips_real_benchmark_runs(tmp_path):
+    """Benchmark sessions (--run-benchmarks) keep main's process env across cases."""
+    test_source = (
         "import os\n"
         "def test_a_sets_env():\n"
         "    os.environ['SSB_BENCH_ENV_PROBE'] = '1'\n"
@@ -101,44 +122,22 @@ def _run_probe_suite(tmp_path, *extra_args):
         "    assert os.environ.get('SSB_BENCH_ENV_PROBE') == '1'\n"
     )
     env = {k: v for k, v in os.environ.items() if k != "SSB_BENCH_ENV_PROBE"}
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-p",
-            "gcsfs.tests.perf.conftest",
-            "-p",
-            "no:cacheprovider",
-            "-q",
-            str(tmp_path),
-            *extra_args,
-        ],
-        cwd=Path(__file__).resolve().parents[5],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    isolated = _run_conftest_probe(tmp_path, test_source, env=env)
+    assert isolated.returncode == 1, isolated.stdout + isolated.stderr
+    assert "FAILED" in isolated.stdout and "test_b_sees_env" in isolated.stdout, (
+        isolated.stdout + isolated.stderr
     )
 
-
-def test_env_isolation_skips_real_benchmark_runs(tmp_path):
-    """Benchmark sessions (--run-benchmarks) keep main's process env across cases."""
-    isolated = _run_probe_suite(tmp_path)
-    assert isolated.returncode == 1, isolated.stdout + isolated.stderr
-
-    benchmark = _run_probe_suite(tmp_path, "--run-benchmarks")
+    benchmark = _run_conftest_probe(
+        tmp_path, test_source, env=env, extra_args=("--run-benchmarks",)
+    )
     assert benchmark.returncode == 0, benchmark.stdout + benchmark.stderr
 
 
 def test_env_guard_tolerates_fixtureless_tests_skipped_in_setup(tmp_path):
     """A skipif test with no fixtures (e.g. the CUDA-only tests on CPU CI) must
     skip cleanly, not error from registering the guard after a failed setup."""
-    (tmp_path / "conftest.py").write_text(
-        "def pytest_addoption(parser):\n"
-        "    parser.addoption('--run-benchmarks', action='store_true', default=False)\n"
-    )
-    (tmp_path / "test_probe.py").write_text(
+    test_source = (
         "import os\n"
         "import pytest\n"
         "@pytest.mark.skipif(True, reason='skipped in setup')\n"
@@ -150,57 +149,14 @@ def test_env_guard_tolerates_fixtureless_tests_skipped_in_setup(tmp_path):
         "    assert 'SSB_SKIP_GUARD_PROBE' not in os.environ\n"
     )
     env = {k: v for k, v in os.environ.items() if k != "SSB_SKIP_GUARD_PROBE"}
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-p",
-            "gcsfs.tests.perf.conftest",
-            "-p",
-            "no:cacheprovider",
-            "-q",
-            "-W",
-            "error::pluggy.PluggyTeardownRaisedWarning",
-            str(tmp_path),
-        ],
-        cwd=Path(__file__).resolve().parents[5],
+    proc = _run_conftest_probe(
+        tmp_path,
+        test_source,
         env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+        extra_args=("-W", "error::pluggy.PluggyTeardownRaisedWarning"),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "2 passed, 1 skipped" in proc.stdout, proc.stdout
-
-
-def _run_checkpointing_conftest_probe(tmp_path, test_source, env, *extra_args):
-    (tmp_path / "conftest.py").write_text(
-        "def pytest_addoption(parser):\n"
-        "    parser.addoption('--run-benchmarks', action='store_true', default=False)\n"
-    )
-    (tmp_path / "test_probe.py").write_text(test_source)
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-p",
-            "gcsfs.tests.perf.conftest",
-            "-p",
-            "gcsfs.tests.perf.subsystembenchmarks.checkpointing.conftest",
-            "-p",
-            "no:cacheprovider",
-            "-q",
-            str(tmp_path),
-            *extra_args,
-        ],
-        cwd=Path(__file__).resolve().parents[5],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
 
 
 def test_checkpointing_conftest_skips_under_run_benchmarks(tmp_path):
@@ -216,8 +172,12 @@ def test_checkpointing_conftest_skips_under_run_benchmarks(tmp_path):
         "    assert os.environ.get('GCSFS_SUBSYSTEM_NODES') == '2'\n"
         "    assert os.environ.get('GCSFS_SUBSYSTEM_MODEL_CACHE_DIR') == '/custom/model/cache'\n"
     )
-    proc = _run_checkpointing_conftest_probe(
-        tmp_path, test_source, env, "--run-benchmarks"
+    proc = _run_conftest_probe(
+        tmp_path,
+        test_source,
+        plugins=(CHECKPOINTING_CONFTEST,),
+        env=env,
+        extra_args=("--run-benchmarks",),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
@@ -243,5 +203,10 @@ def test_checkpointing_conftest_pins_cpu_and_persists_session_cache(tmp_path):
         "    assert 'GCSFS_SUBSYSTEM_NODES' not in os.environ\n"
         "    assert os.environ.get('GCSFS_SUBSYSTEM_MODEL_CACHE_DIR') == SEEN[0]\n"
     )
-    proc = _run_checkpointing_conftest_probe(tmp_path, test_source, env)
+    proc = _run_conftest_probe(
+        tmp_path,
+        test_source,
+        plugins=(CHECKPOINTING_CONFTEST,),
+        env=env,
+    )
     assert proc.returncode == 0, proc.stdout + proc.stderr
