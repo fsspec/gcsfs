@@ -21,7 +21,10 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     nodes,
     placement,
 )
-from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import (
+    assert_non_ephemeral_slicebuilder_addresses,
+    fake_device,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -418,11 +421,17 @@ def test_launcher_terminates_process_group_on_keyboard_interrupt(on_cpu, monkeyp
 
 
 def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
+
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (32768, 60999))
     recorded: dict = {}
 
     def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
         recorded["nnodes"] = nnodes
         recorded["nproc_per_node"] = nproc_per_node
+        recorded["slicebuilder_before"] = os.environ.get(
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+        )
 
     fake_dist = types.SimpleNamespace(set_tpu_launch_env=fake_set_tpu_launch_env)
     fake_tpu = types.SimpleNamespace(distributed=fake_dist)
@@ -442,6 +451,7 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
 
     assert recorded["nnodes"] == 1
     assert recorded["nproc_per_node"] == 4
+    assert_non_ephemeral_slicebuilder_addresses(recorded["slicebuilder_before"], 4)
     assert recorded["execv"] == (
         sys.executable,
         [
@@ -454,6 +464,40 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
             "m",
         ],
     )
+
+
+def test_tpu_torchrun_respects_existing_slicebuilder_and_skips_multinode(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
+
+    recorded: list[str | None] = []
+
+    def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
+        recorded.append(os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"))
+
+    fake_dist = types.SimpleNamespace(set_tpu_launch_env=fake_set_tpu_launch_env)
+    fake_tpu = types.SimpleNamespace(distributed=fake_dist)
+    fake_torch = types.SimpleNamespace(tpu=fake_tpu)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
+    monkeypatch.setitem(sys.modules, "torch.tpu.distributed", fake_dist)
+    monkeypatch.setattr(os, "execv", lambda *_args: None)
+    monkeypatch.setattr(
+        ports,
+        "pick_non_ephemeral_ports",
+        lambda *_args, **_kwargs: pytest.fail(
+            "must not probe ports when already set or multi-node"
+        ),
+    )
+
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:23000,localhost:23001"
+    )
+    _tpu_torchrun.main(["--nnodes", "1", "--nproc-per-node", "2", "--", "-m", "m"])
+    assert recorded[-1] == "localhost:23000,localhost:23001"
+
+    monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", raising=False)
+    _tpu_torchrun.main(["--nnodes", "2", "--nproc-per-node", "2", "--", "-m", "m"])
+    assert recorded[-1] is None
 
 
 @pytest.mark.parametrize("kind", ["cuda", "tpu"])

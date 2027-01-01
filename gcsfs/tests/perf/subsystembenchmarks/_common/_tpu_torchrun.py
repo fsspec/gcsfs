@@ -38,6 +38,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if parsed.nnodes == 1:
         child_env.tpu_single_host_scrub(os.environ)
+        child_env.pin_single_host_tpu_slicebuilder(os.environ, parsed.nproc_per_node)
 
     import torch.tpu.distributed
 

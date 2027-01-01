@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 import socket
 from collections.abc import Mapping, MutableMapping
 from typing import Literal
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, ports
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 
 CHILD_MARKER_ENV = accelerator.CHILD_MARKER_ENV
@@ -99,6 +100,47 @@ def tpu_single_host_scrub(env: MutableMapping[str, str]) -> None:
     """Remove GKE multi-host TPU env vars so single-host TorchTPU launches stay local."""
     for key in _GKE_MULTIHOST_TPU_KEYS:
         env.pop(key, None)
+
+
+# TODO: Drop once TorchTPU's single-host set_tpu_launch_env() allocates
+# SliceBuilder ports outside Linux's ip_local_port_range (or defers port
+# selection until PjRt binds the server) so concurrent torchrun/Ray sockets
+# cannot claim them first.
+def pin_single_host_tpu_slicebuilder(
+    env: MutableMapping[str, str],
+    nproc_per_node: int,
+) -> None:
+    """Pre-pin non-ephemeral ``TORCH_TPU_SLICEBUILDER_ADDRESSES`` if unset.
+
+    TorchTPU's single-host ``set_tpu_launch_env()`` draws SliceBuilder ports via
+    ``portpicker``, which prefers OS-assigned ephemeral ports that torchrun/gloo
+    or Ray daemons can claim before PjRt binds them. Preserves an already-set
+    value without probing sockets. If no non-ephemeral ports are available (for
+    example on a host whose ``ip_local_port_range`` covers the candidate bands),
+    logs a warning and ensures the variable is unset so TorchTPU falls back to
+    its own picker.
+
+    Raises:
+        ValueError: If ``nproc_per_node`` is less than 1.
+    """
+    if nproc_per_node < 1:
+        raise ValueError(f"nproc_per_node must be >= 1, got {nproc_per_node}")
+    if env.get(_TPU_SLICEBUILDER_ADDRESSES_ENV, "").strip():
+        return
+    try:
+        free_ports = ports.pick_non_ephemeral_ports(nproc_per_node)
+    except RuntimeError as exc:
+        env.pop(_TPU_SLICEBUILDER_ADDRESSES_ENV, None)
+        logging.warning(
+            "Could not pre-pin non-ephemeral TPU SliceBuilder ports (%s); "
+            "leaving %s unset for TorchTPU to pick.",
+            exc,
+            _TPU_SLICEBUILDER_ADDRESSES_ENV,
+        )
+    else:
+        env[_TPU_SLICEBUILDER_ADDRESSES_ENV] = ",".join(
+            f"localhost:{port}" for port in free_ports
+        )
 
 
 def _is_dual_stack_ipv6_first() -> bool:

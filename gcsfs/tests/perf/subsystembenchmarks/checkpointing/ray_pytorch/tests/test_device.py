@@ -39,6 +39,9 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.read import 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.write import (  # noqa: E402
     driver as write_driver,
 )
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import (  # noqa: E402
+    assert_non_ephemeral_slicebuilder_addresses,
+)
 
 
 def _make_params(
@@ -388,6 +391,8 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, tmp_root_mode)
 def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_rank_env(
     monkeypatch, tmp_path
 ):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
+
     assert not hasattr(common, "prepare_tpu_env")
     events: list[tuple] = []
 
@@ -405,6 +410,7 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
     monkeypatch.setattr(common, "_ram_staging_root", lambda: str(tmp_path))
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (32768, 60999))
 
     ray_started = False
     monkeypatch.setattr(common.ray, "is_initialized", lambda: ray_started)
@@ -438,8 +444,12 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
     monkeypatch.setattr(common, "find_free_port", fake_find_free_port)
 
     fake_tpu_dist = types.ModuleType("torch.tpu.distributed")
+    pre_pinned_slicebuilder: list[str | None] = []
 
     def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
+        pre_pinned_slicebuilder.append(
+            os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES")
+        )
         events.append(
             (
                 "set_tpu_launch_env",
@@ -452,8 +462,10 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
             )
         )
         os.environ["TORCH_TPU_TOPOLOGY"] = f"1,2,1,{nproc_per_node // 2}"
-        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
-            f"localhost:{35000 + i}" for i in range(nproc_per_node)
+        # Real TorchTPU preserves TORCH_TPU_SLICEBUILDER_ADDRESSES when already set.
+        os.environ.setdefault(
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            ",".join(f"localhost:{35000 + i}" for i in range(nproc_per_node)),
         )
 
     fake_tpu_dist.set_tpu_launch_env = fake_set_tpu_launch_env
@@ -488,6 +500,10 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
         ("find_free_port",),
         ("set_tpu_launch_env", 1, 4, "1", "localhost", "29555", None),
     ]
+    assert len(pre_pinned_slicebuilder) == 1
+    pinned = pre_pinned_slicebuilder[0]
+    assert_non_ephemeral_slicebuilder_addresses(pinned, 4, exclude=(29555,))
+
     assert len(actor_envs) == 4
     for rank, env in enumerate(actor_envs):
         assert env["RANK"] == str(rank)
@@ -497,10 +513,7 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
         assert env["MASTER_PORT"] == "29555"
         assert env[child_env.CHILD_MARKER_ENV] == "1"
         assert env["TORCH_TPU_TOPOLOGY"] == "1,2,1,2"
-        assert (
-            env["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
-            == "localhost:35000,localhost:35001,localhost:35002,localhost:35003"
-        )
+        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == pinned
 
 
 def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(

@@ -1,3 +1,4 @@
+import logging
 import socket
 import subprocess
 
@@ -5,7 +6,7 @@ import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks._common import child_env as child_env_mod
-from gcsfs.tests.perf.subsystembenchmarks._common import launcher
+from gcsfs.tests.perf.subsystembenchmarks._common import launcher, ports
 from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (
     CHILD_MARKER_ENV,
     TPU_SLICE_ADDRESSES_ENV,
@@ -13,6 +14,7 @@ from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (
     LaunchSpec,
     NetworkSetupError,
     child_env,
+    pin_single_host_tpu_slicebuilder,
     rank_env,
     tpu_single_host_scrub,
 )
@@ -446,3 +448,56 @@ def test_launcher_reexports_tpu_slice_constants():
 def test_launch_spec_validates_fields(kwargs):
     with pytest.raises(ValueError):
         LaunchSpec(**kwargs)
+
+
+def test_pin_single_host_tpu_slicebuilder_sets_non_ephemeral_ports(monkeypatch):
+    monkeypatch.setattr(
+        ports,
+        "pick_non_ephemeral_ports",
+        lambda n: [22100 + i for i in range(n)],
+    )
+
+    env: dict[str, str] = {}
+    pin_single_host_tpu_slicebuilder(env, 2)
+    assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:22100,localhost:22101"
+
+    # Empty or whitespace-only values are treated as unset.
+    for blank in ("", "   "):
+        blank_env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": blank}
+        pin_single_host_tpu_slicebuilder(blank_env, 1)
+        assert blank_env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:22100"
+
+
+def test_pin_single_host_tpu_slicebuilder_preserves_existing_without_probing(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        ports,
+        "pick_non_ephemeral_ports",
+        lambda *_args, **_kwargs: pytest.fail("must not probe when already set"),
+    )
+    env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:23000,localhost:23001"}
+    pin_single_host_tpu_slicebuilder(env, 2)
+    assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "localhost:23000,localhost:23001"
+
+
+@pytest.mark.parametrize("initial", [None, "", "   "])
+def test_pin_single_host_tpu_slicebuilder_warns_and_falls_back_on_exhaustion(
+    monkeypatch, caplog, initial
+):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
+    monkeypatch.setattr(ports, "_read_ephemeral_port_range", lambda: (10000, 65535))
+    env: dict[str, str] = {}
+    if initial is not None:
+        env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = initial
+    with caplog.at_level(logging.WARNING):
+        pin_single_host_tpu_slicebuilder(env, 4)
+
+    assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in env
+    assert any("TORCH_TPU_SLICEBUILDER_ADDRESSES" in r.message for r in caplog.records)
+
+
+def test_pin_single_host_tpu_slicebuilder_rejects_non_positive_nproc():
+    env = {"TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:23000"}
+    with pytest.raises(ValueError, match=">= 1"):
+        pin_single_host_tpu_slicebuilder(env, 0)
